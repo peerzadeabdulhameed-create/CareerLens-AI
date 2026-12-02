@@ -1,47 +1,59 @@
+# Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-.venv/
-.env
-.pytest_cache/
-.coverage
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
 
-# Data files
-*.csv
-!data/demo_jobs.csv
-!data/processed/jobs_clean.csv
-# Environment and secrets
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Secrets & Environment
+.env
 .env.*
 !.env.example
 .streamlit/secrets.toml
 
-# Python cache
-*.py[cod]
+# Runtime Data, Databases, Backups & Logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+backups/*
+!backups/.gitkeep
+logs/*
+!logs/.gitkeep
+debug.log
+data/uploads/*
+!data/uploads/.gitkeep
+
+# Testing & Linters
 .pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
 .mypy_cache/
 
-# IDE and system files
-.vscode/
-.idea/
+# OS / IDE
 .DS_Store
 Thumbs.db
-
-# Logs
-*.log
-
-# Local database
-*.db
-*.sqlite
-*.sqlite3
-# Local databases
-*.db
-*.sqlite
-*.sqlite3
-
-# Runtime logs
-*.log
-streamlit-run.err.log
-streamlit-run.out.log
-# Local application database
-database/careerLens.db
+.vscode/
+.idea/

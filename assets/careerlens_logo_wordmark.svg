@@ -1,0 +1,13 @@
+<svg width="210" height="38" viewBox="0 0 210 38" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="clwGrad" x1="2" y1="3" x2="32" y2="33" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9B6BFF"/>
+      <stop offset="0.55" stop-color="#7C3AED"/>
+      <stop offset="1" stop-color="#4F25CD"/>
+    </linearGradient>
+  </defs>
+  <path d="M25.6 25.1C23.6 28.6 19.7 31 15.3 31C8.8 31 3.5 25.7 3.5 19.2C3.5 12.7 8.8 7.4 15.3 7.4C17.9 7.4 20.3 8.2 22.3 9.7C19.4 9.1 16.3 9.9 13.9 11.9C10.3 15 9.8 20.4 12.9 24C15.9 27.6 21.3 28.1 24.9 25C25.2 25 25.4 25 25.6 25.1Z" fill="url(#clwGrad)"/>
+  <path d="M26.5 6L28 10.4L32.4 11.9L28 13.4L26.5 17.8L25 13.4L20.6 11.9L25 10.4L26.5 6Z" fill="url(#clwGrad)"/>
+  <text x="41" y="25.5" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="19" font-weight="800" fill="#17143D" letter-spacing="-0.4">CareerLens</text>
+  <text x="150" y="25.5" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="19" font-weight="800" fill="#7C3AED">AI</text>
+</svg>

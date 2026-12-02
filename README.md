@@ -1,165 +1,115 @@
 # CareerLens AI
 
-## Abstract
-CareerLens AI is a data-driven occupation and skill exploration platform for students. It compares a user's profile and resume with standardized occupation descriptions and linked skills to support career exploration. It does not provide live vacancies or measure hiring probability.
+An AI-powered, **India-focused IT career analysis and job recommendation platform** built with **Python 3.12**, **Streamlit**, **SQLite (WAL mode)**, **scikit-learn**, and **Plotly**.
 
-## Problem Statement
-Students often struggle to translate their current skills into career options. Standardized occupation profiles and linked skills can provide a transparent starting point for that exploration.
+CareerLens AI evaluates uploaded resumes (`.pdf` and `.txt`) against standardized Indian IT occupations across **18 strict IT categories**, blends resume skills with self-assessed skills and user career preferences (`user_career_profiles`), provides mathematically validated TF-IDF + cosine similarity and essential/optional skill-gap scoring, generates SQLite-persisted personalized learning roadmaps (`learning_roadmap_items`), visualizes interactive Career Knowledge Graphs and analytics, enforces Argon2id authentication and RBAC/IDOR security, and queries verified job feeds scored by candidate skill overlap without fabricating vacancies or predicted salary figures.
 
-## Objectives
-- Explore standardized occupations and their linked skills.
-- Identify frequently linked skills and common occupation profiles.
-- Compare a student's skills against a target occupation.
-- Rank occupations based on textual similarity to a student profile.
-- Explore the underlying data and export filtered results.
-- Explain methodology, assumptions, and limitations clearly.
+---
 
-## Existing System
-Many students rely on informal browsing, general advice, and broad role descriptions rather than structured comparisons between their skills and documented occupation requirements.
+## Core Architecture & Integrity Guarantees
 
-## Proposed System
-The proposed system preprocesses occupation records, uses the dataset's linked skills, compares user skills to occupation requirements, and uses TF-IDF and cosine similarity to rank related occupation profiles. It is designed to be explainable, dataset-aware, and academically suitable.
+1. **Strict India IT Scope (18 Categories):** Software Development, Python Development, Java Development, Web Development, Full Stack Development, Frontend Development, Backend Development, Data Analytics, Data Science, Artificial Intelligence, Machine Learning, Cloud Computing, DevOps, Cybersecurity, Database Administration, Networking, Software Testing and QA, and UI/UX Design.
+2. **Strict Separation of Reference Data vs. Live Jobs:**
+   - **Reference Taxonomy** (`occupations`, `skills`, `occupation_skill_map` backed by ESCO `v1.2.1` + NCO-2015 alignment) stays completely isolated from live external job listings (`job_vacancies`).
+   - Unconfigured or unavailable job APIs trigger transparent fallback notices (`unconfigured_fallback` / `provider_error_fallback`) with zero synthetic cards.
+3. **Strict Verified-Salary Policy:** Predicted salaries (`salary_is_predicted == 1`) and unparsed text compensation are suppressed (`Salary not verified / omitted`) and excluded from salary analytics.
+4. **Honest PDF Processing:** Text PDFs extract via `pypdf` with `pdfplumber` layout fallback. Blank or scanned image-only PDFs report `empty_or_scanned` explicitly without fake OCR guessing.
+5. **Security & Privacy:** Argon2id hashing, 5-attempt / 15-minute lockout, parameterized SQL queries (`?`), upload magic-byte + 5 MB limits + UUID filenames, secret-redacted logging & audit trails, JSON personal data export, and online SHA-256 verified SQLite snapshots.
 
-## Features
-- CSV upload for job dataset analysis
-- Data quality summary and duplicate tracking
-- Transparent skill extraction dictionary
-- Occupation and linked-skill overview dashboard with Plotly charts
-- Personalized skill-gap comparison
-- TF-IDF matching with cosine similarity
-- Data explorer with search, filters, sorting, and CSV export
-- Methodology and limitations explanation
-- Privacy and terms sections
+---
 
-## Technology Stack
-- Python
-- Streamlit
-- Pandas
-- NumPy
-- Plotly
-- scikit-learn
-- SQLite
-- Regular expressions
-- pytest
+## Quick Start (Local & Cross-Platform)
 
-## Dataset
-The bundled dataset is the English ESCO v1.1.1 occupation and skills classification, provided as a local flat CSV with 3,007 occupation profiles and 123,788 linked skill labels. Its source, adaptations, attribution, and licence status are documented in `data/ESCO_SOURCE.md`. It is not a vacancy dataset.
-
-## Dataset Source
-The default dataset is a local ESCO-derived occupation dataset. Administrators can import and version other CSV datasets; provenance and licence information are shown from entered metadata, and unknown information remains marked “Not verified.”
-
-## Installation
-```powershell
+### 1. Create Virtual Environment & Install Dependencies
+```bash
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
 
-## Running the Application
-```powershell
+*(Optional, for automated tests and Chromium Playwright E2E checks)*
+```bash
+pip install -r requirements-dev.txt
+playwright install chromium
+```
+
+### 2. Configure Optional Credentials
+Copy `.env.example` to `.env` or `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` to enable optional external services:
+- **Google Gemini AI Career Coach:** `GEMINI_API_KEY`, `GEMINI_MODEL`
+- **Live Indian Job Feeds:** `ADZUNA_APP_ID`, `ADZUNA_APP_KEY`, `JOOBLE_API_KEY`
+
+Never commit `.env` or `.streamlit/secrets.toml`. Without external keys, CareerLens AI still operates deterministically with zero-key public feeds (**JobsForce India** and **Remotive**) and transparent fallback notices for AI Coach.
+
+### 3. Automatic Database Initialization & Dataset Ingestion
+No private database is committed to Git. On first launch, `app.py` automatically initializes the SQLite schema (`data/careerlens.db`) and ingests the shipped ESCO v1.2.1 ICT + India IT taxonomy (`data/raw/esco_v1_2_1_ict_raw.json`) cleanly. You can also run ingestion manually:
+
+```bash
+python scripts/ingest_datasets.py
+```
+
+### 4. Bootstrap an Administrator Account (Optional)
+Public signup inside the UI creates standard `user` accounts only. Provision an admin account locally via CLI:
+
+```bash
+python scripts/create_admin.py --username admin --email admin@example.in --full-name "System Administrator"
+```
+
+### 5. Run the Application
+```bash
 streamlit run app.py
 ```
 
-## Folder Structure
+---
+
+## Deploying to Streamlit Community Cloud
+
+1. Push your target branch to GitHub and select **`app.py`** as the Main file path (`Python 3.12` via `.python-version`).
+2. Add optional secrets in **App Settings → Secrets** using the format from `.streamlit/secrets.toml.example`:
+   - `[gemini]` (`api_key`, `model`)
+   - `[adzuna]` (`app_id`, `app_key`)
+   - `[jooble]` (`api_key`)
+3. **Persistence Note:** Streamlit Community Cloud uses an ephemeral container filesystem — local SQLite (`data/careerlens.db`) and uploaded files reset whenever the container restarts or redeploys. For persistent multi-user production storage, configure an external database backend.
+
+---
+
+## Database Backup & Verification CLI
+
+Create, verify, or restore checksum-verified SQLite snapshots (`sqlite3.Connection.backup()` + `PRAGMA integrity_check` + `PRAGMA foreign_key_check`):
+
+```powershell
+& ".\.venv\Scripts\python.exe" scripts\backup_db.py --create
+& ".\.venv\Scripts\python.exe" scripts\backup_db.py --verify backups\<backup_filename>.db
+& ".\.venv\Scripts\python.exe" scripts\backup_db.py --restore backups\<backup_filename>.db --sha256 <expected_sha256>
+```
+
+---
+
+## Automated Lint, Tests & Coverage Verification
+
+Run static lint checks and the full `pytest` suite (unit, integration, SQLite/security, Streamlit `AppTest`, and Chromium Playwright desktop/mobile E2E tests):
+
+```powershell
+& ".\.venv\Scripts\ruff.exe" check .
+& ".\.venv\Scripts\python.exe" -m pytest -v --tb=short --cov=src --cov-report=term-missing
+```
+
+---
+
+## Project Layout
+
 ```text
 CareerLens-AI/
-├── app.py
-├── README.md
-├── requirements.txt
-├── .gitignore
-├── data/
-│   ├── esco_occupations.csv
-│   ├── esco_source/
-│   └── processed/
-├── database/
-│   ├── schema.sql
-│   └── careerlens.db
-├── src/
-│   ├── __init__.py
-│   ├── data_loader.py
-│   ├── preprocessing.py
-│   ├── skill_extraction.py
-│   ├── market_analysis.py
-│   ├── skill_gap.py
-│   ├── job_matching.py
-│   └── database.py
-├── pages/
-├── tests/
-├── assets/
-└── .venv/
+├── .streamlit/              # Light theme config & secrets template
+├── assets/                  # Stylesheet (styles.css), SVG logo & optimized WebP assets
+├── backups/                 # Checksummed SQLite snapshots (.gitignored)
+├── data/                    # ESCO raw/processed taxonomy, SQLite DB & UUID uploads (.gitignored)
+├── scripts/                 # CLI tools (ingest_datasets.py, create_admin.py, manage_local_accounts.py, backup_db.py)
+├── src/careerlens/          # Core Python packages (config, db, security, data_pipeline, nlp, providers, analytics, ui)
+├── views/                   # Streamlit modules (auth, dashboard, resume, recommendations, roadmap, coach, interview, jobs, analytics, admin, privacy, docs)
+├── tests/                   # unit/, integration/, security/, and Playwright e2e/ suites
+├── app.py                   # Programmatic st.navigation RBAC entrypoint
+├── requirements.txt         # Runtime dependencies for Streamlit Community Cloud
+└── requirements-dev.txt     # Testing, lint, and Playwright verification dependencies
 ```
-
-## Data Preprocessing
-The preprocessing pipeline standardizes common column names, removes duplicate rows, strips whitespace, normalizes text, fills missing fields where appropriate, and keeps the raw dataset separate from the cleaned output. The processed output is written to data/processed/jobs_clean.csv.
-
-## Exploratory Data Analysis (EDA)
-The dashboard calculates occupation and linked-skill counts from the selected dataset. The bundled ESCO data has no employer, salary, location, or vacancy fields.
-
-## Skill Extraction
-The application uses the ESCO source's essential and optional occupation-skill links for the bundled dataset. Resume text and custom CSVs use a transparent technical-skill dictionary.
-
-## Skill Gap Analysis
-For a selected target role, the system compares the user's supplied skills to the ESCO skills linked to that occupation and ranks potential gaps from dataset evidence.
-
-## TF-IDF
-TF-IDF converts text into feature vectors by weighting terms based on their frequency in a document and rarity across the corpus. This helps distinguish terms that are more informative in an occupation description.
-
-## Cosine Similarity
-Cosine similarity compares the angle between two vector representations of text. In this project, it measures how closely a user profile matches an occupation profile. This is a similarity score only and not a hiring probability.
-
-## System Architecture
-The project uses a layered architecture:
-- data ingestion and validation
-- normalization and preprocessing
-- skill extraction
-- occupation and skill summaries
-- skill-gap analysis
-- TF-IDF matching
-- Streamlit dashboard presentation
-- SQLite persistence for processed jobs
-
-## Implementation
-The solution is implemented in a modular structure to keep the code understandable for college demonstration. Each module handles a distinct part of the data pipeline.
-
-## Testing
-The project includes tests covering:
-- preprocessing reliability
-- duplicate handling
-- skill extraction
-- skill-gap analysis
-- TF-IDF matching
-- cosine similarity
-- missing-column handling
-- invalid upload behavior
-- empty profile behavior
-
-Run tests with:
-```powershell
-pytest
 ```
-
-## Results
-The application produces dataset-driven results for the selected occupation classification. They should not be treated as a complete description of local labor markets or as a global forecast.
-
-## Limitations
-- Dataset coverage may be incomplete.
-- Skill dictionary coverage is not guaranteed to be exhaustive.
-- TF-IDF and cosine similarity are lexical and do not measure actual hiring outcomes.
-- Salary analysis is shown only when the dataset provides usable numeric values.
-- Results remain limited by the selected dataset and may have role or regional bias.
-
-## Future Scope
-- Forecasting after a dated, sufficiently large dataset is selected
-- Labeled relevance evaluation and model accuracy metrics
-- OCR and structured resume education/experience extraction
-- Validated occupational standards and skill synonyms
-- A sourced course catalog and live job feeds, if licensing/credentials permit
-- Production identity, encrypted storage, rate limits, and security review
-
-## Conclusion
-CareerLens AI provides a practical, transparent, and explainable approach to student career exploration. It demonstrates how occupation profiles, NLP similarity and skill-gap analysis can support a useful academic project without fabricating results or overclaiming accuracy.
-
-## Account Portal and Current Scope
-The current app includes local SQLite authentication, salted scrypt password hashes, per-rerun role/account checks, user/admin roles, profile editing, reviewed PDF/TXT resume text extraction, self-assessed skills, goals, applications, roadmaps, recommendation feedback, account export/deletion, and admin dataset/occupation/backup controls. Set `CAREERLENS_ADMIN_EMAIL` and `CAREERLENS_ADMIN_PASSWORD` before first launch to provision the initial administrator. Registration cannot grant admin privileges.
-
-The user portal builds on the existing market explorer, skill-gap analysis, and TF-IDF job matcher. Recommendations expose matching/missing taxonomy skills and similarity; readiness is dataset-skill coverage, not a hiring outcome. Dataset versions include optional source/license/date notes. Forecasting, email password reset, OCR, live jobs, sourced course catalogs, and model training are not implemented. See `docs/` for architecture, installation, database, security, traceability, and usage notes. PDF extraction requires PyMuPDF. User resume text is stored locally in SQLite when explicitly saved.

@@ -1,0 +1,351 @@
+"""Integration tests for Streamlit navigation, Module 1 Auth, and Module 2 Dashboard."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from careerlens.config import load_settings
+from careerlens.data_pipeline.ingestor import (
+    activate_dataset_version,
+    stage_dataset_bundle,
+)
+from careerlens.data_pipeline.validators import validate_and_deduplicate_bundle
+from careerlens.db.repositories import get_resume_extraction
+from careerlens.db.schema import init_database
+from careerlens.nlp.pipeline import process_and_store_resume
+from careerlens.providers.adzuna import AdzunaIndiaProvider
+from careerlens.providers.base import JobSearchQuery
+from careerlens.providers.manager import JobSearchManager
+from careerlens.security.auth import AuthorizationError, authenticate_user, register_user
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+APP_FILE = str(PROJECT_ROOT / "app.py")
+
+
+def _all_markdown_text(at: AppTest) -> str:
+    parts = [m.value for m in at.markdown]
+    parts.extend(i.value for i in at.info)
+    parts.extend(e.value for e in at.error)
+    parts.extend(s.value for s in at.success)
+    parts.extend(w.value for w in at.warning)
+    return "\n".join(parts)
+
+
+def test_auth_registration_dashboard_signout_and_login_flow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify full AppTest lifecycle: auth -> register -> dashboard -> signout -> login."""
+    db_path = tmp_path / "ui_flow.db"
+    init_database(db_path)
+    monkeypatch.setenv("CAREERLENS_DB_PATH", str(db_path))
+    monkeypatch.setenv("CAREERLENS_ENV", "testing")
+
+    from views.auth_view import dispatch_auth_submission
+
+    at = AppTest.from_file(APP_FILE, default_timeout=15)
+    at.run()
+    assert len(at.exception) == 0
+    assert len(at.tabs) == 0
+
+    # 1. Verify dispatcher rejects unaccepted terms & weak password cleanly
+    fake_state: dict[str, object] = {}
+    res_terms = dispatch_auth_submission(
+        db_path,
+        {
+            "action": "register",
+            "full_name": "Rohan Sharma",
+            "username": "rohan.sharma",
+            "email": "rohan@example.in",
+            "password": "StrongPass2026",
+            "confirm_password": "StrongPass2026",
+            "terms_accepted": False,
+        },
+        session=fake_state,
+    )
+    assert res_terms.authenticated is False and res_terms.status_kind == "error"
+
+    res_weak = dispatch_auth_submission(
+        db_path,
+        {
+            "action": "register",
+            "full_name": "Rohan Sharma",
+            "username": "rohan.sharma",
+            "email": "rohan@example.in",
+            "password": "weak",
+            "confirm_password": "weak",
+            "terms_accepted": True,
+        },
+        session=fake_state,
+    )
+    assert res_weak.authenticated is False and res_weak.status_kind == "error"
+
+    # 2. Valid registration -> authenticated standard user -> AppTest enters Dashboard
+    res_reg = dispatch_auth_submission(
+        db_path,
+        {
+            "action": "register",
+            "full_name": "Rohan Sharma",
+            "username": "rohan.sharma",
+            "email": "rohan@example.in",
+            "password": "StrongPass2026",
+            "confirm_password": "StrongPass2026",
+            "terms_accepted": True,
+        },
+        session=fake_state,
+    )
+    assert res_reg.authenticated is True and res_reg.user is not None
+
+    at.session_state["careerlens_user_id"] = res_reg.user.id
+    at.session_state["careerlens_session_portal"] = "user"
+    at.run()
+    assert len(at.exception) == 0
+    dash_text = _all_markdown_text(at)
+    side_text = "\n".join(m.value for m in at.sidebar.markdown)
+    assert "Welcome back" in dash_text
+    assert "Rohan Sharma" in side_text
+    assert not any("cl-welcome-title" in m.value and "Rohan Sharma" in m.value for m in at.markdown)
+    assert "No cached external job listings stored yet" in dash_text
+
+    # 3. Sign out clears session state and returns cleanly to Unified Split-Screen Auth
+    at.sidebar.button(key="cl_sidebar_sign_out").click().run()
+    assert len(at.exception) == 0
+    assert "careerlens_user_id" not in at.session_state
+
+    # 4. Wrong password fails with generic error
+    res_bad = dispatch_auth_submission(
+        db_path,
+        {"action": "login", "identifier": "rohan.sharma", "password": "WrongPass999"},
+        session=fake_state,
+    )
+    assert res_bad.authenticated is False
+    assert "Invalid credentials." in res_bad.status_message
+
+    # 5. Valid email login authenticates user for Dashboard cleanly
+    res_ok = dispatch_auth_submission(
+        db_path,
+        {"action": "login", "identifier": "rohan@example.in", "password": "StrongPass2026"},
+        session=fake_state,
+    )
+    assert res_ok.authenticated is True and res_ok.user is not None
+    at.session_state["careerlens_user_id"] = res_ok.user.id
+    at.session_state["careerlens_session_portal"] = "user"
+    at.run()
+    assert "Welcome back" in _all_markdown_text(at)
+    assert "Rohan Sharma" in "\n".join(m.value for m in at.sidebar.markdown)
+
+
+def test_account_password_change_and_populated_dashboard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Dashboard displays real matches, verified-only salaries, and IDOR guard."""
+    db_path = tmp_path / "ui_populated.db"
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    init_database(db_path)
+
+    bundle = validate_and_deduplicate_bundle(
+        dataset_name="ESCO ICT + India IT Test",
+        source_name="ESCO v1.2.1",
+        source_url="https://esco.ec.europa.eu/",
+        license_name="CC BY 4.0",
+        version_tag="v1.2.1-ui-test",
+        published_at="2025-12-01",
+        raw_occupations=[
+            {
+                "occupation_code": "occ-py-dev",
+                "isco_group": "2512",
+                "nco_2015_code": "2512.0101",
+                "title": "Python Backend Developer",
+                "alt_labels": ["Backend Engineer"],
+                "description": "Build Python FastAPI and PostgreSQL web backend APIs.",
+                "category_name": "Python Development",
+                "source_attribution": "ESCO + India IT",
+            }
+        ],
+        raw_skills=[
+            {
+                "skill_code": "sk-py",
+                "preferred_label": "Python",
+                "alt_labels": ["Python 3"],
+                "skill_type": "tool_tech",
+                "reuse_level": "sector-specific",
+                "description": "Python programming language",
+                "source_attribution": "ESCO",
+            },
+            {
+                "skill_code": "sk-sql",
+                "preferred_label": "PostgreSQL",
+                "alt_labels": ["Postgres"],
+                "skill_type": "tool_tech",
+                "reuse_level": "sector-specific",
+                "description": "Relational SQL database",
+                "source_attribution": "ESCO",
+            },
+            {
+                "skill_code": "sk-docker",
+                "preferred_label": "Docker",
+                "alt_labels": ["Docker Engine"],
+                "skill_type": "tool_tech",
+                "reuse_level": "sector-specific",
+                "description": "Containerization platform",
+                "source_attribution": "ESCO",
+            },
+        ],
+        raw_relations=[
+            {"occupation_code": "occ-py-dev", "skill_code": "sk-py", "relation_type": "essential"},
+            {"occupation_code": "occ-py-dev", "skill_code": "sk-sql", "relation_type": "essential"},
+            {
+                "occupation_code": "occ-py-dev",
+                "skill_code": "sk-docker",
+                "relation_type": "optional",
+            },
+        ],
+        strict_mode=True,
+    )
+    ingest_res = stage_dataset_bundle(db_path, bundle)
+    activate_dataset_version(db_path, ingest_res.dataset_version_id)
+
+    owner = register_user(
+        db_path,
+        username="ananya.dev",
+        email="ananya@example.in",
+        full_name="Ananya Iyer",
+        password="ValidUser2026",
+    )
+    other = register_user(
+        db_path,
+        username="vikram.ops",
+        email="vikram@example.in",
+        full_name="Vikram Nair",
+        password="OtherUser2026",
+    )
+
+    resume_result = process_and_store_resume(
+        db_path,
+        uploads_dir,
+        actor=owner,
+        filename="ananya_resume.txt",
+        content=(
+            b"Ananya Iyer\nEducation: B.Tech Computer Science\n"
+            b"Experience: 2 years building Python and FastAPI backend APIs with PostgreSQL."
+        ),
+    )
+
+    # Verify get_resume_extraction enforces IDOR defense
+    own_ext = get_resume_extraction(db_path, actor=owner, resume_id=resume_result.resume_id)
+    assert own_ext is not None
+    assert len(own_ext["extracted_skills"]) >= 2
+    with pytest.raises(AuthorizationError):
+        get_resume_extraction(db_path, actor=other, resume_id=resume_result.resume_id)
+
+    # Populate 1 verified-salary vacancy and 1 predicted-salary vacancy via JobSearchManager
+    prov_settings = load_settings(
+        project_root=tmp_path,
+        environ={"ADZUNA_APP_ID": "id1", "ADZUNA_APP_KEY": "key1"},
+    )
+
+    def _adzuna_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "count": 2,
+                "results": [
+                    {
+                        "id": "ui-ad-1",
+                        "title": "Python Backend Developer",
+                        "description": "FastAPI services",
+                        "redirect_url": "https://www.adzuna.in/land/ad/1",
+                        "company": {"display_name": "Bengaluru Tech"},
+                        "location": {"display_name": "Bangalore, Karnataka"},
+                        "salary_min": 1200000.0,
+                        "salary_max": 1800000.0,
+                        "salary_is_predicted": 0,
+                    },
+                    {
+                        "id": "ui-ad-2",
+                        "title": "Cloud Support Engineer",
+                        "description": "Linux support",
+                        "redirect_url": "https://www.adzuna.in/land/ad/2",
+                        "company": {"display_name": "Pune IT"},
+                        "location": {"display_name": "Pune, Maharashtra"},
+                        "salary_min": 750000.0,
+                        "salary_max": 950000.0,
+                        "salary_is_predicted": 1,
+                    },
+                ],
+            },
+        )
+
+    mgr = JobSearchManager(
+        prov_settings,
+        providers={
+            "adzuna": AdzunaIndiaProvider(
+                prov_settings,
+                transport=httpx.MockTransport(_adzuna_handler),
+            )
+        },
+    )
+    mgr.search_jobs(
+        db_path,
+        JobSearchQuery(keywords="Python", location="Bengaluru"),
+        provider_mode="adzuna",
+    )
+
+    monkeypatch.setenv("CAREERLENS_DB_PATH", str(db_path))
+    monkeypatch.setenv("CAREERLENS_ENV", "testing")
+
+    from views.auth_view import dispatch_auth_submission
+
+    auth_res = dispatch_auth_submission(
+        db_path,
+        {"action": "login", "identifier": "ananya.dev", "password": "ValidUser2026"},
+        session={},
+    )
+    assert auth_res.authenticated and auth_res.user is not None
+
+    at = AppTest.from_file(APP_FILE, default_timeout=15)
+    at.session_state["careerlens_user_id"] = auth_res.user.id
+    at.session_state["careerlens_session_portal"] = "user"
+    at.run()
+
+    rendered = _all_markdown_text(at)
+    assert len(at.exception) == 0
+    assert "Welcome back" in rendered
+    assert "Ananya Iyer" in "\n".join(m.value for m in at.sidebar.markdown)
+    assert "Python Backend Developer" in rendered
+    assert "INR 1,200,000 - 1,800,000 (annual, verified)" in rendered
+    assert "750,000" not in rendered
+    assert "Salary not verified / omitted" in rendered
+    assert "not a hiring probability" in rendered
+
+    # Test Account & Password page callable with active user session
+    acct_script = AppTest.from_string(
+        f"""
+import sys
+sys.path.insert(0, r"{PROJECT_ROOT}")
+sys.path.insert(0, r"{PROJECT_ROOT / 'src'}")
+from views.auth_view import render_account_page
+render_account_page()
+""",
+        default_timeout=15,
+    )
+    acct_script.session_state["careerlens_user_id"] = owner.id
+    acct_script.run()
+    assert len(acct_script.exception) == 0
+    assert "Ananya Iyer" in _all_markdown_text(acct_script)
+
+    acct_script.text_input(key="cl_cp_current").set_value("ValidUser2026")
+    acct_script.text_input(key="cl_cp_new").set_value("UpdatedPass2026")
+    acct_script.text_input(key="cl_cp_confirm").set_value("UpdatedPass2026")
+    [b for b in acct_script.button if b.label == "Update Password"][0].click().run()
+    assert any("Password updated successfully" in s.value for s in acct_script.success)
+
+    reauthed = authenticate_user(db_path, identifier="ananya.dev", password="UpdatedPass2026")
+    assert reauthed.id == owner.id

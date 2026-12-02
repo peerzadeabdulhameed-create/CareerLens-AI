@@ -1,19 +1,31 @@
-# CareerLens AI Architecture
+# CareerLens AI — System Architecture
 
-## Runtime
+## Overview
+CareerLens AI is a modular **Python 3.12 + Streamlit + SQLite (WAL mode)** Career Intelligence Platform scoped strictly to **India's Information Technology sector** (`18` categories in `src/careerlens/constants.py`).
 
-The project is a single-process Streamlit application. `app.py` coordinates the page navigation, reads the selected CSV, calls the analysis modules, and renders Streamlit UI. `src/` contains the data loader, preprocessing, skill dictionary extraction, market summaries, TF-IDF/cosine matching, skill gap calculation, presentation helpers, and SQLite access.
+## Architectural Layers (`src/careerlens/` & `views/`)
 
-SQLite is local and initialized with additive migrations. Existing `jobs`, `skills`, and `job_skills` tables and records remain in place. User profile, resume, assessment, roadmap, goal, application, and feedback records reference the authenticated user ID. Passwords use Python's scrypt KDF with a random per-password salt. Registration only assigns the `user` role. The session principal and role are refreshed from SQLite every Streamlit rerun; changing `auth_version` invalidates older sessions. An administrator is provisioned only from `CAREERLENS_ADMIN_EMAIL` and `CAREERLENS_ADMIN_PASSWORD`, and only if that email does not already exist.
+1. **Configuration & Security Layer (`config.py`, `security/`):**
+   - `config.py`: Pydantic-validated `AppSettings` reading environment variables -> `.env` -> `.streamlit/secrets.toml` with `SecretStr` masking and relative path normalization.
+   - `security/auth.py`: Argon2id hashing (`argon2-cffi`), strict username/email/password rules (`MIN_PASSWORD_LENGTH = 10`), 5-attempt/15-minute lockout, server-side RBAC (`require_admin`, `require_owner_or_admin`), and user-only public signup.
+   - `security/upload_guard.py`: 5 MB cap, `.pdf`/`%PDF-` and UTF-8/CP1252 `.txt` validation, path traversal stripping, UUID filenames.
+   - `security/audit.py` & `security/logging_utils.py`: Redacted logs and immutable security audit events.
+   - `security/backup.py`: Online `sqlite3.Connection.backup()`, SHA-256 verification, integrity & FK checks, and safe restore.
 
-## Recommendation calculation
+2. **Database & Repository Layer (`db/`):**
+   - `db/connection.py`: SQLite connections with `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `busy_timeout = 5000`.
+   - `db/schema.py`: Normalized **18-table** schema (`EXPECTED_TABLES`) plus safe idempotent upgrades and 18-category seeding.
+   - `db/repositories.py`: Strictly parameterized SQL repositories enforcing IDOR/RBAC access checks, taxonomy quality audits, JSON personal data export, and account deletion cascade.
 
-The existing matcher vectorizes user profile text and job descriptions with TF-IDF and ranks cosine similarity. A score is lexical similarity, not an employment probability. Skill-gap results count skills found in records matching the selected role and rank missing terms using the application's transparent taxonomy/data. There is no trained predictive model, accuracy claim, or semantic model.
+3. **Data Engineering & NLP Layer (`data_pipeline/`, `nlp/`):**
+   - `data_pipeline/`: Immutable `data/raw/esco_v1_2_1_ict_raw.json`, ISCO-08 IT allowlist validation (`validators.py`), and staged-to-active version activation (`ingestor.py`).
+   - `nlp/resume_parser.py`: Text PDF extraction (`pypdf` + `pdfplumber` fallback) & `.txt` decoding; explicit `empty_or_scanned` warning when selectable text is absent (no fake OCR).
+   - `nlp/skill_extractor.py`: Boundary-safe token matching (`C`, `R`, `Go`, `ML`), ESCO `altLabels` + IT alias normalization, conservative experience/degree parsing, and `merge_self_assessed_skills`.
+   - `nlp/assessment.py`: Structured 5-track IT competency self-assessment with deterministic average score, strengths (`>= 4`), focus areas (`<= 2`), and self-report disclaimers.
+   - `nlp/matcher.py`: Validated `scikit-learn` TF-IDF + L2 cosine similarity + weighted essential/optional skill-gap scoring (`0.55` Essential / `0.20` Optional / `0.25` TF-IDF).
+   - `nlp/roadmap.py`: Deterministic ESCO-grounded 2-phase learning roadmaps + strictly separated verified external documentation links.
 
-## Data flow
-
-The bundled ESCO v1.1.1 occupation and skill CSV is the local default. Administrator CSV imports are validated, fingerprinted, versioned in SQLite, and activated explicitly; normalization and dictionary skill extraction feed descriptive dataset summaries, gap analysis, and TF-IDF matching. Source URL, licence notes, and collection date for imports remain administrator-entered provenance; unknown fields are not inferred. No external service is called. Resume PDF extraction uses local PyMuPDF; text extraction is not OCR.
-
-## Current boundaries
-
-Career comparisons, readiness coverage, transferable skills, feedback summaries, and demand counts are descriptive. Occupation links can be administrator curated; dataset-derived links remain co-occurrence evidence. Learning suggestions are documentation search labels, not a course catalog. Demand forecasting, live jobs, model accuracy evaluation, email recovery, and model training/deployment are not implemented. SQLite backup/restore and account data export/deletion are local. Streamlit session state is not a persistent remember-me option or production identity provider.
+4. **External Providers, Analytics & Light UI (`providers/`, `analytics/`, `ui/`, `views/`):**
+   - `providers/`: Verified provider adapters (`jobsforce.py`, `remotive.py`, `adzuna.py`, `jooble.py`) coordinated by `JobSearchManager` with SQLite TTL caching, SHA-256 deduplication, daily rate caps, and candidate skill-overlap scoring.
+   - `analytics/charts.py`: Light-themed Plotly figures (skill-gap stack, 0–100 score breakdown, category distribution, Career Knowledge Graph radial map, and strict verified-INR salary gates).
+   - `views/` & `app.py`: Clean white/slate/purple UI (`assets/styles.css`, `.streamlit/config.toml`), split-screen `"Discover. Plan. Grow."` authentication (`views/auth_view.py`), programmatic RBAC `st.navigation()` routing, and `@st.fragment` / `@st.cache_resource` / `@st.cache_data` optimizations.

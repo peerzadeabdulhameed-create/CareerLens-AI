@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CareerLens AI Career Coach Hero</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <section class="coach-hero" id="coachHero" aria-label="AI Career Coach Header">
+      <div class="hero-wave" aria-hidden="true">
+        <svg viewBox="0 0 800 220" preserveAspectRatio="none">
+          <path
+            d="M0,165 C180,105 360,210 560,130 C670,86 745,58 800,72 L800,220 L0,220 Z"
+            fill="url(#waveGrad)"
+            opacity="0.48"
+          />
+          <defs>
+            <linearGradient id="waveGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#EDE9FE" />
+              <stop offset="55%" stop-color="#DDD6FE" />
+              <stop offset="100%" stop-color="#C4B5FD" />
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
+
+      <div class="hero-visual" aria-hidden="true">
+        <div class="p-layer robot-aura" data-depth="0.025"></div>
+        <div class="p-layer orbit-ring" data-depth="0.038"></div>
+
+        <div class="p-layer icon-pos icon-grad" data-depth="0.08">
+          <div class="glass-tile anim-1">
+            <svg viewBox="0 0 36 36" fill="none">
+              <path d="M18 7L4 14l14 7 14-7-14-7z" fill="#7C3AED" />
+              <path d="M9 18.5v6c0 2 4 3.8 9 3.8s9-1.8 9-3.8v-6l-9 4.2-9-4.2z" fill="#5B21B6" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="p-layer icon-pos icon-chart" data-depth="0.09">
+          <div class="glass-tile anim-2">
+            <svg viewBox="0 0 36 36" fill="none">
+              <path d="M8 17l7-5.5 4.5 3.2 7.5-6" stroke="#7C3AED" stroke-width="2.4" stroke-linecap="round" />
+              <rect x="8" y="21" width="4.5" height="7" rx="1.4" fill="#7C3AED" />
+              <rect x="15.7" y="17" width="4.5" height="11" rx="1.4" fill="#6D28D9" />
+              <rect x="23.5" y="13" width="4.5" height="15" rx="1.4" fill="#4F25CD" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="p-layer icon-pos icon-code" data-depth="0.07">
+          <div class="glass-tile anim-3">
+            <svg viewBox="0 0 36 36" fill="none">
+              <path d="M13 13l-5 5 5 5" stroke="#7C3AED" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M23 13l5 5-5 5" stroke="#4F25CD" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M20 10.5l-4 15" stroke="#9333EA" stroke-width="2.2" stroke-linecap="round" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="p-layer icon-pos icon-case" data-depth="0.085">
+          <div class="glass-tile anim-4">
+            <svg viewBox="0 0 36 36" fill="none">
+              <path d="M13.5 12v-1.8a1.8 1.8 0 0 1 1.8-1.8h5.4a1.8 1.8 0 0 1 1.8 1.8V12" stroke="#4F25CD" stroke-width="2.2" />
+              <rect x="6.5" y="12" width="23" height="16.5" rx="4" fill="#7C3AED" />
+              <rect x="15.5" y="17.8" width="5" height="3.2" rx="1" fill="#EDE9FE" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="p-layer robot-anchor" data-depth="0.055">
+          <div class="robot-shadow"></div>
+          <div class="robot-float">
+            <img
+              class="robot-img"
+              src="./assets/coach_robot_mascot.webp"
+              alt="CareerLens AI 3D Robot Mascot"
+              draggable="false"
+            />
+            <span class="blink-glow" aria-hidden="true"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-copy">
+        <div class="hero-top-row">
+          <div class="brand-chip">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M12 2l2.2 6.5L21 11l-6.8 2.5L12 20l-2.2-6.5L3 11l6.8-2.5L12 2z"
+                fill="#7C3AED"
+              />
+            </svg>
+            <span>CareerLens AI Coach</span>
+          </div>
+          <div class="status-pill" id="statusPill">
+            <span class="status-dot" id="statusDot"></span>
+            <span id="statusLabel">Local Summary Mode</span>
+          </div>
+        </div>
+
+        <h1>AI Career Coach</h1>
+        <p class="subtitle">Your intelligent career assistant</p>
+        <p class="context-line" id="contextLine"></p>
+      </div>
+    </section>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

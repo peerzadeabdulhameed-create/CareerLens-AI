@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CareerLens AI — Sign In</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="auth-stage" id="auth-stage">
+      <!-- Subtle full-backdrop lavender corner waves (visible behind white curved edge) -->
+      <div class="stage-bg-decor" aria-hidden="true">
+        <svg class="corner-wave corner-wave-tl" viewBox="0 0 360 320" fill="none">
+          <path
+            d="M0 0H340C270 52 210 38 148 112C88 184 52 248 0 310V0Z"
+            fill="url(#tlGrad)"
+          />
+          <defs>
+            <linearGradient id="tlGrad" x1="0" y1="0" x2="280" y2="280" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#D7CEFE" />
+              <stop offset="1" stop-color="#EDE9FE" stop-opacity="0.35" />
+            </linearGradient>
+          </defs>
+        </svg>
+        <svg class="corner-wave corner-wave-bl" viewBox="0 0 380 280" fill="none">
+          <path
+            d="M0 280V44C54 114 136 168 232 204C304 231 350 256 380 280H0Z"
+            fill="url(#blGrad)"
+          />
+          <defs>
+            <linearGradient id="blGrad" x1="0" y1="60" x2="320" y2="280" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#C8BBFD" stop-opacity="0.82" />
+              <stop offset="1" stop-color="#E5DFFE" stop-opacity="0.35" />
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
+
+      <!-- LEFT PANEL (45% Desktop): Clean White Curved Authentication Card -->
+      <section class="left-panel" aria-label="Authentication form">
+        <!-- Single seamless sculpted white curved panel backdrop -->
+        <svg
+          class="left-panel-backdrop"
+          viewBox="0 0 650 900"
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M 46,24 L 580,24 C 632,195 642,360 598,530 C 562,670 582,785 636,876 L 46,876 C 18,876 0,858 0,830 L 0,70 C 0,42 18,24 46,24 Z"
+            fill="#FFFFFF"
+          />
+        </svg>
+
+        <div class="auth-card" id="auth-card">
+          <!-- Brand Header (Exact logo + name, zero subtitle below logo) -->
+          <header class="brand-row stagger-item" style="--stagger: 0;">
+            <span class="brand-logo-wrap" aria-hidden="true">
+              <svg class="brand-logo" viewBox="0 0 48 48" fill="none">
+                <defs>
+                  <linearGradient id="clLogoGrad" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#9B6BFF" />
+                    <stop offset="0.55" stop-color="#6F42F6" />
+                    <stop offset="1" stop-color="#4C2DE0" />
+                  </linearGradient>
+                </defs>
+                <path
+                  d="M34.6 31.8C32 36.2 27.1 39.2 21.5 39.2C13.2 39.2 6.5 32.5 6.5 24.2C6.5 15.9 13.2 9.2 21.5 9.2C24.8 9.2 27.9 10.3 30.4 12.1C26.7 11.4 22.8 12.3 19.7 14.9C15.1 18.8 14.5 25.8 18.4 30.4C22.2 34.9 29.2 35.6 33.8 31.7C34.1 31.7 34.4 31.7 34.6 31.8Z"
+                  fill="url(#clLogoGrad)"
+                />
+                <path
+                  d="M35.5 7.5L37.4 13.1L43 15L37.4 16.9L35.5 22.5L33.6 16.9L28 15L33.6 13.1L35.5 7.5Z"
+                  fill="url(#clLogoGrad)"
+                />
+              </svg>
+            </span>
+            <span class="brand-name">CareerLens <span class="brand-ai">AI</span></span>
+          </header>
+
+          <!-- Unified Dynamic Status Alert -->
+          <div
+            class="status-banner"
+            id="status-banner"
+            role="status"
+            aria-live="polite"
+            hidden
+          ></div>
+
+          <!-- VIEW 1: UNIFIED LOGIN -->
+          <div class="auth-view is-active" id="view-login" data-view="login">
+            <h1 class="auth-heading stagger-item" style="--stagger: 1;">Welcome back</h1>
+            <p class="auth-subtitle stagger-item" style="--stagger: 2;">
+              Sign in to continue your career journey.
+            </p>
+
+            <form class="auth-form" id="form-login" novalidate>
+              <div class="field-group stagger-item" style="--stagger: 3;">
+                <label class="sr-only" for="login-identifier">Email or username</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="3" y="5" width="18" height="14" rx="2.5" />
+                      <path d="M3.8 6.5L12 12.8L20.2 6.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="login-identifier"
+                    name="identifier"
+                    type="text"
+                    autocomplete="username"
+                    placeholder="Email or username"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div class="field-group stagger-item" style="--stagger: 4;">
+                <label class="sr-only" for="login-password">Password</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.5" />
+                      <path d="M8 10.5V7.5C8 5.29 9.79 3.5 12 3.5C14.21 3.5 16 5.29 16 7.5V10.5" stroke-linecap="round" />
+                      <circle cx="12" cy="15.2" r="1.2" fill="currentColor" stroke="none" />
+                    </svg>
+                  </span>
+                  <input
+                    id="login-password"
+                    name="password"
+                    type="password"
+                    autocomplete="current-password"
+                    placeholder="Password"
+                    required
+                  />
+                  <button
+                    type="button"
+                    class="toggle-pw-btn"
+                    data-target="login-password"
+                    aria-label="Show password"
+                    aria-pressed="false"
+                  >
+                    <svg class="icon-eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path d="M2.2 12C4.6 7.6 8 5.5 12 5.5C16 5.5 19.4 7.6 21.8 12C19.4 16.4 16 18.5 12 18.5C8 18.5 4.6 16.4 2.2 12Z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                    <svg class="icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" hidden>
+                      <path d="M3 3L21 21" stroke-linecap="round" />
+                      <path d="M10.6 5.7C11.06 5.57 11.53 5.5 12 5.5C16 5.5 19.4 7.6 21.8 12C20.9 13.66 19.83 14.98 18.6 16" stroke-linecap="round" />
+                      <path d="M14.5 14.5C13.84 15.14 12.96 15.5 12 15.5C10.07 15.5 8.5 13.93 8.5 12C8.5 11.04 8.86 10.16 9.5 9.5" stroke-linecap="round" />
+                      <path d="M6.4 7.4C4.76 8.56 3.34 10.12 2.2 12C4.6 16.4 8 18.5 12 18.5C13.48 18.5 14.88 18.2 16.16 17.64" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Optional Admin TOTP MFA Field (shown cleanly when challenged) -->
+              <div class="field-group" id="mfa-group" hidden>
+                <label class="sr-only" for="login-totp">Authenticator 6-digit code</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path d="M12 3L19 6V11.5C19 16 15.9 19.9 12 21C8.1 19.9 5 16 5 11.5V6L12 3Z" />
+                      <path d="M9.5 12L11.2 13.8L14.8 10" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="login-totp"
+                    name="totp_code"
+                    type="text"
+                    inputmode="numeric"
+                    maxlength="6"
+                    placeholder="Authenticator 6-digit MFA code"
+                  />
+                </div>
+              </div>
+
+              <div class="forgot-row stagger-item" style="--stagger: 5;">
+                <button type="button" class="link-btn" id="goto-recover-btn">
+                  Forgot password?
+                </button>
+              </div>
+
+              <div class="stagger-item" style="--stagger: 6;">
+                <button type="submit" class="primary-cta-btn" id="btn-sign-in">
+                  <span class="btn-label">Sign In</span>
+                  <span class="btn-arrow" aria-hidden="true">&rarr;</span>
+                  <span class="btn-spinner" aria-hidden="true" hidden></span>
+                </button>
+              </div>
+            </form>
+
+            <div class="divider-footer stagger-item" style="--stagger: 7;">
+              <span class="divider-line" aria-hidden="true"></span>
+              <span class="divider-text">New to CareerLens AI?</span>
+              <button type="button" class="link-btn link-btn-bold" id="goto-register-btn">
+                Create account
+              </button>
+              <span class="divider-line" aria-hidden="true"></span>
+            </div>
+          </div>
+
+          <!-- VIEW 2: REGISTRATION -->
+          <div class="auth-view" id="view-register" data-view="register" hidden>
+            <h1 class="auth-heading">Create account</h1>
+            <p class="auth-subtitle">Start your personalized IT career journey.</p>
+
+            <form class="auth-form auth-form-compact" id="form-register" novalidate>
+              <div class="field-group">
+                <label class="sr-only" for="reg-full-name">Full Name</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <circle cx="12" cy="8" r="3.5" />
+                      <path d="M5 19.5C5.8 16.4 8.6 14.5 12 14.5C15.4 14.5 18.2 16.4 19 19.5" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="reg-full-name"
+                    name="full_name"
+                    type="text"
+                    autocomplete="name"
+                    placeholder="Full Name (e.g. Rohan Sharma)"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="sr-only" for="reg-username">Username</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path d="M12 16C14.21 16 16 14.21 16 12C16 9.79 14.21 8 12 8C9.79 8 8 9.79 8 12C8 14.21 9.79 16 12 16Z" />
+                      <path d="M16 8V13.5C16 14.88 17.12 16 18.5 16C19.88 16 21 14.5 21 12C21 7.03 16.97 3 12 3C7.03 3 3 7.03 3 12C3 16.97 7.03 21 12 21C14.1 21 16 20.28 17.5 19.08" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="reg-username"
+                    name="username"
+                    type="text"
+                    autocomplete="username"
+                    placeholder="Username (3-32 lowercase chars)"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="sr-only" for="reg-email">Email Address</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="3" y="5" width="18" height="14" rx="2.5" />
+                      <path d="M3.8 6.5L12 12.8L20.2 6.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="reg-email"
+                    name="email"
+                    type="email"
+                    autocomplete="email"
+                    placeholder="Email address (e.g. rohan@example.in)"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="sr-only" for="reg-password">Create Password</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.5" />
+                      <path d="M8 10.5V7.5C8 5.29 9.79 3.5 12 3.5C14.21 3.5 16 5.29 16 7.5V10.5" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="reg-password"
+                    name="password"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="Password (8+ chars, upper, lower, digit)"
+                    required
+                  />
+                  <button
+                    type="button"
+                    class="toggle-pw-btn"
+                    data-target="reg-password"
+                    aria-label="Show password"
+                    aria-pressed="false"
+                  >
+                    <svg class="icon-eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path d="M2.2 12C4.6 7.6 8 5.5 12 5.5C16 5.5 19.4 7.6 21.8 12C19.4 16.4 16 18.5 12 18.5C8 18.5 4.6 16.4 2.2 12Z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                    <svg class="icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" hidden>
+                      <path d="M3 3L21 21" stroke-linecap="round" />
+                      <path d="M10.6 5.7C11.06 5.57 11.53 5.5 12 5.5C16 5.5 19.4 7.6 21.8 12C20.9 13.66 19.83 14.98 18.6 16" stroke-linecap="round" />
+                      <path d="M6.4 7.4C4.76 8.56 3.34 10.12 2.2 12C4.6 16.4 8 18.5 12 18.5C13.48 18.5 14.88 18.2 16.16 17.64" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
+                <div class="pw-strength" id="reg-pw-strength" hidden>
+                  <div class="pw-strength-track">
+                    <div class="pw-strength-fill" id="reg-pw-bar"></div>
+                  </div>
+                  <span class="pw-strength-label" id="reg-pw-label"></span>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="sr-only" for="reg-confirm">Confirm Password</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.5" />
+                      <path d="M8 10.5V7.5C8 5.29 9.79 3.5 12 3.5C14.21 3.5 16 5.29 16 7.5V10.5" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="reg-confirm"
+                    name="confirm_password"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="Confirm password"
+                    required
+                  />
+                </div>
+              </div>
+
+              <label class="terms-check" for="reg-terms">
+                <input type="checkbox" id="reg-terms" name="terms_accepted" />
+                <span>I acknowledge CareerLens AI Terms of Use and local-first Privacy Policy</span>
+              </label>
+
+              <button type="submit" class="primary-cta-btn" id="btn-create-account">
+                <span class="btn-label">Create Account</span>
+                <span class="btn-arrow" aria-hidden="true">&rarr;</span>
+                <span class="btn-spinner" aria-hidden="true" hidden></span>
+              </button>
+            </form>
+
+            <div class="divider-footer">
+              <span class="divider-line" aria-hidden="true"></span>
+              <span class="divider-text">Already have an account?</span>
+              <button type="button" class="link-btn link-btn-bold" id="back-to-login-from-reg">
+                Sign In
+              </button>
+              <span class="divider-line" aria-hidden="true"></span>
+            </div>
+          </div>
+
+          <!-- VIEW 3: PASSWORD RECOVERY -->
+          <div class="auth-view" id="view-recover" data-view="recover" hidden>
+            <h1 class="auth-heading">Reset password</h1>
+            <p class="auth-subtitle">Redeem an admin-issued single-use recovery token.</p>
+
+            <form class="auth-form" id="form-recover" novalidate>
+              <div class="field-group">
+                <label class="sr-only" for="rec-identifier">Username or Email</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="3" y="5" width="18" height="14" rx="2.5" />
+                      <path d="M3.8 6.5L12 12.8L20.2 6.5" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="rec-identifier"
+                    name="identifier"
+                    type="text"
+                    placeholder="Username or email"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="sr-only" for="rec-token">One-Time Recovery Token</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <circle cx="8" cy="15" r="4" />
+                      <path d="M11.2 12.2L19 4.5M16 7.5L18.5 10" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="rec-token"
+                    name="token"
+                    type="text"
+                    placeholder="One-time recovery token"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="sr-only" for="rec-password">New Password</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.5" />
+                      <path d="M8 10.5V7.5C8 5.29 9.79 3.5 12 3.5C14.21 3.5 16 5.29 16 7.5V10.5" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="rec-password"
+                    name="new_password"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="New password"
+                    required
+                  />
+                  <button
+                    type="button"
+                    class="toggle-pw-btn"
+                    data-target="rec-password"
+                    aria-label="Show password"
+                    aria-pressed="false"
+                  >
+                    <svg class="icon-eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <path d="M2.2 12C4.6 7.6 8 5.5 12 5.5C16 5.5 19.4 7.6 21.8 12C19.4 16.4 16 18.5 12 18.5C8 18.5 4.6 16.4 2.2 12Z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                    <svg class="icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" hidden>
+                      <path d="M3 3L21 21" stroke-linecap="round" />
+                      <path d="M10.6 5.7C11.06 5.57 11.53 5.5 12 5.5C16 5.5 19.4 7.6 21.8 12C20.9 13.66 19.83 14.98 18.6 16" stroke-linecap="round" />
+                      <path d="M6.4 7.4C4.76 8.56 3.34 10.12 2.2 12C4.6 16.4 8 18.5 12 18.5C13.48 18.5 14.88 18.2 16.16 17.64" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="sr-only" for="rec-confirm">Confirm New Password</label>
+                <div class="input-shell">
+                  <span class="input-icon-left" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                      <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.5" />
+                      <path d="M8 10.5V7.5C8 5.29 9.79 3.5 12 3.5C14.21 3.5 16 5.29 16 7.5V10.5" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <input
+                    id="rec-confirm"
+                    name="confirm_password"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="Confirm new password"
+                    required
+                  />
+                </div>
+              </div>
+
+              <button type="submit" class="primary-cta-btn" id="btn-reset-password">
+                <span class="btn-label">Update Password</span>
+                <span class="btn-arrow" aria-hidden="true">&rarr;</span>
+                <span class="btn-spinner" aria-hidden="true" hidden></span>
+              </button>
+            </form>
+
+            <div class="divider-footer">
+              <span class="divider-line" aria-hidden="true"></span>
+              <span class="divider-text">Remembered your password?</span>
+              <button type="button" class="link-btn link-btn-bold" id="back-to-login-from-rec">
+                Sign In
+              </button>
+              <span class="divider-line" aria-hidden="true"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT PANEL (55% Desktop): Layered 3D Parallax & Showcase Stage -->
+      <section class="right-panel" aria-label="CareerLens AI visual showcase">
+        <!-- Layered soft lavender-purple curved background shapes -->
+        <div class="showcase-curves" aria-hidden="true">
+          <div class="parallax-layer curve-layer-1" data-depth="0.015">
+            <svg class="wave-bg-top" viewBox="0 0 800 520" fill="none" preserveAspectRatio="none">
+              <path
+                d="M120,-40 C260,80 390,140 560,70 C700,14 780,100 840,190 L840,-40 Z"
+                fill="url(#rightTopWave)"
+              />
+              <defs>
+                <linearGradient id="rightTopWave" x1="160" y1="0" x2="780" y2="260" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#D7CEFD" stop-opacity="0.65" />
+                  <stop offset="1" stop-color="#E7DFFE" stop-opacity="0.2" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div class="parallax-layer curve-layer-2" data-depth="0.024">
+            <svg class="wave-bg-hills" viewBox="0 0 900 460" fill="none" preserveAspectRatio="none">
+              <path
+                d="M-20,395 C140,255 315,270 465,330 C615,390 735,235 920,175 L920,460 L-20,460 Z"
+                fill="url(#hillSoft)"
+              />
+              <path
+                d="M320,460 C465,410 565,345 695,280 C785,235 860,185 920,145 L920,460 Z"
+                fill="url(#hillDeep)"
+              />
+              <defs>
+                <linearGradient id="hillSoft" x1="0" y1="220" x2="900" y2="460" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#DDD6FE" stop-opacity="0.52" />
+                  <stop offset="1" stop-color="#C4B5FD" stop-opacity="0.42" />
+                </linearGradient>
+                <linearGradient id="hillDeep" x1="420" y1="260" x2="900" y2="440" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#9066FF" stop-opacity="0.34" />
+                  <stop offset="1" stop-color="#6B46F8" stop-opacity="0.50" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+        </div>
+
+        <div class="showcase-content">
+          <div class="showcase-header stagger-item" style="--stagger: 1;">
+            <h2 class="showcase-headline">
+              Discover. Plan.
+              <span class="grow-wrap">
+                <span class="headline-grow">Grow.</span>
+                <svg class="grow-swoosh" viewBox="0 0 132 18" fill="none" aria-hidden="true">
+                  <path
+                    d="M4 12.5C38 5.2 92 3.8 128 11.2"
+                    stroke="url(#swooshGrad)"
+                    stroke-width="4.5"
+                    stroke-linecap="round"
+                  />
+                  <defs>
+                    <linearGradient id="swooshGrad" x1="4" y1="10" x2="128" y2="10" gradientUnits="userSpaceOnUse">
+                      <stop stop-color="#9A72FF" />
+                      <stop offset="1" stop-color="#5B3CF5" />
+                    </linearGradient>
+                  </defs>
+                </svg>
+              </span>
+            </h2>
+            <p class="showcase-sub">Build your future with confidence.</p>
+          </div>
+
+          <!-- Layered Interactive 3D Parallax Scene -->
+          <div class="scene-stage" id="scene-stage" aria-hidden="true">
+            <div class="parallax-layer ambient-halo" data-depth="0.02"></div>
+
+            <!-- Floating 3D Glass Icon 1: Graduation Cap -->
+            <div class="parallax-layer tile-anchor tile-grad" data-depth="0.082">
+              <div class="glass-tile float-grad">
+                <svg class="tile-svg" viewBox="0 0 48 48" fill="none">
+                  <defs>
+                    <linearGradient id="gradCapFill" x1="8" y1="12" x2="40" y2="38" gradientUnits="userSpaceOnUse">
+                      <stop stop-color="#7B4EFF" />
+                      <stop offset="1" stop-color="#4B2CD8" />
+                    </linearGradient>
+                  </defs>
+                  <path d="M24 10L4 19.5L24 29L44 19.5L24 10Z" fill="url(#gradCapFill)" />
+                  <path d="M12 25.2V33.6C12 36.2 17.4 39 24 39C30.6 39 36 36.2 36 33.6V25.2L24 30.8L12 25.2Z" fill="#5D37E6" />
+                  <path d="M40.5 21V32.5" stroke="#5D37E6" stroke-width="2.6" stroke-linecap="round" />
+                  <circle cx="40.5" cy="34" r="2.3" fill="#4B2CD8" />
+                </svg>
+              </div>
+            </div>
+
+            <!-- Floating 3D Glass Icon 2: Growth Bar Chart + Arrow -->
+            <div class="parallax-layer tile-anchor tile-chart" data-depth="0.095">
+              <div class="glass-tile float-chart">
+                <svg class="tile-svg" viewBox="0 0 48 48" fill="none">
+                  <defs>
+                    <linearGradient id="chartFill" x1="10" y1="10" x2="38" y2="38" gradientUnits="userSpaceOnUse">
+                      <stop stop-color="#7C4FFF" />
+                      <stop offset="1" stop-color="#4A2AD8" />
+                    </linearGradient>
+                  </defs>
+                  <path d="M11 21L21 13L27 17.5L36.5 9.5" stroke="url(#chartFill)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M31.5 9H37.2V14.7" stroke="url(#chartFill)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+                  <rect x="10.5" y="29" width="6.5" height="10.5" rx="2" fill="url(#chartFill)" />
+                  <rect x="20.7" y="23.5" width="6.5" height="16" rx="2" fill="url(#chartFill)" />
+                  <rect x="31" y="17.5" width="6.5" height="22" rx="2" fill="url(#chartFill)" />
+                </svg>
+              </div>
+            </div>
+
+            <!-- Floating 3D Glass Icon 3: Briefcase -->
+            <div class="parallax-layer tile-anchor tile-briefcase" data-depth="0.075">
+              <div class="glass-tile float-briefcase">
+                <svg class="tile-svg" viewBox="0 0 48 48" fill="none">
+                  <defs>
+                    <linearGradient id="caseFill" x1="8" y1="12" x2="40" y2="38" gradientUnits="userSpaceOnUse">
+                      <stop stop-color="#794BFF" />
+                      <stop offset="1" stop-color="#4B2CD8" />
+                    </linearGradient>
+                  </defs>
+                  <path d="M18 15V12.5C18 10.8 19.3 9.5 21 9.5H27C28.7 9.5 30 10.8 30 12.5V15" stroke="#5331E2" stroke-width="3.2" stroke-linecap="round" />
+                  <rect x="8" y="15" width="32" height="23" rx="5.5" fill="url(#caseFill)" />
+                  <path d="M8 24.5C16.8 27.6 31.2 27.6 40 24.5" stroke="#EDE9FE" stroke-opacity="0.45" stroke-width="1.8" />
+                  <rect x="21" y="23" width="6" height="4.5" rx="1.5" fill="#F5F3FF" />
+                </svg>
+              </div>
+            </div>
+
+            <!-- Potted Plant Sprite (Lower Left Foreground) -->
+            <div class="parallax-layer prop-plant-anchor" data-depth="0.032">
+              <div class="prop-shadow plant-shadow"></div>
+              <img
+                class="prop-plant-img sway-plant"
+                src="./assets/auth_plant_pot.webp"
+                alt=""
+                draggable="false"
+              />
+            </div>
+
+            <!-- Primary 3D Character on Purple Beanbag Sprite (Center) -->
+            <div class="parallax-layer character-anchor" data-depth="0.048">
+              <div class="prop-shadow character-shadow"></div>
+              <img
+                class="character-img float-character"
+                src="./assets/auth_character_beanbag.webp"
+                alt=""
+                draggable="false"
+              />
+            </div>
+
+            <!-- Purple Book Stack Sprite (Lower Right Foreground) -->
+            <div class="parallax-layer prop-books-anchor" data-depth="0.064">
+              <div class="prop-shadow books-shadow"></div>
+              <img
+                class="prop-books-img"
+                src="./assets/auth_books_stack.webp"
+                alt=""
+                draggable="false"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
