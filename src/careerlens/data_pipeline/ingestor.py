@@ -125,6 +125,9 @@ def stage_dataset_bundle(
                     occ.description,
                     cat_id,
                     occ.source_attribution,
+                    occ.career_domain or occ.category_name,
+                    occ.role_origin,
+                    json.dumps(occ.profile_metadata, ensure_ascii=False),
                 )
             )
 
@@ -132,8 +135,9 @@ def stage_dataset_bundle(
             """
             INSERT INTO occupations (
                 dataset_version_id, occupation_code, isco_group, nco_2015_code,
-                title, alt_labels_json, description, category_id, source_attribution, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0);
+                title, alt_labels_json, description, category_id, source_attribution,
+                career_domain, role_origin, profile_metadata_json, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0);
             """,
             occ_rows_to_insert,
         )
@@ -225,9 +229,9 @@ def activate_dataset_version(
         prior_active = conn.execute(
             """
             SELECT id FROM dataset_versions
-            WHERE dataset_name = ? AND validation_status = 'active' AND id != ?;
+            WHERE validation_status = 'active' AND id != ?;
             """,
-            (dataset_name, dataset_version_id),
+            (dataset_version_id,),
         ).fetchall()
         prior_ids = [int(r["id"]) for r in prior_active]
 
@@ -338,3 +342,86 @@ def get_active_dataset_summary(db_path: Path) -> dict[str, Any] | None:
         }
     finally:
         conn.close()
+
+
+def load_processed_dataset_bundle(bundle_json_path: Path) -> ValidatedDatasetBundle:
+    """Load and validate a pre-built processed taxonomy JSON file without network calls."""
+    payload = json.loads(bundle_json_path.read_text(encoding="utf-8"))
+    bundle_dict = payload.get("bundle") if isinstance(payload, dict) and "bundle" in payload else payload
+    return ValidatedDatasetBundle.model_validate(bundle_dict)
+
+
+def ensure_active_dataset_loaded(
+    db_path: Path,
+    *,
+    processed_dir: Path,
+    backups_dir: Path | None = None,
+    preferred_filenames: tuple[str, ...] = (
+        "india_it_taxonomy_v2.json",
+        "india_it_taxonomy_v1.json",
+    ),
+    actor_username: str = "system_bootstrap",
+) -> DatasetIngestResult | None:
+    """Idempotently load and activate the newest bundled IT taxonomy on clean or older DBs."""
+    bundle_path: Path | None = None
+    for name in preferred_filenames:
+        candidate = processed_dir / name
+        if candidate.is_file():
+            bundle_path = candidate
+            break
+    if bundle_path is None:
+        return None
+
+    bundle = load_processed_dataset_bundle(bundle_path)
+    conn = get_connection(db_path, read_only=True)
+    has_user_data = False
+    active_row: Any = None
+    try:
+        active_row = conn.execute(
+            """
+            SELECT id, dataset_name, version_tag, checksum_sha256
+            FROM dataset_versions
+            WHERE validation_status = 'active'
+            ORDER BY id DESC
+            LIMIT 1;
+            """
+        ).fetchone()
+        if active_row is not None and str(active_row["checksum_sha256"]) == bundle.checksum_sha256:
+            return DatasetIngestResult(
+                dataset_version_id=int(active_row["id"]),
+                validation_status="active",
+                already_existed=True,
+                summary=bundle.summary,
+            )
+        # Skip automatic replacement if admin manually activated a newer custom version
+        if (
+            active_row is not None
+            and str(active_row["version_tag"]).startswith("v")
+            and str(active_row["version_tag"]) > bundle.version_tag
+        ):
+            return None
+        user_cnt = conn.execute("SELECT COUNT(*) FROM users;").fetchone()[0]
+        res_cnt = conn.execute("SELECT COUNT(*) FROM resumes;").fetchone()[0]
+        has_user_data = (int(user_cnt) + int(res_cnt)) > 0
+    finally:
+        conn.close()
+
+    if has_user_data and backups_dir is not None:
+        from careerlens.security.backup import create_verified_backup
+
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        create_verified_backup(
+            db_path,
+            backups_dir,
+            actor_username=actor_username,
+        )
+
+    res = stage_dataset_bundle(db_path, bundle, actor_username=actor_username)
+    if res.validation_status != "active":
+        activate_dataset_version(
+            db_path,
+            res.dataset_version_id,
+            actor_username=actor_username,
+        )
+        return res.model_copy(update={"validation_status": "active"})
+    return res

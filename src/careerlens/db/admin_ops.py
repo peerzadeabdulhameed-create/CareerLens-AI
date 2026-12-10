@@ -1151,8 +1151,23 @@ def get_job_feed_admin_details(
     try:
         provider_status = [
             {
+                "Provider": "Official Tech Company Feeds",
+                "Mode": "Direct Zero-Auth Career JSON (Amazon, AWS, Oracle, AMD, Freshworks, Adobe, Swiggy)",
+                "Credentials": "Not Required (Active)",
+            },
+            {
                 "Provider": "JobsForce India",
                 "Mode": "Public Zero-Auth API (category=IT)",
+                "Credentials": "Not Required (Active)",
+            },
+            {
+                "Provider": "Greenhouse Public API",
+                "Mode": "Public Zero-Auth Company Boards",
+                "Credentials": "Not Required (Active)",
+            },
+            {
+                "Provider": "Lever Public API",
+                "Mode": "Public Zero-Auth Company Postings",
                 "Credentials": "Not Required (Active)",
             },
             {

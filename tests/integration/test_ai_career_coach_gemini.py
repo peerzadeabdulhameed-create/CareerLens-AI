@@ -23,6 +23,7 @@ from careerlens.db.repositories import (
 from careerlens.db.schema import init_database
 from careerlens.nlp.ai_coach import (
     SUGGESTED_COACH_QUESTIONS,
+    _candidate_models,
     get_cached_gemini_status,
     list_supported_gemini_models,
     sanitize_workspace_context,
@@ -154,25 +155,40 @@ def test_gemini_sdk_verification_streaming_and_error_handling(tmp_path: Path) ->
     assert "FastAPI" in streamed
     assert outcome["status"] == "live_ai"
 
-    # 3. Consent revoked blocks outbound network traffic completely
-    called = False
+    # 3. Workspace sharing disabled still allows general Gemini chat, but strips all workspace data
+    captured_payloads: list[str] = []
 
-    def _fail_if_called(_req: httpx.Request) -> httpx.Response:
-        nonlocal called
-        called = True
-        return httpx.Response(500)
+    def _capture_general_chat(req: httpx.Request) -> httpx.Response:
+        captured_payloads.append(req.content.decode("utf-8", errors="ignore"))
+        sse_payload = json.dumps(
+            {"candidates": [{"content": {"parts": [{"text": "Focus on DSA and system design."}]}}]}
+        )
+        return httpx.Response(
+            200,
+            content=f"data: {sse_payload}\n\n".encode(),
+            headers={"content-type": "text/event-stream"},
+        )
 
     c_iter, c_out = stream_coach_reply(
         settings=cfg,
-        question="Should not leave locally",
+        question="How should I prepare for backend interviews?",
         consent_external_ai=False,
-        workspace_context={},
-        transport=httpx.MockTransport(_fail_if_called),
+        workspace_context={
+            "top_role": "PRIVATE_TARGET_ROLE_SHOULD_NOT_SEND",
+            "extracted_skills": ["PRIVATE_SKILL_ABC"],
+            "readiness_score": 88.5,
+        },
+        transport=httpx.MockTransport(_capture_general_chat),
         db_path=db_path,
     )
-    _ = "".join(c_iter)
-    assert called is False
-    assert c_out["status"] == "consent_required"
+    general_reply = "".join(c_iter)
+    assert "DSA" in general_reply
+    assert c_out["status"] == "live_ai"
+    assert c_out["workspace_context_shared"] is False
+    assert c_out["used_context_summary"] == {}
+    assert captured_payloads
+    assert "PRIVATE_TARGET_ROLE_SHOULD_NOT_SEND" not in captured_payloads[0]
+    assert "PRIVATE_SKILL_ABC" not in captured_payloads[0]
 
     # 4. Invalid API key (401), Unsupported model (404), Quota (429), Timeout & Empty response
     v_bad_key = verify_gemini_connection(
@@ -238,6 +254,25 @@ def test_gemini_sdk_verification_streaming_and_error_handling(tmp_path: Path) ->
     )
     assert v_empty.connected is False
     assert v_empty.status == "empty_response"
+
+    v_503 = verify_gemini_connection(
+        cfg,
+        db_path=db_path,
+        transport=_make_gemini_transport(
+            generate_status=503,
+            error_message="This model is currently experiencing high demand.",
+        ),
+    )
+    assert v_503.connected is False
+    assert v_503.status == "provider_error"
+    assert v_503.http_status == 503
+    assert "503 UNAVAILABLE" in v_503.message
+    assert _candidate_models("gemini-flash-latest", allow_fallback=False) == (
+        "gemini-flash-latest",
+    )
+    live_candidates = _candidate_models("gemini-flash-latest", allow_fallback=True)
+    assert live_candidates[0] == "gemini-flash-latest"
+    assert "gemini-3.5-flash-lite" in live_candidates
 
 
 def test_multichat_migration_rename_delete_regenerate_and_admin_ai_panel(
@@ -371,6 +406,8 @@ def test_multichat_migration_rename_delete_regenerate_and_admin_ai_panel(
     at_coach.run()
     assert not at_coach.exception
     assert not any("MODULE 4" in md.value for md in at_coach.markdown)
+    assert not any("Enable Gemini" in cb.label for cb in at_coach.checkbox)
+    assert not any("Privacy & AI Consent" in md.value for md in at_coach.markdown)
     assert len(at_coach.warning) == 0
 
     [b for b in at_coach.button if b.label == "Which career is right for me?"][0].click().run()
@@ -397,3 +434,44 @@ render_admin_monitoring_page()
     assert not at_adm.exception
     assert len(at_adm.error) == 0
     assert any(b.label == "Test Gemini Connection" for b in at_adm.button)
+
+
+def test_coach_context_controls_and_composer_asset_existence(tmp_path: Path) -> None:
+    """Verify plus-menu profile/resume toggles and custom composer assets exist cleanly."""
+    from views.coach_view import _build_workspace_context
+
+    from careerlens.db.repositories import upsert_user_career_profile
+
+    db_path = tmp_path / "ctx_ctrl.db"
+    init_database(db_path)
+    user = register_user(
+        db_path,
+        username="ctx.user",
+        email="ctx@example.in",
+        full_name="Riya Sen",
+        password="ContextPass2026",
+    )
+    upsert_user_career_profile(
+        db_path,
+        actor=user,
+        target_user_id=user.id,
+        target_category_name="Backend Development",
+        preferred_city="Pune",
+        remote_preference="hybrid",
+        experience_level="fresher",
+        weekly_study_hours=10,
+        self_assessed_skills=["Docker", "Linux"],
+    )
+
+    ctx_on = _build_workspace_context(db_path, user, use_resume=False, include_profile=True)
+    assert ctx_on["target_category"] == "Backend Development"
+    assert "Docker" in ctx_on["extracted_skills"]
+
+    ctx_off = _build_workspace_context(db_path, user, use_resume=False, include_profile=False)
+    assert ctx_off["target_category"] is None
+    assert ctx_off["extracted_skills"] == []
+
+    comp_dir = PROJECT_ROOT / "src" / "careerlens" / "ui" / "coach_composer"
+    assert (comp_dir / "index.html").is_file()
+    assert (comp_dir / "styles.css").is_file()
+    assert (comp_dir / "app.js").is_file()

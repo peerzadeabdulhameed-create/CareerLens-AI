@@ -47,6 +47,9 @@ class OccupationProfile(BaseModel):
     nco_2015_code: str | None = None
     title: str
     category_name: str
+    career_domain: str = ""
+    role_origin: str = "official_occupation"
+    profile_metadata: dict[str, Any] = {}
     alt_labels: tuple[str, ...] = ()
     description: str
     source_attribution: str
@@ -63,6 +66,9 @@ class OccupationRecommendation(BaseModel):
     occupation_code: str
     title: str
     category_name: str
+    career_domain: str = ""
+    role_origin: str = "official_occupation"
+    profile_metadata: dict[str, Any] = {}
     isco_group: str
     nco_2015_code: str | None = None
     source_attribution: str
@@ -85,18 +91,36 @@ def load_active_occupation_profiles(db_path: Path) -> tuple[OccupationProfile, .
     """Load all active IT occupations and their essential/optional skills from SQLite."""
     conn = get_connection(db_path, read_only=True)
     try:
+        occ_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(occupations);").fetchall()
+        }
+        domain_expr = (
+            "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
+        )
+        origin_expr = (
+            "o.role_origin"
+            if "role_origin" in occ_cols
+            else "'official_occupation' AS role_origin"
+        )
+        meta_expr = (
+            "o.profile_metadata_json"
+            if "profile_metadata_json" in occ_cols
+            else "'{}' AS profile_metadata_json"
+        )
         occ_rows = conn.execute(
-            """
+            f"""
             SELECT
                 o.id, o.occupation_code, o.isco_group, o.nco_2015_code, o.title,
                 o.alt_labels_json, o.description, o.source_attribution,
+                {domain_expr}, {origin_expr}, {meta_expr},
                 c.name AS category_name
             FROM occupations o
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
             INNER JOIN it_categories c ON c.id = o.category_id
             WHERE dv.validation_status = 'active' AND o.is_active = 1
             ORDER BY o.id ASC;
-            """
+            """  # noqa: S608 - static PRAGMA-guarded column expressions
         ).fetchall()
 
         if not occ_rows:
@@ -141,6 +165,12 @@ def load_active_occupation_profiles(db_path: Path) -> tuple[OccupationProfile, .
     for row in occ_rows:
         oid = int(row["id"])
         alts = tuple(json.loads(row["alt_labels_json"] or "[]"))
+        try:
+            meta = json.loads(row["profile_metadata_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
         profiles.append(
             OccupationProfile(
                 occupation_id=oid,
@@ -149,6 +179,9 @@ def load_active_occupation_profiles(db_path: Path) -> tuple[OccupationProfile, .
                 nco_2015_code=row["nco_2015_code"],
                 title=str(row["title"]),
                 category_name=str(row["category_name"]),
+                career_domain=str(row["career_domain"] or row["category_name"]),
+                role_origin=str(row["role_origin"] or "official_occupation"),
+                profile_metadata=meta,
                 alt_labels=alts,
                 description=str(row["description"]),
                 source_attribution=str(row["source_attribution"]),
@@ -202,8 +235,35 @@ _HIERARCHY_PARENTS: dict[str, tuple[str, ...]] = {
         "r",
         "dart",
         "scala",
+        "bash",
         "object-oriented programming",
         "web programming",
+    ),
+    "web programming": (
+        "html",
+        "css",
+        "tailwind css",
+        "javascript",
+        "typescript",
+        "react",
+        "angular",
+        "vue.js",
+        "next.js",
+        "gsap",
+        "three.js",
+        "webgl",
+        "react three fiber",
+        "node.js",
+        "express.js",
+        "nestjs",
+        "fastapi",
+        "django",
+        "flask",
+        "spring boot",
+        "asp.net core",
+        "rest apis",
+        "graphql",
+        "websockets",
     ),
     "database management systems": (
         "sql",
@@ -213,6 +273,8 @@ _HIERARCHY_PARENTS: dict[str, tuple[str, ...]] = {
         "nosql",
         "mongodb",
         "redis",
+        "elasticsearch",
+        "database design",
         "oracle",
         "dbms",
         "rdbms",
@@ -225,7 +287,80 @@ _HIERARCHY_PARENTS: dict[str, tuple[str, ...]] = {
         "nosql",
         "mongodb",
         "redis",
+        "elasticsearch",
+        "database design",
         "database management systems",
+    ),
+    "cloud technologies": (
+        "aws",
+        "azure",
+        "google cloud",
+        "docker",
+        "kubernetes",
+        "terraform",
+        "ci/cd",
+        "jenkins",
+        "github actions",
+        "monitoring",
+        "linux",
+    ),
+    "cyber security": (
+        "network security",
+        "secure coding",
+        "owasp",
+        "vulnerability assessment",
+        "cryptography",
+        "identity management",
+        "siem",
+        "incident response",
+        "penetration testing",
+        "ethical hacking",
+    ),
+    "machine learning": (
+        "scikit-learn",
+        "tensorflow",
+        "pytorch",
+        "hugging face transformers",
+        "opencv",
+        "llms",
+        "rag",
+        "embeddings",
+        "vector databases",
+        "ai agents",
+        "model evaluation",
+    ),
+    "natural language processing": (
+        "llms",
+        "rag",
+        "embeddings",
+        "vector databases",
+        "ai agents",
+        "hugging face transformers",
+        "nlp",
+    ),
+    "data science": (
+        "pandas",
+        "numpy",
+        "scikit-learn",
+        "apache spark",
+        "kafka",
+        "airflow",
+        "etl",
+        "data warehouses",
+        "distributed processing",
+        "power bi",
+        "tableau",
+    ),
+    "execute software tests": (
+        "pytest",
+        "junit",
+        "selenium",
+        "playwright",
+        "postman",
+        "api testing",
+        "unit testing",
+        "integration testing",
+        "performance testing",
     ),
 }
 
@@ -395,6 +530,9 @@ class CareerMatcher:
             occupation_code=profile.occupation_code,
             title=profile.title,
             category_name=profile.category_name,
+            career_domain=profile.career_domain or profile.category_name,
+            role_origin=profile.role_origin,
+            profile_metadata=profile.profile_metadata,
             isco_group=profile.isco_group,
             nco_2015_code=profile.nco_2015_code,
             source_attribution=profile.source_attribution,

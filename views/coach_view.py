@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,22 +28,69 @@ from careerlens.db.repositories import (
     list_user_recommendations,
     list_user_resumes,
     rename_ai_coach_conversation,
-    update_privacy_preferences,
 )
-from careerlens.nlp.ai_coach import (
-    SUGGESTED_COACH_CARDS,
-    get_cached_gemini_status,
-    stream_coach_reply,
+from careerlens.nlp.ai_coach import SUGGESTED_COACH_CARDS, stream_coach_reply
+from careerlens.nlp.coach_visuals import (
+    filter_ranked_vacancies_for_query,
+    plan_coach_response_intent,
 )
-from careerlens.ui.components import esc, load_asset_data_uri
-from careerlens.ui.runtime import get_runtime_settings, require_page_access
+from careerlens.nlp.pipeline import process_and_store_resume
+from careerlens.providers.base import JobSearchQuery, is_valid_http_url
+from careerlens.providers.companies import match_employer_from_text
+from careerlens.providers.job_matcher import VacancyMatchInput, rank_vacancies_for_candidate
+from careerlens.providers.manager import JobSearchManager, list_cached_vacancies
+from careerlens.ui.coach_visual_renderer import render_coach_visual_block
+from careerlens.ui.components import (
+    esc,
+    format_internship_compensation_badge,
+    load_asset_data_uri,
+)
+from careerlens.ui.runtime import (
+    SESSION_SELECTED_RESUME_ID,
+    get_career_matcher_cached,
+    get_runtime_settings,
+    get_skill_vocabulary_cached,
+    require_page_access,
+)
 
 _COACH_STAGE_DIR = (
     Path(__file__).resolve().parents[1] / "src" / "careerlens" / "ui" / "coach_stage"
 )
+_COACH_COMPOSER_DIR = (
+    Path(__file__).resolve().parents[1] / "src" / "careerlens" / "ui" / "coach_composer"
+)
+logger = logging.getLogger(__name__)
+
+
+def _inline_typing_markup() -> str:
+    """Render an inline, non-blocking AI typing indicator inside the chat feed."""
+    return (
+        '<div class="cl-coach-typing-card" data-cl-server-typing="1" '
+        'role="status" aria-live="polite">'
+        '<span class="cl-coach-typing-badge">AI</span>'
+        '<span class="cl-coach-typing-label">CareerLens AI is thinking</span>'
+        '<span class="cl-typing-dots" aria-hidden="true">'
+        "<span></span><span></span><span></span></span></div>"
+    )
+
+
+def _stream_with_typing_handoff(chunks: Any, typing_holder: Any):
+    """Yield streamed chunks while clearing the inline typing indicator on first token."""
+    cleared = False
+    for chunk in chunks:
+        if chunk and not cleared:
+            typing_holder.empty()
+            cleared = True
+        yield chunk
+    if not cleared:
+        typing_holder.empty()
 _careerlens_coach_stage = components.declare_component(
     "careerlens_coach_stage",
     path=str(_COACH_STAGE_DIR),
+)
+_careerlens_coach_composer = components.declare_component(
+    "careerlens_coach_composer",
+    path=str(_COACH_COMPOSER_DIR),
 )
 
 _CARD_ICONS: dict[str, str] = {
@@ -83,15 +132,32 @@ def _format_msg_time(iso_ts: str) -> str:
         return raw[11:16] if len(raw) >= 16 else raw
 
 
-def _build_workspace_context(db_path: Any, user: Any) -> dict[str, Any]:
+def _build_workspace_context(
+    db_path: Any,
+    user: Any,
+    *,
+    selected_resume_id: int | None = None,
+    use_resume: bool = True,
+    include_profile: bool = True,
+) -> dict[str, Any]:
     """Assemble strictly non-PII career intelligence context from SQLite repositories."""
-    profile = get_user_career_profile(db_path, actor=user, target_user_id=user.id)
+    profile = (
+        get_user_career_profile(db_path, actor=user, target_user_id=user.id)
+        if include_profile
+        else {}
+    )
     resumes = [
         r
         for r in list_user_resumes(db_path, actor=user, target_user_id=user.id)
         if r["extraction_status"] == "success"
     ]
-    latest_rid = int(resumes[0]["id"]) if resumes else None
+    latest_rid: int | None = None
+    if use_resume and resumes:
+        valid_ids = {int(r["id"]) for r in resumes}
+        if selected_resume_id is not None and int(selected_resume_id) in valid_ids:
+            latest_rid = int(selected_resume_id)
+        else:
+            latest_rid = int(resumes[0]["id"])
     ext = get_resume_extraction(db_path, actor=user, resume_id=latest_rid) if latest_rid else None
     recs = (
         list_user_recommendations(db_path, actor=user, resume_id=latest_rid) if latest_rid else []
@@ -110,9 +176,10 @@ def _build_workspace_context(db_path: Any, user: Any) -> dict[str, Any]:
         if ext
         else []
     )
-    for sk in profile.get("self_assessed_skills") or []:
-        if sk not in extracted_names:
-            extracted_names.append(sk)
+    if include_profile:
+        for sk in profile.get("self_assessed_skills") or []:
+            if sk not in extracted_names:
+                extracted_names.append(sk)
 
     upcoming = [r for r in roadmap if r["status"] != "completed"]
     next_ms = (
@@ -154,7 +221,134 @@ def _build_workspace_context(db_path: Any, user: Any) -> dict[str, Any]:
         "interview_recent_topics": [
             str(log.get("role_title") or "") for log in interview_logs[:4] if log.get("role_title")
         ],
+        "matching_active_vacancies": _gather_matching_vacancies_for_coach(
+            db_path,
+            extracted_names=extracted_names,
+            profile=profile,
+            ext=ext,
+            recs=recs,
+        ),
     }
+
+
+def _gather_matching_vacancies_for_coach(
+    db_path: Path,
+    *,
+    extracted_names: Sequence[str],
+    profile: dict[str, Any],
+    ext: dict[str, Any] | None,
+    recs: list[dict[str, Any]],
+    job_filter: Any = None,
+    allow_live_fetch: bool = False,
+) -> list[dict[str, Any]]:
+    """Return top live-retrieved active SQLite vacancies matched cleanly for Coach grounding."""
+    comp_filter = str(getattr(job_filter, "company_filter", "") or "").strip()
+    city_filter = str(getattr(job_filter, "city_filter", "") or "")
+    is_intern_q = bool(getattr(job_filter, "internship_only", False))
+    try:
+        cached_jobs = list_cached_vacancies(
+            db_path,
+            company_name=comp_filter or None,
+            employment_type="internship" if is_intern_q else None,
+            limit=120,
+        )
+        # On-demand live fetch for internship or feed-supported company queries
+        if allow_live_fetch and is_intern_q and len(cached_jobs) < 5:
+            settings = get_runtime_settings()
+            mgr = JobSearchManager(settings)
+            role_kws = list(getattr(job_filter, "role_keywords", ()) or ())
+            kw_str = f"{role_kws[0]} intern" if role_kws else "intern"
+            mgr.search_jobs(
+                db_path,
+                JobSearchQuery(
+                    keywords=kw_str,
+                    location=city_filter,
+                    page=1,
+                    results_per_page=20,
+                    remote_only=bool(getattr(job_filter, "remote_only", False)),
+                    employment_type="internship",
+                ),
+                provider_mode="internships_india",
+                include_remote_supplement=True,
+                bypass_cache=False,
+            )
+            cached_jobs = list_cached_vacancies(
+                db_path,
+                company_name=comp_filter or None,
+                employment_type="internship",
+                limit=120,
+            )
+        elif not cached_jobs and comp_filter:
+            emp = match_employer_from_text(comp_filter)
+            if emp and emp.feed_provider:
+                settings = get_runtime_settings()
+                mgr = JobSearchManager(settings)
+                q = JobSearchQuery(
+                    keywords=emp.company_name,
+                    location=city_filter,
+                    page=1,
+                    results_per_page=25,
+                )
+                mgr.search_jobs(
+                    db_path,
+                    q,
+                    provider_mode=emp.feed_provider,
+                    bypass_cache=False,
+                )
+                cached_jobs = list_cached_vacancies(
+                    db_path,
+                    company_name=comp_filter,
+                    limit=80,
+                )
+    except Exception:
+        return []
+    if not cached_jobs:
+        return []
+
+    exp_obj = (ext or {}).get("extracted_experience") or {}
+    prof_yrs = float(exp_obj.get("total_years") or 0.0)
+    exp_lvl = str(profile.get("experience_level") or "fresher")
+    pref_city = str(city_filter or profile.get("preferred_city") or "")
+    pref_cats = tuple(str(r.get("category_name") or "") for r in recs[:2] if r.get("category_name"))
+
+    cand = VacancyMatchInput(
+        confirmed_skills=tuple(extracted_names),
+        resume_text="",
+        professional_experience_years=prof_yrs,
+        is_student=(exp_lvl == "student"),
+        experience_level=exp_lvl,
+        preferred_categories=pref_cats,
+        preferred_cities=(pref_city,) if pref_city else (),
+        target_employment_type="internship" if is_intern_q else "any",
+    )
+    ranked = rank_vacancies_for_candidate(cached_jobs, cand, reference_skills=extracted_names)
+    ranked = filter_ranked_vacancies_for_query(ranked, job_filter, exp_lvl=exp_lvl)
+
+    out: list[dict[str, Any]] = []
+    for item in ranked[:6]:
+        v = item.vacancy
+        target_url = v.apply_url if is_valid_http_url(v.apply_url) else v.redirect_url
+        stipend_lbl, _ = format_internship_compensation_badge(v)
+        out.append(
+            {
+                "title": v.title,
+                "company": v.company_name,
+                "city": v.city or v.location_raw,
+                "work_mode": v.work_mode,
+                "employment_type": v.employment_type,
+                "compensation_status": v.compensation_status,
+                "stipend_label": stipend_lbl,
+                "stipend_monthly_inr": v.stipend_monthly_inr,
+                "eligible_grad_years": list(v.eligible_grad_years),
+                "safety_status": v.safety_status,
+                "fee_status": v.fee_status,
+                "match_score": item.match_score,
+                "eligibility_status": item.eligibility_status,
+                "missing_skills": list(item.missing_required_skills[:4]),
+                "apply_url": target_url if is_valid_http_url(target_url) else "",
+            }
+        )
+    return out
 
 
 def _copy_to_clipboard_script(text: str) -> None:
@@ -170,30 +364,6 @@ def _copy_to_clipboard_script(text: str) -> None:
             }}
           }} catch (e) {{}}
         }})();
-        </script>
-        """,
-        height=0,
-    )
-
-
-def _auto_scroll_bottom_script() -> None:
-    components.html(
-        """
-        <script>
-        (function() {
-          try {
-            const p = window.parent;
-            if (p && p.document) {
-              const main = (
-                p.document.querySelector('[data-testid="stMain"]') ||
-                p.document.documentElement
-              );
-              setTimeout(function() {
-                main.scrollTo({ top: main.scrollHeight, behavior: 'smooth' });
-              }, 80);
-            }
-          } catch (e) {}
-        })();
         </script>
         """,
         height=0,
@@ -219,215 +389,182 @@ def render_coach_page() -> None:
         return
 
     prefs = get_privacy_preferences(settings.db_path, actor=user, target_user_id=user.id)
-    consent_ai = bool(prefs.get("consent_external_ai", False))
-    gemini_state = get_cached_gemini_status(settings.db_path, settings)
-    gemini_verified = bool(gemini_state["connected"])
-    coach_live_ready = bool(gemini_verified and consent_ai)
-
-    if coach_live_ready:
-        status_label = "Gemini Connected"
-    elif settings.has_gemini_credentials and not consent_ai:
-        status_label = "Consent Paused"
-    elif settings.has_gemini_credentials and not gemini_verified:
-        status_label = f"Gemini ({settings.gemini_model})"
+    share_workspace_ai = bool(prefs.get("consent_external_ai", False))
+    last_unavail = bool(st.session_state.get("cl_coach_last_unavailable", False))
+    if not settings.has_gemini_credentials:
+        offline_notice: str | None = "Offline Summary Mode"
+    elif last_unavail:
+        offline_notice = "AI Temporarily Unavailable · Offline Summary"
     else:
-        status_label = "Offline Summary Mode"
+        offline_notice = None
+    coach_live_ready = settings.has_gemini_credentials and not last_unavail
 
-    ctx = _build_workspace_context(settings.db_path, user)
+    saved_resumes = [
+        r
+        for r in list_user_resumes(settings.db_path, actor=user, target_user_id=user.id)
+        if r["extraction_status"] == "success"
+    ]
+    if "cl_coach_use_resume" not in st.session_state:
+        st.session_state["cl_coach_use_resume"] = bool(saved_resumes)
+    if "cl_coach_include_profile" not in st.session_state:
+        st.session_state["cl_coach_include_profile"] = True
+
+    use_resume = bool(st.session_state.get("cl_coach_use_resume", bool(saved_resumes)))
+    include_profile = bool(st.session_state.get("cl_coach_include_profile", True))
+
+    valid_resume_ids = {int(r["id"]) for r in saved_resumes}
+    selected_rid = st.session_state.get("cl_coach_selected_resume_id") or st.session_state.get(
+        SESSION_SELECTED_RESUME_ID
+    )
+    if selected_rid is None or int(selected_rid) not in valid_resume_ids:
+        selected_rid = int(saved_resumes[0]["id"]) if saved_resumes else None
+    else:
+        selected_rid = int(selected_rid)
+    st.session_state["cl_coach_selected_resume_id"] = selected_rid
+
+    active_resume_row = next(
+        (r for r in saved_resumes if int(r["id"]) == selected_rid), None
+    )
+    active_resume_name = (
+        str(active_resume_row.get("original_filename") or "")
+        if active_resume_row is not None and use_resume
+        else ""
+    )
+
+    ctx = _build_workspace_context(
+        settings.db_path,
+        user,
+        selected_resume_id=selected_rid,
+        use_resume=use_resume,
+        include_profile=include_profile,
+    )
     char_uri = load_asset_data_uri(
         str(settings.project_root / "assets" / "coach_robot_mascot.webp")
     )
     user_initials = _initials_for_name(user.full_name or user.username)
 
+    st.markdown(
+        '<div class="cl-coach-page-marker" aria-hidden="true"></div>',
+        unsafe_allow_html=True,
+    )
+
     c_main, c_ctx = st.columns([2.35, 0.95], gap="large")
 
     # ------------------------------------------------------------------
-    # Right Column: Compact Status, Consent Popover & Collapsible Context
+    # Right Column: Clean Collapsible Workspace Context Panel
     # ------------------------------------------------------------------
     with c_ctx:
-        dot_cls = "cl-status-dot-ok" if gemini_verified else "cl-status-dot-off"
-        if gemini_verified and consent_ai:
-            pill_txt = "Gemini Connected"
-        elif gemini_verified:
-            pill_txt = "Gemini Ready (Consent Off)"
-        elif settings.has_gemini_credentials:
-            err_hint = gemini_state.get("last_error")
-            pill_txt = (
-                f"Gemini: {err_hint}" if err_hint else f"Gemini ({settings.gemini_model})"
-            )
-        else:
-            pill_txt = "Offline Summary Mode"
-
         st.markdown(
-            '<div class="cl-status-card">'
-            f'<span style="display:inline-flex;align-items:center;gap:0.45rem;">'
-            f'<span class="{dot_cls}"></span>'
-            f"<span>{esc(pill_txt)}</span>"
-            "</span>"
-            f'<span class="cl-badge cl-badge-cyan">'
-            f"{esc('AI' if coach_live_ready else 'Safe')}</span>"
-            "</div>",
+            '<div class="cl-coach-ctx-anchor" aria-hidden="true"></div>',
+            unsafe_allow_html=True,
+        )
+        with st.container(key="cl_coach_ctx_cards"):
+            show_ctx = st.checkbox("User Context Panel", value=True, key="cl_coach_show_ctx")
+            if show_ctx:
+                target_role = (
+                    ctx.get("top_role") or ctx.get("target_category") or "Not selected yet"
+                )
+                align_pct = ctx.get("top_role_alignment_pct")
+                align_note = (
+                    f"{align_pct}% alignment match"
+                    if align_pct is not None
+                    else (ctx.get("preferred_city") or "Set profile in Career & Skill Gap")
+                )
+                st.markdown(
+                    '<div class="cl-ctx-card">'
+                    '<div class="cl-ctx-label">Target Career</div>'
+                    f'<div class="cl-ctx-value">{esc(target_role)}</div>'
+                    f'<div class="cl-kpi-note" style="margin-top:0.2rem;">{esc(align_note)}</div>'
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+                skills = list(ctx.get("extracted_skills") or [])
+                if skills:
+                    shown = skills[:5]
+                    extra = len(skills) - len(shown)
+                    pills_html = " ".join(
+                        '<span class="cl-badge cl-badge-cyan" style="margin:2px 2px 2px 0;">'
+                        f"{esc(s)}</span>"
+                        for s in shown
+                    )
+                    if extra > 0:
+                        pills_html += (
+                            ' <span class="cl-badge cl-badge-ref" style="margin:2px 0;">'
+                            f"+{extra}</span>"
+                        )
+                else:
+                    pills_html = '<div class="cl-kpi-note">Upload a resume or select skills.</div>'
+
+                st.markdown(
+                    '<div class="cl-ctx-card">'
+                    '<div class="cl-ctx-label">Tracked Skills</div>'
+                    f'<div style="margin-top:0.25rem;">{pills_html}</div>'
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+                readiness_val = ctx.get("readiness_score")
+                if readiness_val is not None:
+                    r_num = max(0.0, min(100.0, float(readiness_val)))
+                    r_html = (
+                        f'<div class="cl-ctx-value">{r_num:.0f}%</div>'
+                        '<div class="cl-progress-track" style="margin-top:0.45rem;">'
+                        f'<div class="cl-progress-fill" style="width:{r_num:.0f}%;"></div></div>'
+                    )
+                else:
+                    r_html = (
+                        '<div class="cl-ctx-value">--</div>'
+                        '<div class="cl-kpi-note" style="margin-top:0.2rem;">'
+                        "Upload a resume to calculate score.</div>"
+                    )
+                st.markdown(
+                    '<div class="cl-ctx-card">'
+                    '<div class="cl-ctx-label">Readiness Score</div>'
+                    f"{r_html}"
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+                ms_txt = ctx.get("next_milestone") or (
+                    "All saved milestones completed!"
+                    if ctx.get("roadmap_total")
+                    else "Generate your Learning Roadmap"
+                )
+                rm_total = ctx.get("roadmap_total", 0)
+                rm_note = f"{ctx.get('roadmap_completed', 0)}/{rm_total} completed"
+                st.markdown(
+                    '<div class="cl-ctx-card">'
+                    '<div class="cl-ctx-label">Current Learning Milestone</div>'
+                    f'<div class="cl-ctx-value" style="font-size:0.9rem;">{esc(ms_txt)}</div>'
+                    f'<div class="cl-kpi-note" style="margin-top:0.2rem;">{esc(rm_note)}</div>'
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+                nav1, nav2 = st.columns(2, gap="small")
+                with nav1:
+                    if st.button("Skill Gap", key="cl_coach_nav_gap", use_container_width=True):
+                        _switch_page_if_available("recommendations")
+                with nav2:
+                    if st.button("Roadmap", key="cl_coach_nav_rm", use_container_width=True):
+                        _switch_page_if_available("roadmap")
+
+                st.caption(
+                    "Saved profile & skills are included in AI answers (manage in Settings & Privacy)."
+                    if share_workspace_ai
+                    else "Private view: saved resume & profile data stay local unless shared in Settings & Privacy."
+                )
+
+    # ------------------------------------------------------------------
+    # Left/Main Column: Compact Topbar, Scrollable Chat & Fixed Bottom Composer
+    # ------------------------------------------------------------------
+    with c_main:
+        st.markdown(
+            '<div class="cl-coach-main-anchor" aria-hidden="true"></div>',
             unsafe_allow_html=True,
         )
 
-        with st.popover("Privacy & AI Consent", use_container_width=True):
-            st.markdown(
-                "**External AI Sharing Control**\n\n"
-                "When enabled, non-PII career metrics (target career, skill labels, readiness "
-                "score, missing skills, roadmap & interview progress) are sent to "
-                "**Google Gemini**. Raw resumes, passwords, and emails are **never sent**."
-            )
-            new_consent = st.checkbox(
-                "Enable Gemini AI responses",
-                value=consent_ai,
-                key="cl_coach_ai_consent",
-            )
-            if new_consent != consent_ai:
-                update_privacy_preferences(
-                    settings.db_path,
-                    actor=user,
-                    target_user_id=user.id,
-                    consent_resume_storage=bool(prefs["consent_resume_storage"]),
-                    consent_analytics_aggregation=bool(prefs["consent_analytics_aggregation"]),
-                    retention_days=int(prefs["retention_days"]),
-                    consent_external_ai=new_consent,
-                )
-                st.session_state["cl_coach_consent_notice"] = (
-                    "External Gemini coaching enabled."
-                    if new_consent
-                    else "External AI sharing revoked. Switched cleanly to Local Summary Mode."
-                )
-                st.rerun()
-
-        if notice := st.session_state.pop("cl_coach_consent_notice", None):
-            st.success(str(notice))
-
-        show_ctx = st.checkbox("User Context Panel", value=True, key="cl_coach_show_ctx")
-        if show_ctx:
-            target_role = ctx.get("top_role") or ctx.get("target_category") or "Not selected yet"
-            align_pct = ctx.get("top_role_alignment_pct")
-            align_note = (
-                f"{align_pct}% alignment match"
-                if align_pct is not None
-                else (ctx.get("preferred_city") or "Set profile in Career & Skill Gap")
-            )
-            st.markdown(
-                '<div class="cl-ctx-card">'
-                '<div class="cl-ctx-label">Target Career</div>'
-                f'<div class="cl-ctx-value">{esc(target_role)}</div>'
-                f'<div class="cl-kpi-note" style="margin-top:0.2rem;">{esc(align_note)}</div>'
-                "</div>",
-                unsafe_allow_html=True,
-            )
-
-            skills = list(ctx.get("extracted_skills") or [])
-            if skills:
-                shown = skills[:5]
-                extra = len(skills) - len(shown)
-                pills_html = " ".join(
-                    '<span class="cl-badge cl-badge-cyan" style="margin:2px 2px 2px 0;">'
-                    f"{esc(s)}</span>"
-                    for s in shown
-                )
-                if extra > 0:
-                    pills_html += (
-                        ' <span class="cl-badge cl-badge-ref" style="margin:2px 0;">'
-                        f"+{extra}</span>"
-                    )
-            else:
-                pills_html = '<div class="cl-kpi-note">Upload a resume or select skills.</div>'
-
-            st.markdown(
-                '<div class="cl-ctx-card">'
-                '<div class="cl-ctx-label">Tracked Skills</div>'
-                f'<div style="margin-top:0.25rem;">{pills_html}</div>'
-                "</div>",
-                unsafe_allow_html=True,
-            )
-
-            readiness_val = ctx.get("readiness_score")
-            if readiness_val is not None:
-                r_num = max(0.0, min(100.0, float(readiness_val)))
-                r_html = (
-                    f'<div class="cl-ctx-value">{r_num:.0f}%</div>'
-                    '<div class="cl-progress-track" style="margin-top:0.45rem;">'
-                    f'<div class="cl-progress-fill" style="width:{r_num:.0f}%;"></div></div>'
-                )
-            else:
-                r_html = (
-                    '<div class="cl-ctx-value">--</div>'
-                    '<div class="cl-kpi-note" style="margin-top:0.2rem;">'
-                    "Upload a resume to calculate score.</div>"
-                )
-            st.markdown(
-                '<div class="cl-ctx-card">'
-                '<div class="cl-ctx-label">Readiness Score</div>'
-                f"{r_html}"
-                "</div>",
-                unsafe_allow_html=True,
-            )
-
-            ms_txt = ctx.get("next_milestone") or (
-                "All saved milestones completed!"
-                if ctx.get("roadmap_total")
-                else "Generate your Learning Roadmap"
-            )
-            rm_note = f"{ctx.get('roadmap_completed', 0)}/{ctx.get('roadmap_total', 0)} completed"
-            st.markdown(
-                '<div class="cl-ctx-card">'
-                '<div class="cl-ctx-label">Current Learning Milestone</div>'
-                f'<div class="cl-ctx-value" style="font-size:0.9rem;">{esc(ms_txt)}</div>'
-                f'<div class="cl-kpi-note" style="margin-top:0.2rem;">{esc(rm_note)}</div>'
-                "</div>",
-                unsafe_allow_html=True,
-            )
-
-            nav1, nav2 = st.columns(2, gap="small")
-            with nav1:
-                if st.button("Skill Gap", key="cl_coach_nav_gap", use_container_width=True):
-                    _switch_page_if_available("recommendations")
-            with nav2:
-                if st.button("Roadmap", key="cl_coach_nav_rm", use_container_width=True):
-                    _switch_page_if_available("roadmap")
-
-    # ------------------------------------------------------------------
-    # Left/Main Column: Hero Stage, 4 Cards, History Bar & Chat Area
-    # ------------------------------------------------------------------
-    with c_main:
-        role_hint = ctx.get("top_role") or ctx.get("target_category") or "India IT Career Guidance"
-        skill_hint = f"{len(ctx.get('extracted_skills') or [])} tracked skill(s)"
-        is_thinking = bool(st.session_state.get("cl_coach_thinking", False))
-
-        _careerlens_coach_stage(
-            gemini_connected=bool(gemini_verified and consent_ai),
-            is_thinking=is_thinking,
-            status_label=status_label,
-            context_hint=f"{role_hint} · {skill_hint}",
-            key="cl_coach_hero_stage",
-        )
-
-        # 4 Interactive Suggested Question Cards directly below the hero banner
-        picked_question: str | None = None
-        q_cols = st.columns(4, gap="small")
-        for idx, card in enumerate(SUGGESTED_COACH_CARDS):
-            with q_cols[idx]:
-                with st.container(key=f"cl_coach_card_{idx}"):
-                    icon_svg = _CARD_ICONS.get(card["icon"], _CARD_ICONS["compass"])
-                    st.markdown(
-                        '<div class="cl-sq-head">'
-                        f'<span class="cl-sq-icon">{icon_svg}</span>'
-                        '<span class="cl-sq-hint">Ask &rarr;</span>'
-                        "</div>",
-                        unsafe_allow_html=True,
-                    )
-                    if st.button(
-                        card["question"],
-                        key=f"cl_coach_sq_btn_{idx}",
-                        use_container_width=True,
-                    ):
-                        picked_question = card["question"]
-
-        # Compact Multi-Conversation Toolbar (no secondary sidebar)
         conversations = list_ai_coach_conversations(
             settings.db_path, actor=user, target_user_id=user.id
         )
@@ -437,86 +574,6 @@ def render_coach_page() -> None:
             )
         active_conv_id = str(st.session_state["cl_coach_conv_id"])
 
-        tb1, tb2, tb3 = st.columns([0.24, 0.50, 0.26], gap="small")
-        with tb1:
-            if st.button("+ New Chat", key="cl_coach_new_chat", use_container_width=True):
-                new_id = f"chat-{uuid.uuid4().hex[:10]}"
-                st.session_state["cl_coach_conv_id"] = new_id
-                st.session_state.pop("cl_coach_copied_id", None)
-                st.rerun()
-
-        with tb2:
-            if conversations:
-                conv_ids = [c["conversation_id"] for c in conversations]
-                if active_conv_id not in conv_ids:
-                    conv_ids = [active_conv_id, *conv_ids]
-                conv_labels = {
-                    c["conversation_id"]: (
-                        f"{c['title']} ({c['message_count']} msgs · "
-                        f"{_format_msg_time(str(c['last_updated_at']))})"
-                    )
-                    for c in conversations
-                }
-                conv_labels.setdefault(active_conv_id, "New Conversation")
-                chosen_conv = st.selectbox(
-                    "Conversation History",
-                    options=conv_ids,
-                    index=conv_ids.index(active_conv_id),
-                    format_func=lambda cid: conv_labels.get(cid, cid),
-                    label_visibility="collapsed",
-                    key="cl_coach_conv_picker",
-                )
-                if chosen_conv != active_conv_id:
-                    st.session_state["cl_coach_conv_id"] = chosen_conv
-                    st.rerun()
-            else:
-                st.caption("Current session ready · History persists automatically")
-
-        with tb3:
-            active_meta = next(
-                (c for c in conversations if c["conversation_id"] == active_conv_id), None
-            )
-            with st.popover("History / Edit", use_container_width=True):
-                if active_meta:
-                    new_name = st.text_input(
-                        "Rename Conversation",
-                        value=str(active_meta["title"]),
-                        key="cl_coach_rename_input",
-                    )
-                    if st.button("Save Name", key="cl_coach_rename_btn", use_container_width=True):
-                        try:
-                            rename_ai_coach_conversation(
-                                settings.db_path,
-                                actor=user,
-                                target_user_id=user.id,
-                                conversation_id=active_conv_id,
-                                new_title=new_name,
-                            )
-                            st.rerun()
-                        except ValueError as exc:
-                            st.error(str(exc))
-
-                    if st.button(
-                        "Delete Conversation",
-                        key="cl_coach_delete_conv",
-                        use_container_width=True,
-                    ):
-                        clear_ai_coach_messages(
-                            settings.db_path,
-                            actor=user,
-                            target_user_id=user.id,
-                            conversation_id=active_conv_id,
-                        )
-                        remaining = list_ai_coach_conversations(
-                            settings.db_path, actor=user, target_user_id=user.id
-                        )
-                        st.session_state["cl_coach_conv_id"] = (
-                            remaining[0]["conversation_id"] if remaining else "default"
-                        )
-                        st.rerun()
-                else:
-                    st.caption("Send a message first to save, rename, or delete this thread.")
-
         history = list_ai_coach_messages(
             settings.db_path,
             actor=user,
@@ -524,93 +581,518 @@ def render_coach_page() -> None:
             conversation_id=active_conv_id,
         )
 
-        # Render existing conversation turns
-        regenerate_target: dict[str, Any] | None = None
-        if not history and not picked_question:
-            st.markdown(
-                '<div class="cl-empty-box" style="margin-top:0.65rem;">'
-                + (f'<img class="cl-empty-box-img" src="{char_uri}" alt="" />' if char_uri else "")
-                + "<div>"
-                '<div class="cl-card-title" style="margin-bottom:0.2rem;">'
-                "Ready when you are</div>"
-                '<div class="cl-kpi-note">'
-                "Pick one of the four quick cards above or ask in English, Hindi, or Hinglish "
-                "below to start personalized career coaching."
-                "</div></div></div>",
-                unsafe_allow_html=True,
-            )
-        else:
-            for i, msg in enumerate(history):
-                mid = int(msg["id"])
-                ts_lbl = _format_msg_time(str(msg.get("created_at") or ""))
-                if msg["role"] == "user":
-                    st.markdown(
-                        '<div class="cl-msg-row cl-msg-user">'
-                        '<div class="cl-bubble-user">'
-                        f'<div class="cl-bubble-text">{esc(msg["message_text"])}</div>'
-                        f'<div class="cl-msg-meta" style="text-align:right;">{esc(ts_lbl)}</div>'
-                        "</div>"
-                        f'<div class="cl-user-avatar">{esc(user_initials)}</div>'
-                        "</div>",
-                        unsafe_allow_html=True,
+        # 1) Fixed Compact Top Header & Multi-Conversation Bar
+        with st.container(key="cl_coach_topbar"):
+            if history:
+                hdr_avatar = (
+                    f'<img class="cl-coach-mini-avatar" src="{char_uri}" alt="" />'
+                    if char_uri
+                    else '<span class="cl-coach-mini-dot">AI</span>'
+                )
+                offline_chip = (
+                    f'<span class="cl-badge cl-badge-cyan">{esc(offline_notice)}</span>'
+                    if offline_notice
+                    else ""
+                )
+                st.markdown(
+                    '<div class="cl-coach-compact-head">'
+                    f'<div class="cl-coach-compact-id">{hdr_avatar}'
+                    '<div><div class="cl-coach-compact-title">AI Career Coach</div>'
+                    '<div class="cl-coach-compact-sub">Your personal career assistant</div>'
+                    "</div></div>"
+                    f"{offline_chip}"
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+            elif offline_notice:
+                st.markdown(
+                    '<div class="cl-offline-notice">'
+                    f"<span>{esc(offline_notice)}</span>"
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+            tb1, tb2, tb3 = st.columns([0.24, 0.50, 0.26], gap="small")
+            with tb1:
+                if st.button("+ New Chat", key="cl_coach_new_chat", use_container_width=True):
+                    new_id = f"chat-{uuid.uuid4().hex[:10]}"
+                    st.session_state["cl_coach_conv_id"] = new_id
+                    st.session_state.pop("cl_coach_copied_id", None)
+                    st.rerun()
+
+            with tb2:
+                if conversations:
+                    conv_ids = [c["conversation_id"] for c in conversations]
+                    if active_conv_id not in conv_ids:
+                        conv_ids = [active_conv_id, *conv_ids]
+                    conv_labels = {
+                        c["conversation_id"]: (
+                            f"{c['title']} ({c['message_count']} msgs · "
+                            f"{_format_msg_time(str(c['last_updated_at']))})"
+                        )
+                        for c in conversations
+                    }
+                    conv_labels.setdefault(active_conv_id, "New Conversation")
+                    chosen_conv = st.selectbox(
+                        "Conversation History",
+                        options=conv_ids,
+                        index=conv_ids.index(active_conv_id),
+                        format_func=lambda cid: conv_labels.get(cid, cid),
+                        label_visibility="collapsed",
+                        key="cl_coach_conv_picker",
                     )
+                    if chosen_conv != active_conv_id:
+                        st.session_state["cl_coach_conv_id"] = chosen_conv
+                        st.rerun()
                 else:
-                    with st.container(key=f"cl_bot_msg_{mid}"):
-                        prov = str(msg.get("provider_name") or "CareerLens AI")
-                        is_live_src = (
-                            "Gemini" in prov and "Summary" not in prov and "Fallback" not in prov
+                    st.caption("Current session ready · History persists automatically")
+
+            with tb3:
+                active_meta = next(
+                    (c for c in conversations if c["conversation_id"] == active_conv_id), None
+                )
+                with st.popover("History / Edit", use_container_width=True):
+                    if active_meta:
+                        new_name = st.text_input(
+                            "Rename Conversation",
+                            value=str(active_meta["title"]),
+                            key="cl_coach_rename_input",
                         )
-                        badge_cls = "cl-badge-emerald" if is_live_src else "cl-badge-cyan"
-                        avatar_html = (
-                            f'<img class="cl-bot-avatar" src="{char_uri}" alt="" />'
-                            if char_uri
-                            else ""
-                        )
+                        if st.button(
+                            "Save Name",
+                            key="cl_coach_rename_btn",
+                            use_container_width=True,
+                        ):
+                            try:
+                                rename_ai_coach_conversation(
+                                    settings.db_path,
+                                    actor=user,
+                                    target_user_id=user.id,
+                                    conversation_id=active_conv_id,
+                                    new_title=new_name,
+                                )
+                                st.rerun()
+                            except ValueError as exc:
+                                st.error(str(exc))
+
+                        if st.button(
+                            "Delete Conversation",
+                            key="cl_coach_delete_conv",
+                            use_container_width=True,
+                        ):
+                            clear_ai_coach_messages(
+                                settings.db_path,
+                                actor=user,
+                                target_user_id=user.id,
+                                conversation_id=active_conv_id,
+                            )
+                            remaining = list_ai_coach_conversations(
+                                settings.db_path, actor=user, target_user_id=user.id
+                            )
+                            st.session_state["cl_coach_conv_id"] = (
+                                remaining[0]["conversation_id"] if remaining else "default"
+                            )
+                            st.rerun()
+                    else:
+                        st.caption("Send a message first to save, rename, or delete this thread.")
+
+        # 2) Independently Scrollable Conversation Area
+        role_hint = ctx.get("top_role") or ctx.get("target_category") or "India IT Career Guidance"
+        skill_hint = f"{len(ctx.get('extracted_skills') or [])} tracked skill(s)"
+        is_thinking = bool(st.session_state.get("cl_coach_thinking", False))
+
+        picked_question: str | None = None
+        regenerate_target: dict[str, Any] | None = None
+        retry_prompt: str | None = None
+
+        scroll_box = st.container(key="cl_coach_scroll_box")
+        with scroll_box:
+            _careerlens_coach_stage(
+                gemini_connected=coach_live_ready,
+                is_thinking=is_thinking,
+                offline_label=offline_notice or "",
+                context_hint=f"{role_hint} · {skill_hint}",
+                key="cl_coach_hero_stage",
+            )
+
+            q_cols = st.columns(4, gap="small")
+            for idx, card in enumerate(SUGGESTED_COACH_CARDS):
+                with q_cols[idx]:
+                    with st.container(key=f"cl_coach_card_{idx}"):
+                        icon_svg = _CARD_ICONS.get(card["icon"], _CARD_ICONS["compass"])
                         st.markdown(
-                            '<div class="cl-bot-head">'
-                            f'<span class="cl-bot-id">{avatar_html}'
-                            "<span>CareerLens AI Coach</span></span>"
-                            f'<span><span class="cl-badge {badge_cls}">{esc(prov)}</span> '
-                            f'<span class="cl-msg-meta">{esc(ts_lbl)}</span></span>'
+                            '<div class="cl-sq-head">'
+                            f'<span class="cl-sq-icon">{icon_svg}</span>'
+                            '<span class="cl-sq-hint">Ask &rarr;</span>'
                             "</div>",
                             unsafe_allow_html=True,
                         )
-                        st.markdown(msg["message_text"])
+                        if st.button(
+                            card["question"],
+                            key=f"cl_coach_sq_btn_{idx}",
+                            use_container_width=True,
+                        ):
+                            picked_question = card["question"]
 
-                        act1, act2, _ = st.columns([0.16, 0.22, 0.62], gap="small")
-                        with act1:
-                            if st.button("Copy", key=f"cl_coach_copy_{mid}"):
-                                _copy_to_clipboard_script(str(msg["message_text"]))
-                                st.session_state["cl_coach_copied_id"] = mid
-                                st.toast("Copied response to clipboard.")
-                        with act2:
-                            if st.button("Regenerate", key=f"cl_coach_regen_{mid}"):
-                                prior_user = next(
-                                    (
-                                        history[j]
-                                        for j in range(i - 1, -1, -1)
-                                        if history[j]["role"] == "user"
-                                    ),
-                                    None,
-                                )
-                                if prior_user is not None:
-                                    regenerate_target = {
-                                        "assistant_id": mid,
-                                        "question": str(prior_user["message_text"]),
-                                        "history_before": history[: max(0, i - 1)],
-                                    }
+            if not history and not picked_question:
+                empty_img = (
+                    f'<img class="cl-empty-box-img" src="{char_uri}" alt="" />'
+                    if char_uri
+                    else ""
+                )
+                st.markdown(
+                    '<div class="cl-empty-box" style="margin-top:0.65rem;">'
+                    + empty_img
+                    + "<div>"
+                    '<div class="cl-card-title" style="margin-bottom:0.2rem;">'
+                    "Ready when you are</div>"
+                    '<div class="cl-kpi-note">'
+                    "Pick one of the four quick cards above or ask in English, Hindi, "
+                    "or Hinglish below to start personalized career coaching."
+                    "</div></div></div>",
+                    unsafe_allow_html=True,
+                )
+            elif history:
+                for i, msg in enumerate(history):
+                    mid = int(msg["id"])
+                    ts_lbl = _format_msg_time(str(msg.get("created_at") or ""))
+                    if msg["role"] == "user":
+                        st.markdown(
+                            '<div class="cl-msg-row cl-msg-user">'
+                            '<div class="cl-bubble-user">'
+                            f'<div class="cl-bubble-text">{esc(msg["message_text"])}</div>'
+                            '<div class="cl-msg-meta" style="text-align:right;">'
+                            f"{esc(ts_lbl)}</div>"
+                            "</div>"
+                            f'<div class="cl-user-avatar">{esc(user_initials)}</div>'
+                            "</div>",
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        with st.container(key=f"cl_bot_msg_{mid}"):
+                            prov = str(msg.get("provider_name") or "CareerLens AI")
+                            is_live_src = (
+                                "Gemini" in prov
+                                and "Summary" not in prov
+                                and "Fallback" not in prov
+                            )
+                            avatar_html = (
+                                f'<img class="cl-bot-avatar" src="{char_uri}" alt="" />'
+                                if char_uri
+                                else ""
+                            )
+                            offline_tag = (
+                                ""
+                                if is_live_src
+                                else '<span class="cl-badge cl-badge-cyan">Offline Summary</span> '
+                            )
+                            st.markdown(
+                                '<div class="cl-bot-head">'
+                                f'<span class="cl-bot-id">{avatar_html}'
+                                "<span>CareerLens AI Coach</span></span>"
+                                f'<span>{offline_tag}'
+                                f'<span class="cl-msg-meta">{esc(ts_lbl)}</span></span>'
+                                "</div>",
+                                unsafe_allow_html=True,
+                            )
+                            st.markdown(msg["message_text"])
+                            followup_picked = render_coach_visual_block(
+                                msg_id=mid,
+                                raw_visual_payload=msg.get("visual_payload"),
+                                settings=settings,
+                                user=user,
+                                ctx=ctx,
+                                share_workspace_ai=share_workspace_ai,
+                                selected_resume_id=selected_rid,
+                            )
+                            if followup_picked and not picked_question:
+                                picked_question = followup_picked
 
-                        if st.session_state.get("cl_coach_copied_id") == mid:
-                            with st.expander("Selectable Copy Text", expanded=False):
-                                st.code(str(msg["message_text"]), language=None)
+                            act1, act2, _ = st.columns([0.16, 0.22, 0.62], gap="small")
+                            with act1:
+                                if st.button("Copy", key=f"cl_coach_copy_{mid}"):
+                                    _copy_to_clipboard_script(str(msg["message_text"]))
+                                    st.session_state["cl_coach_copied_id"] = mid
+                                    st.toast("Copied response to clipboard.")
+                            with act2:
+                                if st.button("Regenerate", key=f"cl_coach_regen_{mid}"):
+                                    prior_user = next(
+                                        (
+                                            history[j]
+                                            for j in range(i - 1, -1, -1)
+                                            if history[j]["role"] == "user"
+                                        ),
+                                        None,
+                                    )
+                                    if prior_user is not None:
+                                        regenerate_target = {
+                                            "assistant_id": mid,
+                                            "question": str(prior_user["message_text"]),
+                                            "history_before": history[: max(0, i - 1)],
+                                        }
 
-        # Bottom Rounded Message Composer (Enter submits, Shift+Enter newline)
-        typed_q = st.chat_input(
-            "Ask me anything about your career...",
-            key="cl_coach_chat_input",
-        )
+                            if st.session_state.get("cl_coach_copied_id") == mid:
+                                with st.expander("Selectable Copy Text", expanded=False):
+                                    st.code(str(msg["message_text"]), language=None)
 
-        # Dispatch Regeneration OR New Prompt (with streaming & thinking animation)
+            err_msg = str(st.session_state.get("cl_coach_last_error") or "").strip()
+            failed_q = str(st.session_state.get("cl_coach_failed_prompt") or "").strip()
+            failed_conv = str(st.session_state.get("cl_coach_failed_conv_id") or "")
+            if err_msg and failed_q and (not failed_conv or failed_conv == active_conv_id):
+                st.markdown(
+                    '<div class="cl-coach-error-card" role="alert">'
+                    '<div class="cl-coach-error-title">Could not generate a response</div>'
+                    f'<div class="cl-coach-error-desc">{esc(err_msg)}</div>'
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+                err_c1, err_c2, _ = st.columns([0.18, 0.2, 0.62], gap="small")
+                with err_c1:
+                    if st.button("Retry", type="primary", key="cl_coach_retry_btn"):
+                        st.session_state.pop("cl_coach_last_error", None)
+                        st.session_state.pop("cl_coach_failed_conv_id", None)
+                        retry_prompt = str(
+                            st.session_state.pop("cl_coach_failed_prompt", "") or ""
+                        ).strip()
+                with err_c2:
+                    if st.button("Dismiss", key="cl_coach_dismiss_err_btn"):
+                        st.session_state.pop("cl_coach_last_error", None)
+                        st.session_state.pop("cl_coach_failed_prompt", None)
+                        st.session_state.pop("cl_coach_failed_conv_id", None)
+                        st.rerun()
+
+        # 3) Compact Plus-Menu Drawers & Active Context Chips (above composer)
+        with st.container(key="cl_coach_aux_strip"):
+            if flash_msg := st.session_state.pop("cl_coach_flash_msg", None):
+                st.toast(str(flash_msg))
+
+            if st.session_state.get("cl_coach_upload_drawer_open"):
+                with st.container(key="cl_coach_upload_drawer"):
+                    st.markdown("**Attach a Resume for Coaching**")
+                    st.caption(
+                        "Validated locally (PDF/TXT). Raw resume files stay local; saved skills are "
+                        "included in AI replies only when enabled in Settings & Privacy."
+                    )
+                    up_file = st.file_uploader(
+                        "Choose a PDF or TXT resume file",
+                        type=["pdf", "txt"],
+                        accept_multiple_files=False,
+                        key="cl_coach_resume_uploader",
+                    )
+                    uc1, uc2 = st.columns([1.4, 1.0], gap="small")
+                    with uc1:
+                        if st.button(
+                            "Analyze & Attach",
+                            type="primary",
+                            key="cl_coach_upload_go",
+                            use_container_width=True,
+                        ):
+                            if up_file is None:
+                                st.warning("Select a `.pdf` or `.txt` file first.")
+                            else:
+                                try:
+                                    matcher = get_career_matcher_cached(
+                                        str(settings.db_path), "active"
+                                    )
+                                    vocab = get_skill_vocabulary_cached(
+                                        str(settings.db_path), "active"
+                                    )
+                                    res = process_and_store_resume(
+                                        settings.db_path,
+                                        settings.uploads_dir,
+                                        actor=user,
+                                        filename=up_file.name,
+                                        content=up_file.getvalue(),
+                                        matcher=matcher,
+                                        vocabulary=vocab,
+                                    )
+                                    if res.extraction_status == "success":
+                                        st.session_state[SESSION_SELECTED_RESUME_ID] = res.resume_id
+                                        st.session_state["cl_coach_selected_resume_id"] = (
+                                            res.resume_id
+                                        )
+                                        st.session_state["cl_coach_use_resume"] = True
+                                        st.session_state["cl_coach_upload_drawer_open"] = False
+                                        st.session_state["cl_coach_flash_msg"] = (
+                                            f"Attached {res.original_filename} to coach context."
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.warning(
+                                            res.error_message
+                                            or "Resume could not be parsed cleanly."
+                                        )
+                                except Exception as exc:
+                                    st.error(f"Upload failed safely: {exc}")
+                    with uc2:
+                        if st.button(
+                            "Cancel",
+                            key="cl_coach_upload_cancel",
+                            use_container_width=True,
+                        ):
+                            st.session_state["cl_coach_upload_drawer_open"] = False
+                            st.rerun()
+
+            if st.session_state.get("cl_coach_resume_picker_open"):
+                with st.container(key="cl_coach_resume_picker_drawer"):
+                    st.markdown("**Choose Saved Resume Context**")
+                    if not saved_resumes:
+                        st.caption("No analyzed resumes found yet. Upload one to attach skills.")
+                        rp1, rp2 = st.columns(2, gap="small")
+                        with rp1:
+                            if st.button(
+                                "Upload Resume",
+                                type="primary",
+                                key="cl_coach_picker_open_up",
+                                use_container_width=True,
+                            ):
+                                st.session_state["cl_coach_resume_picker_open"] = False
+                                st.session_state["cl_coach_upload_drawer_open"] = True
+                                st.rerun()
+                        with rp2:
+                            if st.button(
+                                "Close",
+                                key="cl_coach_picker_close_empty",
+                                use_container_width=True,
+                            ):
+                                st.session_state["cl_coach_resume_picker_open"] = False
+                                st.rerun()
+                    else:
+                        r_ids = [int(r["id"]) for r in saved_resumes]
+                        r_labels = {
+                            int(r["id"]): (
+                                f"{r['original_filename']} ({str(r.get('uploaded_at') or '')[:10]})"
+                            )
+                            for r in saved_resumes
+                        }
+                        default_idx = r_ids.index(selected_rid) if selected_rid in r_ids else 0
+                        picked_rid = st.selectbox(
+                            "Saved Resume",
+                            options=r_ids,
+                            index=default_idx,
+                            format_func=lambda rid: r_labels.get(rid, str(rid)),
+                            key="cl_coach_saved_resume_select",
+                        )
+                        rp1, rp2, rp3 = st.columns(3, gap="small")
+                        with rp1:
+                            if st.button(
+                                "Attach",
+                                type="primary",
+                                key="cl_coach_picker_attach",
+                                use_container_width=True,
+                            ):
+                                st.session_state["cl_coach_selected_resume_id"] = int(picked_rid)
+                                st.session_state[SESSION_SELECTED_RESUME_ID] = int(picked_rid)
+                                st.session_state["cl_coach_use_resume"] = True
+                                st.session_state["cl_coach_resume_picker_open"] = False
+                                st.session_state["cl_coach_flash_msg"] = "Resume context attached."
+                                st.rerun()
+                        with rp2:
+                            if st.button(
+                                "Detach",
+                                key="cl_coach_picker_detach",
+                                use_container_width=True,
+                            ):
+                                st.session_state["cl_coach_use_resume"] = False
+                                st.session_state["cl_coach_resume_picker_open"] = False
+                                st.session_state["cl_coach_flash_msg"] = "Resume context detached."
+                                st.rerun()
+                        with rp3:
+                            if st.button(
+                                "Close",
+                                key="cl_coach_picker_close",
+                                use_container_width=True,
+                            ):
+                                st.session_state["cl_coach_resume_picker_open"] = False
+                                st.rerun()
+
+            if active_resume_name or not include_profile:
+                chip_parts: list[str] = []
+                if active_resume_name:
+                    chip_parts.append(
+                        f'<span class="cl-ctx-chip">Resume: {esc(active_resume_name)}</span>'
+                    )
+                if include_profile:
+                    chip_parts.append('<span class="cl-ctx-chip">Career Profile: On</span>')
+                else:
+                    chip_parts.append(
+                        '<span class="cl-ctx-chip is-muted">Career Profile: Off</span>'
+                    )
+                st.markdown(
+                    '<div class="cl-ctx-chips-row">' + "".join(chip_parts) + "</div>",
+                    unsafe_allow_html=True,
+                )
+
+        # 4) Permanently Bottom-Anchored ChatGPT-Style Composer
+        composer_evt: Any = None
+        with st.container(key="cl_coach_composer_dock"):
+            composer_evt = _careerlens_coach_composer(
+                conv_id=active_conv_id,
+                is_thinking=is_thinking,
+                submitted_nonce=str(st.session_state.get("cl_coach_submitted_nonce") or ""),
+                scroll_seq=int(st.session_state.get("cl_coach_scroll_seq", 0)),
+                has_resume=bool(saved_resumes),
+                use_resume=use_resume,
+                active_resume_name=active_resume_name,
+                include_profile=include_profile,
+                suggested_questions=[c["question"] for c in SUGGESTED_COACH_CARDS],
+                key="cl_coach_composer_widget",
+                default=None,
+            )
+            st.markdown(
+                '<div class="cl-coach-disclosure">'
+                "Submitted chat messages are processed by Google Gemini. "
+                "Saved records stay private unless shared."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+        raw_typed: str | None = None
+        submitted_event_nonce: str = ""
+        if isinstance(composer_evt, dict):
+            evt_nonce = str(composer_evt.get("nonce") or "")
+            if evt_nonce and evt_nonce != st.session_state.get("cl_coach_last_composer_nonce"):
+                st.session_state["cl_coach_last_composer_nonce"] = evt_nonce
+                evt_type = str(composer_evt.get("type") or "")
+                if evt_type == "action":
+                    act = str(composer_evt.get("action") or "")
+                    if act == "upload_resume":
+                        st.session_state["cl_coach_resume_picker_open"] = False
+                        st.session_state["cl_coach_upload_drawer_open"] = not bool(
+                            st.session_state.get("cl_coach_upload_drawer_open")
+                        )
+                        st.rerun()
+                    elif act == "use_existing_resume":
+                        st.session_state["cl_coach_upload_drawer_open"] = False
+                        if not saved_resumes or len(saved_resumes) > 1:
+                            st.session_state["cl_coach_resume_picker_open"] = not bool(
+                                st.session_state.get("cl_coach_resume_picker_open")
+                            )
+                        else:
+                            new_use = not use_resume
+                            st.session_state["cl_coach_use_resume"] = new_use
+                            st.session_state["cl_coach_flash_msg"] = (
+                                f"Attached {saved_resumes[0]['original_filename']}."
+                                if new_use
+                                else "Detached saved resume from chat context."
+                            )
+                        st.rerun()
+                    elif act == "toggle_profile":
+                        new_prof = not include_profile
+                        st.session_state["cl_coach_include_profile"] = new_prof
+                        st.session_state["cl_coach_flash_msg"] = (
+                            "Career Profile included in coach context."
+                            if new_prof
+                            else "Career Profile excluded from coach context."
+                        )
+                        st.rerun()
+                elif evt_type == "submit":
+                    candidate_txt = str(composer_evt.get("text") or "").strip()
+                    if candidate_txt:
+                        raw_typed = candidate_txt
+                        submitted_event_nonce = evt_nonce
+
+        # 5) Dispatch Regeneration OR New Prompt (streams inside scroll_box)
         active_prompt: str | None = None
         prompt_history: list[dict[str, Any]] = history
         is_regen = False
@@ -626,61 +1108,143 @@ def render_coach_page() -> None:
             active_prompt = str(regenerate_target["question"])
             prompt_history = list(regenerate_target["history_before"])
             is_regen = True
+        elif retry_prompt:
+            active_prompt = retry_prompt
+            if (
+                prompt_history
+                and prompt_history[-1].get("role") == "user"
+                and str(prompt_history[-1].get("message_text") or "").strip() == retry_prompt
+            ):
+                prompt_history = list(prompt_history[:-1])
+            is_regen = True
         else:
-            raw_typed = typed_q.strip() if isinstance(typed_q, str) and typed_q.strip() else None
             active_prompt = picked_question or raw_typed
 
         if active_prompt:
-            if not is_regen:
-                append_ai_coach_message(
-                    settings.db_path,
-                    actor=user,
-                    target_user_id=user.id,
-                    role="user",
-                    provider_name="user",
-                    message_text=active_prompt,
-                    conversation_id=active_conv_id,
-                )
-                st.markdown(
-                    '<div class="cl-msg-row cl-msg-user">'
-                    '<div class="cl-bubble-user">'
-                    f'<div class="cl-bubble-text">{esc(active_prompt)}</div>'
-                    "</div>"
-                    f'<div class="cl-user-avatar">{esc(user_initials)}</div>'
-                    "</div>",
-                    unsafe_allow_html=True,
-                )
+            st.session_state.pop("cl_coach_last_error", None)
+            st.session_state.pop("cl_coach_failed_prompt", None)
+            st.session_state.pop("cl_coach_failed_conv_id", None)
+            with scroll_box:
+                if not is_regen:
+                    append_ai_coach_message(
+                        settings.db_path,
+                        actor=user,
+                        target_user_id=user.id,
+                        role="user",
+                        provider_name="user",
+                        message_text=active_prompt,
+                        conversation_id=active_conv_id,
+                    )
+                    st.markdown(
+                        '<div class="cl-msg-row cl-msg-user">'
+                        '<div class="cl-bubble-user">'
+                        f'<div class="cl-bubble-text">{esc(active_prompt)}</div>'
+                        "</div>"
+                        f'<div class="cl-user-avatar">{esc(user_initials)}</div>'
+                        "</div>",
+                        unsafe_allow_html=True,
+                    )
 
-            st.markdown(
-                '<div class="cl-thinking-pill">'
-                "CareerLens Robot is preparing your guidance...</div>",
-                unsafe_allow_html=True,
+                typing_holder = st.empty()
+                typing_holder.markdown(_inline_typing_markup(), unsafe_allow_html=True)
+                try:
+                    active_plan = plan_coach_response_intent(
+                        active_prompt,
+                        consent_external_ai=share_workspace_ai,
+                        workspace_context=ctx if share_workspace_ai else {},
+                    )
+                    dispatch_ctx = dict(ctx) if share_workspace_ai else {}
+                    if active_plan.requires_live_jobs and active_plan.job_filter is not None:
+                        matched_jobs = _gather_matching_vacancies_for_coach(
+                            settings.db_path,
+                            extracted_names=(
+                                list(ctx.get("extracted_skills") or [])
+                                if share_workspace_ai
+                                else []
+                            ),
+                            profile={
+                                "experience_level": ctx.get("experience_level") or "fresher",
+                                "preferred_city": ctx.get("preferred_city") or "",
+                            },
+                            ext=None,
+                            recs=[],
+                            job_filter=active_plan.job_filter,
+                            allow_live_fetch=True,
+                        )
+                        dispatch_ctx["matching_active_vacancies"] = matched_jobs
+                        comp_name = str(getattr(active_plan.job_filter, "company_filter", "") or "")
+                        mentioned = list(
+                            getattr(active_plan.job_filter, "mentioned_companies", ()) or ()
+                        )
+                        target_co = comp_name or (mentioned[0] if len(mentioned) == 1 else "")
+                        if target_co:
+                            emp_match = match_employer_from_text(target_co)
+                            if emp_match is not None:
+                                dispatch_ctx["company_portal_info"] = {
+                                    "company_name": emp_match.company_name,
+                                    "career_portal_url": emp_match.career_portal_url,
+                                    "feed_supported": bool(emp_match.feed_provider),
+                                    "integration_note": emp_match.integration_note,
+                                }
+                        elif mentioned:
+                            portals = []
+                            for mname in mentioned:
+                                emp_m = match_employer_from_text(mname)
+                                if emp_m is not None:
+                                    portals.append(
+                                        {
+                                            "company_name": emp_m.company_name,
+                                            "career_portal_url": emp_m.career_portal_url,
+                                            "feed_supported": bool(emp_m.feed_provider),
+                                        }
+                                    )
+                            if portals:
+                                dispatch_ctx["mentioned_company_portals"] = portals
+                    chunk_iter, outcome = stream_coach_reply(
+                        settings=settings,
+                        question=active_prompt,
+                        consent_external_ai=share_workspace_ai,
+                        workspace_context=dispatch_ctx,
+                        history=prompt_history,
+                        db_path=settings.db_path,
+                        plan=active_plan,
+                    )
+                    streamed_out = st.write_stream(
+                        _stream_with_typing_handoff(chunk_iter, typing_holder)
+                    )
+                    st.session_state["cl_coach_last_unavailable"] = (
+                        outcome.get("status") != "live_ai" and settings.has_gemini_credentials
+                    )
+                    final_text = str(outcome.get("full_text") or streamed_out or "").strip()
+                    append_ai_coach_message(
+                        settings.db_path,
+                        actor=user,
+                        target_user_id=user.id,
+                        role="assistant",
+                        provider_name=str(outcome.get("provider_label") or "CareerLens AI"),
+                        message_text=final_text,
+                        used_context=dict(outcome.get("used_context_summary") or {}),
+                        visual_payload=dict(outcome.get("visual_payload") or {}),
+                        conversation_id=active_conv_id,
+                    )
+                except Exception as exc:
+                    typing_holder.empty()
+                    logger.warning("AI Career Coach response generation failed cleanly: %s", exc)
+                    st.session_state["cl_coach_failed_prompt"] = active_prompt
+                    st.session_state["cl_coach_failed_conv_id"] = active_conv_id
+                    st.session_state["cl_coach_last_error"] = (
+                        "Unable to reach the AI assistant right now. Your question is saved "
+                        "above—click Retry to generate the response again."
+                    )
+                    if submitted_event_nonce:
+                        st.session_state["cl_coach_submitted_nonce"] = submitted_event_nonce
+                    st.rerun()
+            if submitted_event_nonce:
+                st.session_state["cl_coach_submitted_nonce"] = submitted_event_nonce
+            st.session_state["cl_coach_scroll_seq"] = (
+                int(st.session_state.get("cl_coach_scroll_seq", 0)) + 1
             )
-            chunk_iter, outcome = stream_coach_reply(
-                settings=settings,
-                question=active_prompt,
-                consent_external_ai=consent_ai,
-                workspace_context=ctx,
-                history=prompt_history,
-                db_path=settings.db_path,
-            )
-            streamed_out = st.write_stream(chunk_iter)
-            final_text = str(outcome.get("full_text") or streamed_out or "").strip()
-            append_ai_coach_message(
-                settings.db_path,
-                actor=user,
-                target_user_id=user.id,
-                role="assistant",
-                provider_name=str(outcome.get("provider_label") or "CareerLens AI"),
-                message_text=final_text,
-                used_context=dict(outcome.get("used_context_summary") or {}),
-                conversation_id=active_conv_id,
-            )
-            st.session_state["cl_coach_should_scroll"] = True
             st.rerun()
-
-        if st.session_state.pop("cl_coach_should_scroll", False):
-            _auto_scroll_bottom_script()
 
 
 if __name__ == "__main__":

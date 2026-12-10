@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CareerLens Syntax Code Editor</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="cl-ed-shell">
+      <div class="cl-ed-head">
+        <div class="cl-ed-left">
+          <span id="clEdLangPill" class="cl-ed-lang">PYTHON</span>
+          <span id="clEdDiffPill" class="cl-ed-diff">MEDIUM</span>
+        </div>
+        <div class="cl-ed-right">
+          <button id="clEdResetBtn" type="button" class="cl-ed-reset">Reset Starter</button>
+          <span id="clEdSyncState" class="cl-ed-sync">Ready</span>
+        </div>
+      </div>
+
+      <div class="cl-ed-body">
+        <pre id="clEdGutter" class="cl-ed-gutter" aria-hidden="true">1</pre>
+        <div class="cl-ed-stage">
+          <pre id="clEdHighlight" class="cl-ed-highlight" aria-hidden="true"><code></code></pre>
+          <textarea
+            id="clEdInput"
+            class="cl-ed-textarea"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            aria-label="Code solution editor"
+          ></textarea>
+        </div>
+      </div>
+    </div>
+    <script src="./app.js"></script>
+  </body>
+</html>

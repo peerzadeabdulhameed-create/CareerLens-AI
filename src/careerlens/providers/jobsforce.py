@@ -17,10 +17,15 @@ from careerlens.providers.base import (
     ProviderTimeoutError,
     compute_payload_hash,
     compute_vacancy_dedup_hash,
-    extract_indian_city_and_state,
+    extract_all_indian_cities_and_states,
+    extract_experience_and_education,
+    is_genuine_it_vacancy,
     is_valid_http_url,
+    normalize_employment_type,
+    normalize_work_mode,
     strip_html_snippet,
 )
+from careerlens.providers.internship_intelligence import enrich_vacancy_internship_fields
 
 JOBSFORCE_API_URL = "https://jobsforceindia.com/api/public/v1/jobs"
 
@@ -105,8 +110,17 @@ class JobsForceIndiaProvider:
 
             ext_id = str(item.get("id") or "").strip()
             title = strip_html_snippet(str(item.get("title") or ""), max_len=160)
-            link = str(item.get("apply_url") or item.get("url") or "").strip()
-            if not ext_id or not title or not is_valid_http_url(link):
+            info_url = str(item.get("url") or item.get("apply_url") or "").strip()
+            apply_link = str(item.get("apply_url") or item.get("url") or "").strip()
+            if not ext_id or not title or not is_valid_http_url(apply_link):
+                continue
+
+            snippet = strip_html_snippet(item.get("summary"), max_len=800)
+            if not is_genuine_it_vacancy(
+                title,
+                category_tag=str(item.get("category") or ""),
+                description=snippet,
+            ):
                 continue
 
             hiring = item.get("hiring") if isinstance(item.get("hiring"), dict) else {}
@@ -124,12 +138,31 @@ class JobsForceIndiaProvider:
             state_raw = str(loc_obj.get("state") or "").strip()
             location_parts = [p for p in (city_raw, state_raw, "India") if p]
             location_raw = ", ".join(dict.fromkeys(location_parts)) or "India"
-            canon_city, canon_state = extract_indian_city_and_state(location_raw)
+            canon_city, canon_state, all_cities = extract_all_indian_cities_and_states(location_raw)
             city = canon_city or (city_raw or None)
             state = canon_state or (state_raw or None)
 
-            work_mode = str(item.get("work_mode") or "").lower()
-            is_remote = bool(loc_obj.get("remote")) or work_mode == "remote"
+            work_mode_raw = str(item.get("work_mode") or "").lower()
+            w_mode = normalize_work_mode(
+                location_raw,
+                explicit_mode="remote" if loc_obj.get("remote") else work_mode_raw,
+                title=title,
+                description=snippet,
+            )
+            is_remote = bool(loc_obj.get("remote")) or w_mode == "remote"
+
+            emp_type = normalize_employment_type(
+                contract_raw=str(item.get("job_type") or ""),
+                title=title,
+                description=snippet,
+            )
+            exp_obj = item.get("experience") if isinstance(item.get("experience"), dict) else None
+            exp_tier, min_yrs, max_yrs, edu_req = extract_experience_and_education(
+                title,
+                snippet,
+                explicit_exp=exp_obj,
+                employment_type=emp_type,
+            )
 
             salary_obj = item.get("salary")
             sal_min: float | None = None
@@ -157,31 +190,42 @@ class JobsForceIndiaProvider:
                 p for p in (item.get("job_type"), item.get("work_mode")) if p
             ]
             vacancies.append(
-                NormalizedVacancy(
-                    provider_name="jobsforce",
-                    external_job_id=ext_id,
-                    dedup_hash=compute_vacancy_dedup_hash(
-                        title, company_name, city or location_raw
-                    ),
-                    title=title,
-                    company_name=company_name,
-                    location_raw=location_raw,
-                    city=city,
-                    state=state,
-                    country="India",
-                    is_remote=is_remote,
-                    category_tag=f"IT ({query.category})" if query.category else "IT",
-                    description_snippet=strip_html_snippet(item.get("summary"), max_len=450),
-                    salary_min=sal_min,
-                    salary_max=sal_max,
-                    salary_currency=sal_currency,
-                    salary_period=sal_period,
-                    salary_is_predicted=sal_predicted,
-                    salary_verified=sal_verified,
-                    contract_type=" · ".join(str(p) for p in contract_parts) or None,
-                    posted_at=str(item.get("posted_date") or "") or None,
-                    redirect_url=link,
-                    raw_payload_hash=compute_payload_hash(item),
+                enrich_vacancy_internship_fields(
+                    NormalizedVacancy(
+                        provider_name="jobsforce",
+                        external_job_id=ext_id,
+                        dedup_hash=compute_vacancy_dedup_hash(
+                            title, company_name, city or location_raw
+                        ),
+                        title=title,
+                        company_name=company_name,
+                        location_raw=location_raw,
+                        city=city,
+                        state=state,
+                        country="India",
+                        is_remote=is_remote,
+                        category_tag=f"IT ({query.category})" if query.category else "IT",
+                        description_snippet=snippet,
+                        salary_min=sal_min,
+                        salary_max=sal_max,
+                        salary_currency=sal_currency,
+                        salary_period=sal_period,
+                        salary_is_predicted=sal_predicted,
+                        salary_verified=sal_verified,
+                        contract_type=" · ".join(str(p) for p in contract_parts) or None,
+                        posted_at=str(item.get("posted_date") or "") or None,
+                        redirect_url=info_url if is_valid_http_url(info_url) else apply_link,
+                        apply_url=apply_link,
+                        raw_payload_hash=compute_payload_hash(item),
+                        work_mode=w_mode,
+                        employment_type=emp_type,
+                        experience_tier=exp_tier,
+                        experience_min_years=min_yrs,
+                        experience_max_years=max_yrs,
+                        education_req=edu_req,
+                        valid_through=str(item.get("valid_through") or "") or None,
+                        city_aliases=all_cities,
+                    )
                 )
             )
 

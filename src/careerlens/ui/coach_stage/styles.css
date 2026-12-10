@@ -230,32 +230,14 @@ body {
   box-shadow: 0 4px 12px rgba(79, 37, 205, 0.08);
 }
 
-.status-pill.is-connected {
-  color: #065f46;
-  border-color: #a7f3d0;
-  background: #ecfdf5;
+.status-pill[hidden] {
+  display: none !important;
 }
 
 .status-pill.is-offline {
   color: #524e73;
   border-color: #e5e0f3;
   background: rgba(255, 255, 255, 0.9);
-}
-
-.status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #9ca3af;
-}
-
-.status-pill.is-connected .status-dot {
-  background: #10b981;
-  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
-}
-
-.status-pill.is-offline .status-dot {
-  background: #a78bfa;
 }
 
 .hero-copy h1 {

@@ -11,9 +11,12 @@ _SRC_DIR = str(Path(__file__).resolve().parent / "src")
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
+_FAVICON_PATH = Path(__file__).resolve().parent / "assets" / "careerlens_favicon.png"
+_PAGE_ICON: str = str(_FAVICON_PATH) if _FAVICON_PATH.exists() else ":compass:"
+
 st.set_page_config(
     page_title="CareerLens AI — India IT Career Intelligence",
-    page_icon=":compass:",
+    page_icon=_PAGE_ICON,
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -39,21 +42,28 @@ from views.coach_view import render_coach_page  # noqa: E402
 from views.dashboard_view import render_dashboard_page  # noqa: E402
 from views.docs_view import render_docs_page  # noqa: E402
 from views.explorer_view import render_explorer_page  # noqa: E402
+from views.internships_view import render_internships_page  # noqa: E402
 from views.interview_view import render_interview_page  # noqa: E402
 from views.jobs_view import render_jobs_page, render_saved_jobs_page  # noqa: E402
+from views.onboarding_view import render_onboarding_page  # noqa: E402
 from views.privacy_view import render_settings_privacy_page  # noqa: E402
 from views.recommendations_view import render_recommendations_page  # noqa: E402
 from views.resume_view import render_resume_page  # noqa: E402
 from views.roadmap_view import render_roadmap_page  # noqa: E402
 
+from careerlens.db.repositories import get_user_career_profile  # noqa: E402
 from careerlens.ui.components import (  # noqa: E402
     inject_global_styles,
     inject_unauthenticated_viewport_css,
+    render_dashboard_boot_splash,
+    render_post_login_brand_reveal,
 )
 from careerlens.ui.runtime import (  # noqa: E402
+    clear_authenticated_motion_chrome,
     get_current_user,
     get_runtime_settings,
     load_active_dataset_cached,
+    mount_authenticated_motion_and_fab,
     render_sidebar_brand,
     render_sidebar_footer,
     render_workspace_topbar,
@@ -68,7 +78,9 @@ def main() -> None:
     user = get_current_user(settings.db_path)
     dataset = load_active_dataset_cached(str(settings.db_path))
 
+    showing_onboarding = False
     if user is None:
+        st.session_state["_cl_seen_auth_splash"] = True
         inject_unauthenticated_viewport_css()
         auth_page = st.Page(
             render_auth_page,
@@ -78,6 +90,24 @@ def main() -> None:
             default=True,
         )
         nav = st.navigation([auth_page])
+    elif user.role != "admin" and (
+        (settings.env != "testing" or st.session_state.get("_cl_force_onboarding"))
+        and not st.session_state.get("_cl_onboarding_skipped")
+        and not get_user_career_profile(
+            settings.db_path, actor=user, target_user_id=user.id
+        ).get("onboarding_completed")
+    ):
+        showing_onboarding = True
+        st.session_state["_cl_seen_auth_splash"] = True
+        inject_unauthenticated_viewport_css()
+        onboarding_page = st.Page(
+            render_onboarding_page,
+            title="Welcome to CareerLens",
+            icon=":material/auto_awesome:",
+            url_path="welcome",
+            default=True,
+        )
+        nav = st.navigation([onboarding_page])
     elif user.role == "admin":
         render_sidebar_brand(user, settings.project_root)
         admin_dash = st.Page(
@@ -209,9 +239,15 @@ def main() -> None:
         )
         jobs_page = st.Page(
             render_jobs_page,
-            title="Jobs & Internships",
+            title="Jobs",
             icon=":material/work_outline:",
             url_path="job-search",
+        )
+        internships_page = st.Page(
+            render_internships_page,
+            title="Internships",
+            icon=":material/school:",
+            url_path="internship-finder",
         )
         saved_jobs_page = st.Page(
             render_saved_jobs_page,
@@ -248,7 +284,7 @@ def main() -> None:
                 coach_page,
                 interview_page,
             ],
-            "Opportunities": [jobs_page, saved_jobs_page],
+            "Opportunities": [jobs_page, internships_page, saved_jobs_page],
             "Account": [settings_page],
             "Resources": [explorer_page, docs_page],
         }
@@ -261,6 +297,7 @@ def main() -> None:
             "coach": coach_page,
             "interview": interview_page,
             "jobs": jobs_page,
+            "internships": internships_page,
             "saved_jobs": saved_jobs_page,
             "settings": settings_page,
             "explorer": explorer_page,
@@ -269,9 +306,20 @@ def main() -> None:
         nav = st.navigation(sections, expanded=True)
         render_sidebar_footer(settings, user, dataset)
 
-    if user is not None:
+    if user is not None and not showing_onboarding:
+        if st.session_state.pop("_cl_post_login_reveal", False):
+            st.session_state["_cl_dash_boot_done"] = True
+            render_post_login_brand_reveal()
+        elif not st.session_state.get("_cl_dash_boot_done"):
+            st.session_state["_cl_dash_boot_done"] = True
+            if not st.session_state.get("_cl_seen_auth_splash"):
+                render_dashboard_boot_splash()
         render_workspace_topbar(settings, user)
-    nav.run()
+        mount_authenticated_motion_and_fab(user)
+        nav.run()
+    else:
+        clear_authenticated_motion_chrome()
+        nav.run()
 
 
 if __name__ == "__main__":

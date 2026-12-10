@@ -39,6 +39,7 @@ from careerlens.ui.components import (
     build_resume_completeness_svg,
     esc,
     load_asset_data_uri,
+    wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
@@ -1114,17 +1115,18 @@ def render_resume_page() -> None:
                 if uploaded_file is None:
                     st.warning("Please select a `.pdf` or `.txt` file first.")
                 else:
-                    matcher = get_career_matcher_cached(str(settings.db_path), "active")
                     try:
-                        result = process_and_store_resume(
-                            settings.db_path,
-                            settings.uploads_dir,
-                            actor=user,
-                            filename=uploaded_file.name,
-                            content=uploaded_file.getvalue(),
-                            matcher=matcher,
-                            vocabulary=vocabulary,
-                        )
+                        with wifi_loading_overlay():
+                            matcher = get_career_matcher_cached(str(settings.db_path), "active")
+                            result = process_and_store_resume(
+                                settings.db_path,
+                                settings.uploads_dir,
+                                actor=user,
+                                filename=uploaded_file.name,
+                                content=uploaded_file.getvalue(),
+                                matcher=matcher,
+                                vocabulary=vocabulary,
+                            )
                         st.session_state[SESSION_SELECTED_RESUME_ID] = result.resume_id
                         st.session_state["cl_resume_replace_mode"] = False
                         if result.extraction_status == "success":

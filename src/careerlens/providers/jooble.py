@@ -20,8 +20,10 @@ from careerlens.providers.base import (
     compute_vacancy_dedup_hash,
     extract_indian_city_and_state,
     is_valid_http_url,
+    normalize_employment_type,
     strip_html_snippet,
 )
+from careerlens.providers.internship_intelligence import enrich_vacancy_internship_fields
 from careerlens.security.logging_utils import redact_sensitive_text
 
 JOOBLE_IN_API_BASE = "https://in.jooble.org/api"
@@ -120,32 +122,45 @@ class JoobleIndiaProvider:
                 continue
 
             # Jooble returns unparsed free-text salaries without structured currency/period -> omit
+            snippet = strip_html_snippet(item.get("snippet"))
+            contract_str = str(item.get("type") or "").strip() or None
+            emp_type = normalize_employment_type(
+                contract_raw=contract_str or "",
+                title=title,
+                description=snippet,
+            )
             vacancies.append(
-                NormalizedVacancy(
-                    provider_name="jooble",
-                    external_job_id=ext_id,
-                    dedup_hash=compute_vacancy_dedup_hash(
-                        title, company_name, city or location_raw
-                    ),
-                    title=title,
-                    company_name=company_name,
-                    location_raw=location_raw,
-                    city=city,
-                    state=state,
-                    country="India",
-                    is_remote=is_remote,
-                    category_tag="it-jobs",
-                    description_snippet=strip_html_snippet(item.get("snippet")),
-                    salary_min=None,
-                    salary_max=None,
-                    salary_currency=None,
-                    salary_period=None,
-                    salary_is_predicted=None,
-                    salary_verified=False,
-                    contract_type=str(item.get("type") or "").strip() or None,
-                    posted_at=str(item.get("updated") or "").strip() or None,
-                    redirect_url=link,
-                    raw_payload_hash=compute_payload_hash(item),
+                enrich_vacancy_internship_fields(
+                    NormalizedVacancy(
+                        provider_name="jooble",
+                        external_job_id=ext_id,
+                        dedup_hash=compute_vacancy_dedup_hash(
+                            title, company_name, city or location_raw
+                        ),
+                        title=title,
+                        company_name=company_name,
+                        location_raw=location_raw,
+                        city=city,
+                        state=state,
+                        country="India",
+                        is_remote=is_remote,
+                        category_tag="it-jobs",
+                        description_snippet=snippet,
+                        salary_min=None,
+                        salary_max=None,
+                        salary_currency=None,
+                        salary_period=None,
+                        salary_is_predicted=None,
+                        salary_verified=False,
+                        contract_type=contract_str,
+                        posted_at=str(item.get("updated") or "").strip() or None,
+                        redirect_url=link,
+                        apply_url=link,
+                        raw_payload_hash=compute_payload_hash(item),
+                        work_mode="remote" if is_remote else "unspecified",
+                        employment_type=emp_type,
+                        experience_tier="internship" if emp_type == "internship" else "unspecified",
+                    )
                 )
             )
 

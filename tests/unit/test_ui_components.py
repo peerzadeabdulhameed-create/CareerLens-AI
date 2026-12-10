@@ -7,7 +7,9 @@ from pathlib import Path
 from careerlens.providers.base import NormalizedVacancy
 from careerlens.ui.components import (
     KpiCardSpec,
+    build_careerlens_logo_svg,
     build_hero_html,
+    build_inline_loader_html,
     build_kpi_grid_html,
     build_recommendation_card_html,
     build_reference_dataset_badge_html,
@@ -142,3 +144,53 @@ def test_reference_badge_and_css_file_integrity() -> None:
     assert "78%" in ring and "Good Progress" in ring
     bars = build_skill_bar_list_html([("Python Development", 85.0)])
     assert "Python Development" in bars and "85%" in bars
+
+
+def test_brand_assets_and_splash_loader_integrity() -> None:
+    """Reference SVG/PNG brand assets and Uiverse Pink Deer loaders exist and escape cleanly."""
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "assets/careerlens_logo_mark.svg",
+        "assets/careerlens_logo_wordmark.svg",
+        "assets/careerlens_favicon.svg",
+        "assets/careerlens_favicon.png",
+    ):
+        asset_path = root / rel
+        assert asset_path.is_file() and asset_path.stat().st_size > 250
+
+    logo_svg = build_careerlens_logo_svg(48)
+    assert 'viewBox="0 0 120 120"' in logo_svg
+    assert "clMarkClip" in logo_svg
+
+    loader_html = build_inline_loader_html('Searching <script>x</script> IT jobs...')
+    assert "<script>" not in loader_html
+    assert "&lt;script&gt;x&lt;/script&gt;" in loader_html
+    assert "cl-inline-loader-bar" in loader_html
+
+    auth_dir = root / "src" / "careerlens" / "ui" / "auth_component"
+    auth_html = (auth_dir / "index.html").read_text(encoding="utf-8")
+    auth_js = (auth_dir / "app.js").read_text(encoding="utf-8")
+    auth_css = (auth_dir / "styles.css").read_text(encoding="utf-8")
+
+    assert 'id="cl-boot-splash"' in auth_html
+    assert 'id="wifi-loader"' in auth_html
+    assert 'class="circle-outer"' in auth_html
+    assert 'class="circle-middle"' in auth_html
+    assert 'class="circle-inner"' in auth_html
+    assert 'data-text="Searching"' in auth_html
+    assert "pink-deer-76" in auth_html
+    assert "btn-spinner" not in auth_html
+    assert "clSplashProgressGlide" not in auth_css
+    assert "circle-outer135" in auth_css
+    assert "text-animation76" in auth_css
+    assert "cl_boot_splash_done" not in auth_js
+    assert "@media (prefers-reduced-motion: reduce)" in auth_css
+
+    from careerlens.ui.components import build_post_login_brand_reveal_html
+
+    reveal_html = build_post_login_brand_reveal_html()
+    assert 'id="cl-post-login-brand-reveal"' in reveal_html
+    assert "cl-pl-logo-svg" in reveal_html
+    assert "CareerLens AI" in reveal_html
+    assert 'fill="#FFFFFF"' in reveal_html
+    assert "#000000" not in reveal_html

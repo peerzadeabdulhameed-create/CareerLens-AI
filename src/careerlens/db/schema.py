@@ -31,6 +31,9 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "saved_jobs",
     "job_applications",
     "interview_practice_logs",
+    "interview_sessions",
+    "interview_turns",
+    "coding_submissions",
     "user_notifications",
     "ai_coach_messages",
     "user_approval_history",
@@ -162,6 +165,10 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         description TEXT NOT NULL,
         category_id INTEGER NOT NULL REFERENCES it_categories(id),
         source_attribution TEXT NOT NULL,
+        career_domain TEXT NOT NULL DEFAULT '',
+        role_origin TEXT NOT NULL DEFAULT 'official_occupation'
+            CHECK (role_origin IN ('official_occupation', 'careerlens_specialization')),
+        profile_metadata_json TEXT NOT NULL DEFAULT '{}',
         is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
         UNIQUE (dataset_version_id, occupation_code)
     );
@@ -228,7 +235,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS job_vacancies (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         provider_name TEXT NOT NULL
-            CHECK (provider_name IN ('adzuna', 'jooble', 'remotive', 'jobsforce')),
+            CHECK (provider_name IN ('adzuna', 'jooble', 'remotive', 'jobsforce', 'greenhouse', 'lever', 'ashby', 'unstop', 'company_feeds')),
         external_job_id TEXT NOT NULL,
         dedup_hash TEXT NOT NULL,
         title TEXT NOT NULL,
@@ -269,7 +276,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS job_search_cache (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         provider_name TEXT NOT NULL
-            CHECK (provider_name IN ('adzuna', 'jooble', 'remotive', 'jobsforce')),
+            CHECK (provider_name IN ('adzuna', 'jooble', 'remotive', 'jobsforce', 'greenhouse', 'lever', 'ashby', 'unstop', 'company_feeds')),
         query_hash TEXT NOT NULL,
         query_params_json TEXT NOT NULL,
         result_count INTEGER NOT NULL CHECK (result_count >= 0),
@@ -337,6 +344,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
             CHECK (weekly_study_hours >= 1 AND weekly_study_hours <= 60),
         self_assessed_skills_json TEXT NOT NULL DEFAULT '[]',
         career_goal_note TEXT NOT NULL DEFAULT '',
+        onboarding_completed INTEGER NOT NULL DEFAULT 0 CHECK (onboarding_completed IN (0, 1)),
+        onboarding_user_type TEXT NULL,
         updated_at TEXT NOT NULL
     );
     """,
@@ -452,7 +461,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         occupation_id INTEGER NULL REFERENCES occupations(id) ON DELETE SET NULL,
         role_title TEXT NOT NULL,
         question_type TEXT NOT NULL
-            CHECK (question_type IN ('technical', 'hr', 'project', 'coding')),
+            CHECK (question_type IN ('technical', 'coding', 'hr', 'behavioral', 'project', 'company')),
         question_text TEXT NOT NULL,
         completed INTEGER NOT NULL DEFAULT 1 CHECK (completed IN (0, 1)),
         confidence_rating INTEGER NOT NULL DEFAULT 3 CHECK (confidence_rating BETWEEN 1 AND 5),
@@ -463,6 +472,90 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_interview_user_time
         ON interview_practice_logs(user_id, practiced_at DESC);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS interview_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        occupation_id INTEGER NULL REFERENCES occupations(id) ON DELETE SET NULL,
+        role_title TEXT NOT NULL,
+        experience_level TEXT NOT NULL DEFAULT 'fresher',
+        category TEXT NOT NULL DEFAULT 'technical'
+            CHECK (category IN ('technical', 'coding', 'hr', 'behavioral', 'project', 'company')),
+        status TEXT NOT NULL DEFAULT 'active'
+            CHECK (status IN ('active', 'paused', 'completed', 'ended')),
+        question_limit_seconds INTEGER NOT NULL DEFAULT 180 CHECK (question_limit_seconds BETWEEN 30 AND 1800),
+        total_questions INTEGER NOT NULL DEFAULT 5 CHECK (total_questions BETWEEN 1 AND 20),
+        answered_count INTEGER NOT NULL DEFAULT 0 CHECK (answered_count >= 0),
+        elapsed_seconds INTEGER NOT NULL DEFAULT 0 CHECK (elapsed_seconds >= 0),
+        avg_score REAL NOT NULL DEFAULT 0.0,
+        final_report_json TEXT NOT NULL DEFAULT '{}',
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT NULL
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_interview_sessions_user_time
+        ON interview_sessions(user_id, id DESC);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS interview_turns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL REFERENCES interview_sessions(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        turn_index INTEGER NOT NULL CHECK (turn_index >= 1),
+        category TEXT NOT NULL DEFAULT 'technical',
+        focus_topic TEXT NOT NULL DEFAULT '',
+        difficulty TEXT NOT NULL DEFAULT 'medium',
+        question_text TEXT NOT NULL,
+        answer_text TEXT NOT NULL,
+        input_mode TEXT NOT NULL DEFAULT 'text' CHECK (input_mode IN ('text', 'voice')),
+        time_spent_seconds INTEGER NOT NULL DEFAULT 0 CHECK (time_spent_seconds >= 0),
+        timed_out INTEGER NOT NULL DEFAULT 0 CHECK (timed_out IN (0, 1)),
+        score REAL NOT NULL DEFAULT 0.0 CHECK (score >= 0 AND score <= 100),
+        technical_accuracy REAL NOT NULL DEFAULT 0.0 CHECK (technical_accuracy >= 0 AND technical_accuracy <= 100),
+        relevance_score REAL NOT NULL DEFAULT 0.0 CHECK (relevance_score >= 0 AND relevance_score <= 100),
+        clarity_score REAL NOT NULL DEFAULT 0.0 CHECK (clarity_score >= 0 AND clarity_score <= 100),
+        strengths_json TEXT NOT NULL DEFAULT '[]',
+        missing_points_json TEXT NOT NULL DEFAULT '[]',
+        suggested_answer TEXT NOT NULL DEFAULT '',
+        improvement_tips_json TEXT NOT NULL DEFAULT '[]',
+        evaluation_source TEXT NOT NULL DEFAULT 'local_rubric',
+        evaluation_note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_interview_turns_session
+        ON interview_turns(session_id, turn_index ASC);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_interview_turns_user
+        ON interview_turns(user_id, id DESC);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS coding_submissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        problem_id TEXT NOT NULL,
+        language TEXT NOT NULL CHECK (language IN ('python', 'java', 'sql', 'dsa')),
+        difficulty TEXT NOT NULL CHECK (difficulty IN ('easy', 'medium', 'hard')),
+        title TEXT NOT NULL,
+        action_type TEXT NOT NULL CHECK (action_type IN ('run', 'submit')),
+        submitted_code TEXT NOT NULL,
+        execution_status TEXT NOT NULL
+            CHECK (execution_status IN ('passed', 'failed', 'error', 'unavailable')),
+        passed_tests INTEGER NOT NULL DEFAULT 0 CHECK (passed_tests >= 0),
+        total_tests INTEGER NOT NULL DEFAULT 0 CHECK (total_tests >= 0),
+        error_message TEXT NOT NULL DEFAULT '',
+        results_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_coding_subs_user_time
+        ON coding_submissions(user_id, id DESC);
     """,
     """
     CREATE TABLE IF NOT EXISTS user_notifications (
@@ -488,6 +581,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         provider_name TEXT NOT NULL,
         message_text TEXT NOT NULL,
         used_context_json TEXT NOT NULL DEFAULT '{}',
+        visual_payload_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL DEFAULT ''
     );
@@ -575,13 +669,13 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 
 
 def _upgrade_provider_check_constraints(conn: sqlite3.Connection) -> None:
-    """Safely add 'jobsforce' to existing job_vacancies/job_search_cache CHECK constraints."""
+    """Safely add newer providers ('ashby', 'unstop', etc.) to CHECK constraints."""
     migrations = {
         "job_vacancies": """
             CREATE TABLE job_vacancies__new (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider_name TEXT NOT NULL
-                    CHECK (provider_name IN ('adzuna', 'jooble', 'remotive', 'jobsforce')),
+                    CHECK (provider_name IN ('adzuna', 'jooble', 'remotive', 'jobsforce', 'greenhouse', 'lever', 'ashby', 'unstop', 'company_feeds')),
                 external_job_id TEXT NOT NULL,
                 dedup_hash TEXT NOT NULL,
                 title TEXT NOT NULL,
@@ -607,6 +701,37 @@ def _upgrade_provider_check_constraints(conn: sqlite3.Connection) -> None:
                 fetched_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+                apply_url TEXT NOT NULL DEFAULT '',
+                work_mode TEXT NOT NULL DEFAULT 'unspecified',
+                employment_type TEXT NOT NULL DEFAULT 'unspecified',
+                experience_tier TEXT NOT NULL DEFAULT 'unspecified',
+                experience_min_years REAL NULL,
+                experience_max_years REAL NULL,
+                education_req TEXT NULL,
+                required_skills_json TEXT NOT NULL DEFAULT '[]',
+                preferred_skills_json TEXT NOT NULL DEFAULT '[]',
+                valid_through TEXT NULL,
+                last_verified_at TEXT NULL,
+                availability_status TEXT NOT NULL DEFAULT 'active',
+                city_aliases_json TEXT NOT NULL DEFAULT '[]',
+                company_domain TEXT NULL,
+                compensation_status TEXT NOT NULL DEFAULT 'not_disclosed',
+                compensation_type TEXT NOT NULL DEFAULT 'unknown',
+                compensation_raw_text TEXT NOT NULL DEFAULT '',
+                compensation_source TEXT NOT NULL DEFAULT '',
+                stipend_monthly_inr REAL NULL,
+                eligible_degrees_json TEXT NOT NULL DEFAULT '[]',
+                eligible_branches_json TEXT NOT NULL DEFAULT '[]',
+                eligible_grad_years_json TEXT NOT NULL DEFAULT '[]',
+                current_academic_year TEXT NULL,
+                min_cgpa REAL NULL,
+                university_nomination_required INTEGER NULL,
+                duration_text TEXT NULL,
+                start_date_text TEXT NULL,
+                application_deadline TEXT NULL,
+                safety_status TEXT NOT NULL DEFAULT 'no_fee_unverified_portal',
+                safety_flags_json TEXT NOT NULL DEFAULT '[]',
+                fee_status TEXT NOT NULL DEFAULT 'unknown',
                 UNIQUE (provider_name, external_job_id)
             );
         """,
@@ -614,7 +739,7 @@ def _upgrade_provider_check_constraints(conn: sqlite3.Connection) -> None:
             CREATE TABLE job_search_cache__new (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 provider_name TEXT NOT NULL
-                    CHECK (provider_name IN ('adzuna', 'jooble', 'remotive', 'jobsforce')),
+                    CHECK (provider_name IN ('adzuna', 'jooble', 'remotive', 'jobsforce', 'greenhouse', 'lever', 'ashby', 'unstop', 'company_feeds')),
                 query_hash TEXT NOT NULL,
                 query_params_json TEXT NOT NULL,
                 result_count INTEGER NOT NULL CHECK (result_count >= 0),
@@ -630,7 +755,7 @@ def _upgrade_provider_check_constraints(conn: sqlite3.Connection) -> None:
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?;",
             (table_name,),
         ).fetchone()
-        if row is None or "'jobsforce'" in str(row["sql"] or ""):
+        if row is None or "'unstop'" in str(row["sql"] or ""):
             continue
         cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table_name});").fetchall()]
         col_list = ", ".join(cols)
@@ -647,6 +772,46 @@ def _upgrade_provider_check_constraints(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_vacancies_city ON job_vacancies(city, is_active);"
             )
+
+    int_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'interview_practice_logs';"
+    ).fetchone()
+    if int_row is not None and "'behavioral'" not in str(int_row["sql"] or ""):
+        conn.execute(
+            """
+            CREATE TABLE interview_practice_logs__new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                occupation_id INTEGER NULL REFERENCES occupations(id) ON DELETE SET NULL,
+                role_title TEXT NOT NULL,
+                question_type TEXT NOT NULL
+                    CHECK (question_type IN ('technical', 'coding', 'hr', 'behavioral', 'project', 'company')),
+                question_text TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 1 CHECK (completed IN (0, 1)),
+                confidence_rating INTEGER NOT NULL DEFAULT 3 CHECK (confidence_rating BETWEEN 1 AND 5),
+                user_notes TEXT NOT NULL DEFAULT '',
+                practiced_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO interview_practice_logs__new (
+                id, user_id, occupation_id, role_title, question_type, question_text,
+                completed, confidence_rating, user_notes, practiced_at
+            )
+            SELECT
+                id, user_id, occupation_id, role_title, question_type, question_text,
+                completed, confidence_rating, user_notes, practiced_at
+            FROM interview_practice_logs;
+            """
+        )
+        conn.execute("DROP TABLE interview_practice_logs;")
+        conn.execute("ALTER TABLE interview_practice_logs__new RENAME TO interview_practice_logs;")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_interview_user_time "
+            "ON interview_practice_logs(user_id, practiced_at DESC);"
+        )
 
 
 def seed_it_categories(conn: sqlite3.Connection) -> int:
@@ -737,6 +902,10 @@ def _upgrade_additive_columns(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "ALTER TABLE ai_coach_messages ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';"
             )
+        if "visual_payload_json" not in coach_cols:
+            conn.execute(
+                "ALTER TABLE ai_coach_messages ADD COLUMN visual_payload_json TEXT NOT NULL DEFAULT '{}';"
+            )
         conn.execute(
             "UPDATE ai_coach_messages SET updated_at = created_at "
             "WHERE updated_at IS NULL OR updated_at = '';"
@@ -745,6 +914,78 @@ def _upgrade_additive_columns(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_coach_user_conv "
             "ON ai_coach_messages(user_id, conversation_id, id ASC);"
         )
+
+    occ_cols = {r["name"] for r in conn.execute("PRAGMA table_info(occupations);").fetchall()}
+    if occ_cols:
+        if "career_domain" not in occ_cols:
+            conn.execute(
+                "ALTER TABLE occupations ADD COLUMN career_domain TEXT NOT NULL DEFAULT '';"
+            )
+        if "role_origin" not in occ_cols:
+            conn.execute(
+                "ALTER TABLE occupations ADD COLUMN role_origin TEXT NOT NULL "
+                "DEFAULT 'official_occupation';"
+            )
+        if "profile_metadata_json" not in occ_cols:
+            conn.execute(
+                "ALTER TABLE occupations ADD COLUMN profile_metadata_json TEXT NOT NULL "
+                "DEFAULT '{}';"
+            )
+
+    vac_cols = {r["name"] for r in conn.execute("PRAGMA table_info(job_vacancies);").fetchall()}
+    if vac_cols:
+        vac_additions = (
+            ("apply_url", "TEXT NOT NULL DEFAULT ''"),
+            ("work_mode", "TEXT NOT NULL DEFAULT 'unspecified'"),
+            ("employment_type", "TEXT NOT NULL DEFAULT 'unspecified'"),
+            ("experience_tier", "TEXT NOT NULL DEFAULT 'unspecified'"),
+            ("experience_min_years", "REAL NULL"),
+            ("experience_max_years", "REAL NULL"),
+            ("education_req", "TEXT NULL"),
+            ("required_skills_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("preferred_skills_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("valid_through", "TEXT NULL"),
+            ("last_verified_at", "TEXT NULL"),
+            ("availability_status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("city_aliases_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("company_domain", "TEXT NULL"),
+            ("compensation_status", "TEXT NOT NULL DEFAULT 'not_disclosed'"),
+            ("compensation_type", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("compensation_raw_text", "TEXT NOT NULL DEFAULT ''"),
+            ("compensation_source", "TEXT NOT NULL DEFAULT ''"),
+            ("stipend_monthly_inr", "REAL NULL"),
+            ("eligible_degrees_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("eligible_branches_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("eligible_grad_years_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("current_academic_year", "TEXT NULL"),
+            ("min_cgpa", "REAL NULL"),
+            ("university_nomination_required", "INTEGER NULL"),
+            ("duration_text", "TEXT NULL"),
+            ("start_date_text", "TEXT NULL"),
+            ("application_deadline", "TEXT NULL"),
+            ("safety_status", "TEXT NOT NULL DEFAULT 'no_fee_unverified_portal'"),
+            ("safety_flags_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("fee_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+        )
+        for col_name, col_def in vac_additions:
+            if col_name not in vac_cols:
+                conn.execute(f"ALTER TABLE job_vacancies ADD COLUMN {col_name} {col_def};")
+
+    profile_cols = {
+        r["name"] for r in conn.execute("PRAGMA table_info(user_career_profiles);").fetchall()
+    }
+    if profile_cols:
+        if "onboarding_completed" not in profile_cols:
+            conn.execute(
+                "ALTER TABLE user_career_profiles "
+                "ADD COLUMN onboarding_completed INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (onboarding_completed IN (0, 1));"
+            )
+        if "onboarding_user_type" not in profile_cols:
+            conn.execute(
+                "ALTER TABLE user_career_profiles "
+                "ADD COLUMN onboarding_user_type TEXT NULL;"
+            )
 
 
 def _seed_default_system_settings(conn: sqlite3.Connection) -> None:

@@ -433,7 +433,7 @@ def render_dashboard_page() -> None:
             else ""
         )
         st.markdown(
-            '<div class="cl-robot-card" style="margin-top:0.6rem;">'
+            '<div class="cl-robot-card">'
             f"{robot_img}"
             "<div>"
             '<div class="cl-card-title" style="font-size:0.96rem;">AI Career Coach</div>'
@@ -502,7 +502,7 @@ def render_dashboard_page() -> None:
                 )
     else:
         st.info(
-            "No cached external job listings stored yet. Open **Jobs & Internships** to search "
+            "No cached external job listings stored yet. Open **Jobs** to search "
             "live Indian IT openings."
         )
 

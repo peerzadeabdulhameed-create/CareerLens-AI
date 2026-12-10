@@ -21,6 +21,7 @@ _NCO_RE = re.compile(r"^[0-9]{4}(?:\.[0-9]{2,4})?$")
 
 SkillType = Literal["knowledge", "skill/competence", "tool_tech"]
 RelationType = Literal["essential", "optional"]
+RoleOrigin = Literal["official_occupation", "careerlens_specialization"]
 
 
 class DatasetValidationError(Exception):
@@ -68,6 +69,23 @@ class RawOccupationRecord(BaseModel):
     description: str = Field(min_length=10)
     category_name: str
     source_attribution: str = Field(min_length=3, max_length=300)
+    career_domain: str = ""
+    role_origin: RoleOrigin = "official_occupation"
+    profile_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("career_domain", mode="before")
+    @classmethod
+    def _clean_domain(cls, value: Any) -> str:
+        return " ".join(str(value or "").split())
+
+    @field_validator("profile_metadata", mode="before")
+    @classmethod
+    def _clean_profile_metadata(cls, value: Any) -> dict[str, Any]:
+        if value is None:
+            return {}
+        if isinstance(value, dict):
+            return dict(value)
+        raise ValueError("profile_metadata must be a JSON object.")
 
     @field_validator("occupation_code", "title", "description", "source_attribution", mode="before")
     @classmethod

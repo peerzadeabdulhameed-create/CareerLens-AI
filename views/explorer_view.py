@@ -65,6 +65,12 @@ def _render_occupation_explorer_fragment(db_path_str: str) -> None:
             "ID": o["id"],
             "Title": o["title"],
             "Category": o["category_name"],
+            "Domain": o.get("career_domain") or o["category_name"],
+            "Origin": (
+                "CareerLens Specialization"
+                if o.get("role_origin") == "careerlens_specialization"
+                else "Official Occupation"
+            ),
             "ISCO-08": o["isco_group"],
             "NCO-2015": o.get("nco_2015_code") or "N/A",
             "Essential Skills": o["essential_skill_count"],
@@ -72,13 +78,16 @@ def _render_occupation_explorer_fragment(db_path_str: str) -> None:
         }
         for o in items
     ]
-    st.caption(f"Showing {len(items)} standardized IT reference occupation(s).")
+    st.caption(f"Showing {len(items)} standardized IT reference occupation(s) & specializations.")
     st.dataframe(pd.DataFrame(df_rows), use_container_width=True, hide_index=True)
 
     occ_ids = [int(o["id"]) for o in items]
-    occ_names = {int(o["id"]): f"{o['title']} [{o['category_name']}]" for o in items}
+    occ_names = {
+        int(o["id"]): f"{o['title']} [{o.get('career_domain') or o['category_name']}]"
+        for o in items
+    }
     selected_id = st.selectbox(
-        "Inspect Detailed ESCO / India IT Skill Graph",
+        "Inspect Detailed Career Profile & Skill Graph",
         options=occ_ids,
         format_func=lambda oid: occ_names[oid],
         key="cl_exp_occ_detail_sel",
@@ -86,18 +95,50 @@ def _render_occupation_explorer_fragment(db_path_str: str) -> None:
     detail = get_occupation_detail(db_path, selected_id)
     if detail:
         alt_text = ", ".join(detail.get("alt_labels") or ()) or "None listed"
+        role_origin = str(detail.get("role_origin") or "official_occupation")
+        origin_badge = (
+            "CareerLens Specialization"
+            if role_origin == "careerlens_specialization"
+            else "Official Occupation"
+        )
+        domain = str(detail.get("career_domain") or detail.get("category_name") or "")
+        meta = detail.get("profile_metadata") or {}
+        ver_date = str(meta.get("verification_date") or "")
         st.markdown(
             '<div class="cl-card">'
             '<div class="cl-card-header">'
             f'<h4 class="cl-card-title">{esc(detail["title"])}</h4>'
-            f'<span class="cl-badge cl-badge-ref">Reference Profile</span>'
+            f'<span class="cl-badge cl-badge-ref">{esc(origin_badge)}</span>'
+            "</div>"
+            f'<div style="margin-bottom:0.45rem;">'
+            f'<span class="cl-badge cl-badge-cyan">{esc(detail["category_name"])}</span> '
+            f'<span class="cl-badge cl-badge-ref">{esc(domain)}</span>'
             "</div>"
             f'<div class="cl-kpi-note">{esc(detail["description"])}</div>'
             f'<div class="cl-disclaimer">Alternate Labels: {esc(alt_text)} &middot; '
-            f'Source: {esc(detail["source_attribution"])}</div>'
+            f'Source: {esc(detail["source_attribution"])}'
+            + (f" &middot; Verified: {esc(ver_date)}" if ver_date else "")
+            + "</div>"
             "</div>",
             unsafe_allow_html=True,
         )
+
+        # Structured Career Profile buckets (Languages, Frameworks, Tools, Competencies & Roadmap)
+        langs = meta.get("programming_languages") or []
+        fws = meta.get("frameworks_and_libraries") or []
+        tools = meta.get("tools_and_platforms") or []
+        if langs or fws or tools:
+            b1, b2, b3 = st.columns(3, gap="medium")
+            with b1:
+                st.markdown("**Programming Languages**")
+                st.write(", ".join(langs) if langs else "Role-agnostic / Conceptual")
+            with b2:
+                st.markdown("**Frameworks & Libraries**")
+                st.write(", ".join(fws) if fws else "Core platform / tooling focused")
+            with b3:
+                st.markdown("**Tools & Platforms**")
+                st.write(", ".join(tools) if tools else "Standard dev / ops suite")
+
         c_ess, c_opt = st.columns(2, gap="medium")
         with c_ess:
             ess = detail.get("essential_skills") or []
@@ -108,11 +149,48 @@ def _render_occupation_explorer_fragment(db_path_str: str) -> None:
             st.markdown(f"**Optional Skills ({len(opt)})**")
             st.write(", ".join(s["preferred_label"] for s in opt) or "None")
 
+        entry_comp = meta.get("entry_level_competencies") or []
+        adv_comp = meta.get("advanced_competencies") or []
+        prereqs = meta.get("learning_prerequisites") or []
+        roadmap_steps = meta.get("suggested_learning_roadmap") or []
+        related_roles = meta.get("related_careers") or []
+        src_refs = meta.get("source_references") or []
+
+        if entry_comp or adv_comp or prereqs or roadmap_steps or related_roles:
+            with st.expander("Career Competencies, Prerequisites, Roadmap & Source Provenance"):
+                if entry_comp or adv_comp:
+                    ce, ca = st.columns(2, gap="medium")
+                    with ce:
+                        st.markdown("**Entry-Level Competencies**")
+                        for item in entry_comp:
+                            st.markdown(f"- {item}")
+                    with ca:
+                        st.markdown("**Advanced Competencies**")
+                        for item in adv_comp:
+                            st.markdown(f"- {item}")
+                if prereqs:
+                    st.markdown("**Learning Prerequisites**")
+                    st.write(" · ".join(prereqs))
+                if roadmap_steps:
+                    st.markdown("**Suggested Learning Roadmap**")
+                    for idx_step, step in enumerate(roadmap_steps, start=1):
+                        st.markdown(f"{idx_step}. {step}")
+                if related_roles:
+                    st.markdown(f"**Related Careers:** {', '.join(related_roles)}")
+                if src_refs:
+                    st.markdown("**Verified Source References**")
+                    for ref in src_refs:
+                        sname = ref.get("source_name", "Source")
+                        slic = ref.get("license", "")
+                        sprov = ref.get("provenance", "")
+                        sdate = ref.get("verification_date", "")
+                        st.caption(f"• {sname} | License: {slic} | {sprov} | Verified: {sdate}")
+
         fig_kg = build_career_knowledge_graph_figure(detail)
         if fig_kg is not None:
             st.plotly_chart(fig_kg, use_container_width=True)
             st.caption(
-                "Interactive Career Knowledge Graph for this ESCO + India IT occupation profile."
+                "Interactive Career Knowledge Graph for this IT occupation / specialization profile."
             )
 
 

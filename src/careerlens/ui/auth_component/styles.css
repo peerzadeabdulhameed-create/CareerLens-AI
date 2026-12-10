@@ -479,19 +479,6 @@ svg[hidden] {
   transform: translateX(4px);
 }
 
-.btn-spinner {
-  width: 18px;
-  height: 18px;
-  border: 2.4px solid rgba(255, 255, 255, 0.36);
-  border-top-color: #ffffff;
-  border-radius: 50%;
-  animation: clSpin 0.7s linear infinite;
-}
-
-.btn-spinner[hidden] {
-  display: none !important;
-}
-
 /* Divider Footer */
 .divider-footer {
   display: flex;
@@ -524,7 +511,7 @@ svg[hidden] {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 28px 36px 18px;
+  padding: 28px 40px 58px;
   overflow: hidden;
 }
 
@@ -723,12 +710,12 @@ svg[hidden] {
   height: 22px;
 }
 
-/* Stack of 3 Purple Books (Lower Right Foreground) */
+/* Stack of 3 Purple Books (Lower Right Foreground — cleared from bottom-right hosting overlay) */
 .prop-books-anchor {
   position: absolute;
-  right: 4%;
-  bottom: 3%;
-  width: 24%;
+  right: clamp(96px, 11.5%, 152px);
+  bottom: clamp(46px, 7.5%, 72px);
+  width: 20.5%;
   z-index: 5;
 }
 
@@ -903,12 +890,6 @@ svg[hidden] {
   }
 }
 
-@keyframes clSpin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 /* ---------------- LAPTOP & COMPACT HEIGHT FIT (1280x720) ---------------- */
 
 @media (max-height: 760px) and (min-width: 961px) {
@@ -964,7 +945,13 @@ svg[hidden] {
     flex: none;
     width: 100%;
     min-height: auto;
-    padding: 14px 16px 28px;
+    padding: 14px 16px 68px;
+  }
+
+  .prop-books-anchor {
+    right: 8%;
+    bottom: 6%;
+    width: 20%;
   }
 
   .showcase-content {
@@ -1030,5 +1017,236 @@ svg[hidden] {
 
   .parallax-layer {
     transform: none !important;
+  }
+
+  #wifi-loader.cl-wifi-loader svg circle,
+  #wifi-loader.cl-wifi-loader .text::after {
+    animation: none !important;
+  }
+
+  #wifi-loader.cl-wifi-loader svg circle.front {
+    stroke-dashoffset: 0 !important;
+  }
+
+  #wifi-loader.cl-wifi-loader .text::after {
+    clip-path: inset(0) !important;
+  }
+}
+
+/* ==========================================================================
+   UIVERSE PINK DEER WIFI LOADER OVERLAY (COLD OPEN, REFRESH & AUTH SUBMIT)
+   From Uiverse.io by mobinkakei -
+   https://uiverse.io/mobinkakei/pink-deer-76
+   MIT License, Copyright (c) mobinkakei (Mobeen)
+   ========================================================================== */
+
+html.cl-splash-skip #cl-boot-splash,
+#cl-boot-splash[hidden] {
+  display: none !important;
+}
+
+.cl-boot-splash.cl-wifi-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(248, 247, 252, 0.78);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+  opacity: 1;
+  transition: opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity;
+}
+
+.cl-boot-splash.is-leaving {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#wifi-loader.cl-wifi-loader {
+  --background: #62abff;
+  --front-color: #4f29f0;
+  --back-color: #c3c8de;
+  --text-color: #414856;
+  width: 64px;
+  height: 64px;
+  border-radius: 50px;
+  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  transform: translateY(-12px);
+}
+
+#wifi-loader.cl-wifi-loader svg {
+  position: absolute;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+#wifi-loader.cl-wifi-loader svg circle {
+  position: absolute;
+  fill: none;
+  stroke-width: 6px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transform: rotate(-100deg);
+  transform-origin: center;
+}
+
+#wifi-loader.cl-wifi-loader svg circle.back {
+  stroke: var(--back-color);
+}
+
+#wifi-loader.cl-wifi-loader svg circle.front {
+  stroke: var(--front-color);
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-outer {
+  height: 86px;
+  width: 86px;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-outer circle {
+  stroke-dasharray: 62.75 188.25;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-outer circle.back {
+  animation: circle-outer135 1.8s ease infinite 0.3s;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-outer circle.front {
+  animation: circle-outer135 1.8s ease infinite 0.15s;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-middle {
+  height: 60px;
+  width: 60px;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-middle circle {
+  stroke-dasharray: 42.5 127.5;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-middle circle.back {
+  animation: circle-middle6123 1.8s ease infinite 0.25s;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-middle circle.front {
+  animation: circle-middle6123 1.8s ease infinite 0.1s;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-inner {
+  height: 34px;
+  width: 34px;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-inner circle {
+  stroke-dasharray: 22 66;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-inner circle.back {
+  animation: circle-inner162 1.8s ease infinite 0.2s;
+}
+
+#wifi-loader.cl-wifi-loader svg.circle-inner circle.front {
+  animation: circle-inner162 1.8s ease infinite 0.05s;
+}
+
+#wifi-loader.cl-wifi-loader .text {
+  position: absolute;
+  bottom: -40px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  text-transform: lowercase;
+  font-weight: 500;
+  font-size: 14px;
+  letter-spacing: 0.2px;
+}
+
+#wifi-loader.cl-wifi-loader .text::before,
+#wifi-loader.cl-wifi-loader .text::after {
+  content: attr(data-text);
+}
+
+#wifi-loader.cl-wifi-loader .text::before {
+  color: var(--text-color);
+}
+
+#wifi-loader.cl-wifi-loader .text::after {
+  color: var(--front-color);
+  animation: text-animation76 3.6s ease infinite;
+  position: absolute;
+  left: 0;
+}
+
+@keyframes circle-outer135 {
+  0% {
+    stroke-dashoffset: 25;
+  }
+  25% {
+    stroke-dashoffset: 0;
+  }
+  65% {
+    stroke-dashoffset: 301;
+  }
+  80% {
+    stroke-dashoffset: 276;
+  }
+  100% {
+    stroke-dashoffset: 276;
+  }
+}
+
+@keyframes circle-middle6123 {
+  0% {
+    stroke-dashoffset: 17;
+  }
+  25% {
+    stroke-dashoffset: 0;
+  }
+  65% {
+    stroke-dashoffset: 204;
+  }
+  80% {
+    stroke-dashoffset: 187;
+  }
+  100% {
+    stroke-dashoffset: 187;
+  }
+}
+
+@keyframes circle-inner162 {
+  0% {
+    stroke-dashoffset: 9;
+  }
+  25% {
+    stroke-dashoffset: 0;
+  }
+  65% {
+    stroke-dashoffset: 106;
+  }
+  80% {
+    stroke-dashoffset: 97;
+  }
+  100% {
+    stroke-dashoffset: 97;
+  }
+}
+
+@keyframes text-animation76 {
+  0% {
+    clip-path: inset(0 100% 0 0);
+  }
+  50% {
+    clip-path: inset(0);
+  }
+  100% {
+    clip-path: inset(0 0 0 100%);
   }
 }

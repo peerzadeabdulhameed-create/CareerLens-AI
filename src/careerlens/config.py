@@ -90,6 +90,7 @@ class AppSettings(BaseModel):
     jooble_api_key: SecretStr | None = None
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-2.5-flash"
+    code_sandbox_url: str | None = None
 
     admin_bootstrap_username: str | None = None
     admin_bootstrap_email: str | None = None
@@ -152,6 +153,12 @@ class AppSettings(BaseModel):
         return bool(self.gemini_api_key and self.gemini_api_key.get_secret_value())
 
     @property
+    def has_code_sandbox(self) -> bool:
+        """Return True only when an external HTTP(S) code sandbox endpoint is configured."""
+        val = str(self.code_sandbox_url or "").strip().lower()
+        return val.startswith("https://") or val.startswith("http://")
+
+    @property
     def configured_job_providers(self) -> tuple[str, ...]:
         """List providers whose required configuration is currently available."""
         providers: list[str] = []
@@ -203,7 +210,7 @@ def load_settings(
     Precedence (highest to lowest):
     1. Environment variables (`environ` or `os.environ`)
     2. `.env` file values
-    3. `.streamlit/secrets.toml` values
+    3. `.streamlit/secrets.toml` / `st.secrets` values
     4. Model defaults
     """
     root = (project_root or _default_project_root()).resolve()
@@ -243,6 +250,7 @@ def load_settings(
             _pick("GEMINI_MODEL", "gemini", "model")
             or _pick("CAREERLENS_GEMINI_MODEL", "gemini", "model")
         ),
+        code_sandbox_url=_pick("CODE_SANDBOX_URL", "sandbox", "url") or _pick("PISTON_API_URL"),
         admin_bootstrap_username=_pick("CAREERLENS_ADMIN_BOOTSTRAP_USERNAME"),
         admin_bootstrap_email=_pick("CAREERLENS_ADMIN_BOOTSTRAP_EMAIL"),
     )

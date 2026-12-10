@@ -22,6 +22,7 @@ def main() -> int:
         activate_dataset_version,
         stage_dataset_bundle,
     )
+    from careerlens.data_pipeline.it_expansion import build_expanded_it_bundle
     from careerlens.db.schema import init_database
 
     parser = argparse.ArgumentParser(description="CareerLens AI Dataset Ingestion CLI")
@@ -42,6 +43,17 @@ def main() -> int:
         help="Path to raw ESCO ICT JSON snapshot.",
     )
     parser.add_argument(
+        "--onet-file",
+        type=Path,
+        default=None,
+        help="Path to validated O*NET 31.0 IT snapshot JSON.",
+    )
+    parser.add_argument(
+        "--legacy-v1",
+        action="store_true",
+        help="Build legacy v1 ESCO-only bundle instead of expanded v2 IT bundle.",
+    )
+    parser.add_argument(
         "--stage-only",
         action="store_true",
         help="Stage validated dataset without activating it.",
@@ -57,12 +69,22 @@ def main() -> int:
         fetch_esco_ict_snapshot(raw_path, overwrite=args.refresh_raw)
         print(f"Raw ESCO ICT snapshot ready: {raw_path}")
 
-    processed_path = settings.processed_data_dir / "india_it_taxonomy_v1.json"
-    bundle = load_and_validate_esco_snapshot(
-        raw_path,
-        processed_out_path=processed_path,
-        strict_mode=False,
-    )
+    onet_path = args.onet_file or (settings.raw_data_dir / "onet_31_0_it_snapshot.json")
+    if not args.legacy_v1 and onet_path.exists():
+        processed_path = settings.processed_data_dir / "india_it_taxonomy_v2.json"
+        bundle = build_expanded_it_bundle(
+            esco_raw_path=raw_path,
+            onet_snapshot_path=onet_path,
+            processed_out_path=processed_path,
+            strict_mode=False,
+        )
+    else:
+        processed_path = settings.processed_data_dir / "india_it_taxonomy_v1.json"
+        bundle = load_and_validate_esco_snapshot(
+            raw_path,
+            processed_out_path=processed_path,
+            strict_mode=False,
+        )
     print(
         f"Validated bundle: occupations={bundle.summary.accepted_occupations}, "
         f"skills={bundle.summary.accepted_skills}, "

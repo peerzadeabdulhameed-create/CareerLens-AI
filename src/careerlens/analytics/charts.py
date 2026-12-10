@@ -9,6 +9,7 @@ from typing import Any
 
 import plotly.graph_objects as go
 
+from careerlens.constants import INDIA_CITY_COORDINATES
 from careerlens.providers.base import NormalizedVacancy
 
 _BG_PAPER = "rgba(0,0,0,0)"
@@ -833,3 +834,140 @@ def build_admin_donut_figure(
         height=320,
     )
     return fig
+
+
+# Approximate simplified mainland India coastal/border polygon (Lon, Lat) for offline-safe Plotly map
+_INDIA_OUTLINE_LON: tuple[float, ...] = (
+    68.1, 68.5, 70.0, 68.9, 71.1, 72.6, 72.8, 73.3, 74.8, 76.2, 77.5, 78.2,
+    79.8, 80.3, 82.2, 84.8, 86.9, 88.3, 89.0, 88.8, 91.2, 92.8, 94.5, 96.0,
+    97.1, 95.3, 93.8, 92.2, 89.8, 88.2, 85.0, 81.0, 79.5, 77.8, 76.5, 74.8,
+    74.4, 73.5, 71.0, 69.5, 68.1,
+)
+_INDIA_OUTLINE_LAT: tuple[float, ...] = (
+    23.6, 22.4, 20.8, 22.8, 21.6, 21.1, 19.1, 17.0, 13.0, 9.9, 8.1, 8.8,
+    10.4, 13.1, 16.5, 19.3, 20.8, 21.9, 25.0, 26.6, 26.2, 24.8, 26.8, 28.0,
+    27.9, 29.1, 28.2, 27.6, 27.9, 27.1, 28.4, 30.8, 32.5, 35.4, 34.8, 33.1,
+    31.6, 29.5, 27.0, 24.7, 23.6,
+)
+
+
+def build_india_city_map_figure(
+    by_city_rows: Sequence[dict[str, Any]],
+) -> go.Figure | None:
+    """Plot observed city-level India IT vacancy counts on an offline-safe India map."""
+    lats: list[float] = []
+    lons: list[float] = []
+    labels: list[str] = []
+    hover_texts: list[str] = []
+    sizes: list[float] = []
+    counts: list[int] = []
+
+    for row in by_city_rows:
+        city = str(row.get("city") or "").strip()
+        cnt = int(row.get("vacancy_count") or 0)
+        coords = INDIA_CITY_COORDINATES.get(city)
+        if not coords or cnt <= 0:
+            continue
+        lats.append(coords[0])
+        lons.append(coords[1])
+        counts.append(cnt)
+        labels.append(f"{city} ({cnt})")
+        sizes.append(min(40.0, max(12.0, 10.0 + cnt * 1.4)))
+        hover_texts.append(f"<b>{city}</b><br>Observed Active Listings: {cnt}")
+
+    if not lats:
+        return None
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=list(_INDIA_OUTLINE_LON),
+            y=list(_INDIA_OUTLINE_LAT),
+            mode="lines",
+            fill="toself",
+            fillcolor="rgba(237, 233, 254, 0.55)",
+            line=dict(color="#A78BFA", width=1.4),
+            hoverinfo="skip",
+            showlegend=False,
+            name="India Reference Extent",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=lons,
+            y=lats,
+            text=labels,
+            hovertext=hover_texts,
+            hoverinfo="text",
+            mode="markers+text",
+            textposition="top center",
+            textfont=dict(size=10, color=_TEXT_COLOR),
+            marker=dict(
+                size=sizes,
+                color=counts,
+                colorscale=[[0.0, "#8B5CF6"], [0.5, "#7C3AED"], [1.0, "#4C1D95"]],
+                line=dict(width=1.4, color="#FFFFFF"),
+                showscale=True,
+                colorbar=dict(title="Listings"),
+            ),
+            showlegend=False,
+        )
+    )
+    fig.update_layout(
+        title=dict(
+            text="Observed India IT Opportunity Map (Active Provider Coverage)",
+            font=dict(size=15, color=_TEXT_COLOR),
+        ),
+        paper_bgcolor=_BG_PAPER,
+        plot_bgcolor="#F8FAFC",
+        font=dict(color=_TEXT_COLOR, size=12),
+        xaxis=dict(
+            title="Longitude (°E)",
+            range=[66.5, 98.5],
+            gridcolor=_GRID_COLOR,
+            zeroline=False,
+        ),
+        yaxis=dict(
+            title="Latitude (°N)",
+            range=[6.5, 36.8],
+            scaleanchor="x",
+            scaleratio=1.0,
+            gridcolor=_GRID_COLOR,
+            zeroline=False,
+        ),
+        margin=dict(l=16, r=16, t=50, b=16),
+        height=460,
+    )
+    return fig
+
+
+def build_snapshot_timeline_figure(
+    snapshot_rows: Sequence[dict[str, Any]],
+) -> go.Figure | None:
+    """Plot observed vacancy snapshot counts by retrieval date cleanly (no fake trends)."""
+    valid = [
+        (str(r.get("snapshot_date") or ""), int(r.get("vacancy_count") or 0))
+        for r in snapshot_rows
+        if r.get("snapshot_date") and int(r.get("vacancy_count") or 0) > 0
+    ]
+    if not valid:
+        return None
+    dates = [d for d, _ in valid]
+    counts = [c for _, c in valid]
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                x=dates,
+                y=counts,
+                marker_color=_CYAN,
+                hovertemplate="Date: %{x}<br>Retrieved Active Listings: %{y}<extra></extra>",
+            )
+        ]
+    )
+    return _apply_dark_layout(
+        fig,
+        title="Observed Hiring Snapshots by Retrieval Date",
+        xaxis_title="Snapshot Date (UTC)",
+        yaxis_title="Retrieved Listings",
+        height=320,
+    )

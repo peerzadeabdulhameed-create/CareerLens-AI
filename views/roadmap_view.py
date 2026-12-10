@@ -47,6 +47,7 @@ from careerlens.ui.components import (
     load_asset_data_uri,
     render_hero,
     render_kpi_grid,
+    wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
@@ -131,7 +132,7 @@ def _render_roadmap_progress_section(
         )
 
     if gen_clicked:
-        with st.spinner("Generating ESCO-grounded personalized learning roadmap..."):
+        with wifi_loading_overlay():
             matcher = get_career_matcher_cached(str(settings_db), version_key)
             gap = matcher.analyze_skill_gap(
                 occupation_id=target_occ_id,
@@ -750,7 +751,7 @@ def render_roadmap_page() -> None:
 
         if save_prof:
             try:
-                with st.spinner("Validating and saving career profile..."):
+                with wifi_loading_overlay():
                     upsert_user_career_profile(
                         settings.db_path,
                         actor=user,

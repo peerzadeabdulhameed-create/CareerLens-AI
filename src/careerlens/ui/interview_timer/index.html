@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CareerLens Interview Timer & Voice Controls</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="clTimerBar" class="cl-timer-shell" role="region" aria-label="Interview timers and voice controls">
+      <div class="cl-timer-cards">
+        <div id="clQuestionBox" class="cl-tbox">
+          <div class="cl-tlabel">Question Countdown</div>
+          <div id="clQuestionClock" class="cl-tvalue">03:00</div>
+          <div class="cl-ttrack"><div id="clQuestionBar" class="cl-tfill"></div></div>
+        </div>
+        <div class="cl-tbox cl-tbox-session">
+          <div class="cl-tlabel">Session Elapsed</div>
+          <div id="clSessionClock" class="cl-tvalue">00:00</div>
+          <div id="clStatusPill" class="cl-tmeta">Running</div>
+        </div>
+      </div>
+
+      <div class="cl-timer-actions">
+        <button id="clPauseBtn" type="button" class="cl-tbtn cl-tbtn-pause">Pause Timer</button>
+        <button id="clVoiceBtn" type="button" class="cl-tbtn cl-tbtn-voice">Voice Answer</button>
+      </div>
+
+      <div id="clTimeUpBanner" class="cl-timeup-banner" hidden role="alert">
+        Time limit reached for this question. Review briefly and submit when ready.
+      </div>
+      <div id="clVoiceStatus" class="cl-voice-status" aria-live="polite"></div>
+    </div>
+    <script src="./app.js"></script>
+  </body>
+</html>

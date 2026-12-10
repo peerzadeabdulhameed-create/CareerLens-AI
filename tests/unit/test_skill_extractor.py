@@ -206,16 +206,16 @@ def test_extract_against_live_active_esco_database(tmp_path: Path) -> None:
     project_root = Path(__file__).resolve().parents[2]
     db_path = project_root / "data" / "careerlens.db"
     if not db_path.is_file():
-        from careerlens.data_pipeline.esco_loader import load_and_validate_esco_snapshot
-        from careerlens.data_pipeline.ingestor import activate_dataset_version, stage_dataset_bundle
+        from careerlens.data_pipeline.ingestor import ensure_active_dataset_loaded
         from careerlens.db.schema import init_database
 
         db_path = tmp_path / "esco_unit.db"
         init_database(db_path)
-        raw_path = project_root / "data" / "raw" / "esco_v1_2_1_ict_raw.json"
-        bundle = load_and_validate_esco_snapshot(raw_path, strict_mode=False)
-        staged = stage_dataset_bundle(db_path, bundle, actor_username="test_seed")
-        activate_dataset_version(db_path, staged.dataset_version_id, actor_username="test_seed")
+        ensure_active_dataset_loaded(
+            db_path,
+            processed_dir=project_root / "data" / "processed",
+            actor_username="test_seed",
+        )
     assert db_path.is_file()
 
     vocab = load_active_skill_vocabulary(db_path)

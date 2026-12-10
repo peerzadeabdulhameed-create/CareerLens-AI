@@ -1,0 +1,237 @@
+{
+  "amazon": {
+    "company_name": "Amazon",
+    "file": "amazon.svg",
+    "source": "SVG (#FF9900) from Simple Icons (amazon)"
+  },
+  "aws": {
+    "company_name": "Amazon Web Services (AWS)",
+    "file": "aws.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=aws.amazon.com&sz=128"
+  },
+  "oracle": {
+    "company_name": "Oracle",
+    "file": "oracle.svg",
+    "source": "SVG (#F80000) from Simple Icons (oracle)"
+  },
+  "amd": {
+    "company_name": "AMD",
+    "file": "amd.svg",
+    "source": "SVG (#000000) from Simple Icons (amd)"
+  },
+  "adobe": {
+    "company_name": "Adobe",
+    "file": "adobe.svg",
+    "source": "SVG (#FF0000) from Simple Icons (adobe)"
+  },
+  "freshworks": {
+    "company_name": "Freshworks",
+    "file": "freshworks.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.freshworks.com&sz=128"
+  },
+  "razorpay": {
+    "company_name": "Razorpay",
+    "file": "razorpay.svg",
+    "source": "SVG (#0C2451) from Simple Icons (razorpay)"
+  },
+  "google": {
+    "company_name": "Google",
+    "file": "google.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=about.google&sz=128"
+  },
+  "microsoft": {
+    "company_name": "Microsoft",
+    "file": "microsoft.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.microsoft.com&sz=128"
+  },
+  "meta": {
+    "company_name": "Meta",
+    "file": "meta.svg",
+    "source": "SVG (#0668E1) from Simple Icons (meta)"
+  },
+  "apple": {
+    "company_name": "Apple",
+    "file": "apple.svg",
+    "source": "SVG (#000000) from Simple Icons (apple)"
+  },
+  "nvidia": {
+    "company_name": "NVIDIA",
+    "file": "nvidia.svg",
+    "source": "SVG (#76B900) from Simple Icons (nvidia)"
+  },
+  "ibm": {
+    "company_name": "IBM",
+    "file": "ibm.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.ibm.com&sz=128"
+  },
+  "cisco": {
+    "company_name": "Cisco",
+    "file": "cisco.svg",
+    "source": "SVG (#1BA0D7) from Simple Icons (cisco)"
+  },
+  "salesforce": {
+    "company_name": "Salesforce",
+    "file": "salesforce.svg",
+    "source": "SVG (#00A1E0) from Simple Icons (salesforce)"
+  },
+  "intel": {
+    "company_name": "Intel",
+    "file": "intel.svg",
+    "source": "SVG (#0071C5) from Simple Icons (intel)"
+  },
+  "sap": {
+    "company_name": "SAP",
+    "file": "sap.svg",
+    "source": "SVG (#0FAAFF) from Simple Icons (sap)"
+  },
+  "accenture": {
+    "company_name": "Accenture",
+    "file": "accenture.svg",
+    "source": "SVG (#A100FF) from Simple Icons (accenture)"
+  },
+  "tcs": {
+    "company_name": "TCS",
+    "file": "tcs.svg",
+    "source": "SVG (#486DB2) from Simple Icons (tata)"
+  },
+  "infosys": {
+    "company_name": "Infosys",
+    "file": "infosys.svg",
+    "source": "SVG (#007CC3) from Simple Icons (infosys)"
+  },
+  "wipro": {
+    "company_name": "Wipro",
+    "file": "wipro.svg",
+    "source": "SVG (#341F66) from Simple Icons (wipro)"
+  },
+  "hcltech": {
+    "company_name": "HCLTech",
+    "file": "hcltech.jpg",
+    "source": "JPEG 128x128 from https://www.google.com/s2/favicons?domain=www.hcltech.com&sz=128"
+  },
+  "zoho": {
+    "company_name": "Zoho",
+    "file": "zoho.svg",
+    "source": "SVG (#C8202F) from Simple Icons (zoho)"
+  },
+  "flipkart": {
+    "company_name": "Flipkart",
+    "file": "flipkart.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.flipkart.com&sz=128"
+  },
+  "phonepe": {
+    "company_name": "PhonePe",
+    "file": "phonepe.svg",
+    "source": "SVG (#5F259F) from Simple Icons (phonepe)"
+  },
+  "paytm": {
+    "company_name": "Paytm",
+    "file": "paytm.svg",
+    "source": "SVG (#00BAF2) from Simple Icons (paytm)"
+  },
+  "swiggy": {
+    "company_name": "Swiggy",
+    "file": "swiggy.svg",
+    "source": "SVG (#FC8019) from Simple Icons (swiggy)"
+  },
+  "meesho": {
+    "company_name": "Meesho",
+    "file": "meesho.png",
+    "source": "PNG 32x32 from https://www.google.com/s2/favicons?domain=www.meesho.com&sz=128"
+  },
+  "cred": {
+    "company_name": "CRED",
+    "file": "cred.png",
+    "source": "PNG 96x96 from https://www.google.com/s2/favicons?domain=cred.club&sz=128"
+  },
+  "groww": {
+    "company_name": "Groww",
+    "file": "groww.png",
+    "source": "PNG 32x32 from https://www.google.com/s2/favicons?domain=groww.in&sz=128"
+  },
+  "zeta": {
+    "company_name": "Zeta",
+    "file": "zeta.png",
+    "source": "PNG 48x48 from https://www.google.com/s2/favicons?domain=www.zeta.tech&sz=128"
+  },
+  "databricks": {
+    "company_name": "Databricks",
+    "file": "databricks.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.databricks.com&sz=128"
+  },
+  "stripe": {
+    "company_name": "Stripe",
+    "file": "stripe.svg",
+    "source": "SVG (#635BFF) from Simple Icons (stripe)"
+  },
+  "mongodb": {
+    "company_name": "MongoDB",
+    "file": "mongodb.png",
+    "source": "PNG 64x64 from https://www.google.com/s2/favicons?domain=www.mongodb.com&sz=128"
+  },
+  "zscaler": {
+    "company_name": "Zscaler",
+    "file": "zscaler.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.zscaler.com&sz=128"
+  },
+  "okta": {
+    "company_name": "Okta",
+    "file": "okta.svg",
+    "source": "SVG (#007DC1) from Simple Icons (okta)"
+  },
+  "rubrik": {
+    "company_name": "Rubrik",
+    "file": "rubrik.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.rubrik.com&sz=128"
+  },
+  "gitlab": {
+    "company_name": "GitLab",
+    "file": "gitlab.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=about.gitlab.com&sz=128"
+  },
+  "elastic": {
+    "company_name": "Elastic",
+    "file": "elastic.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.elastic.co&sz=128"
+  },
+  "twilio": {
+    "company_name": "Twilio",
+    "file": "twilio.svg",
+    "source": "SVG (#F22F46) from Simple Icons (twilio)"
+  },
+  "datadog": {
+    "company_name": "Datadog",
+    "file": "datadog.svg",
+    "source": "SVG (#632CA6) from Simple Icons (datadog)"
+  },
+  "cloudflare": {
+    "company_name": "Cloudflare",
+    "file": "cloudflare.png",
+    "source": "PNG 99x96 from https://www.google.com/s2/favicons?domain=www.cloudflare.com&sz=128"
+  },
+  "coinbase": {
+    "company_name": "Coinbase",
+    "file": "coinbase.svg",
+    "source": "SVG (#0052FF) from Simple Icons (coinbase)"
+  },
+  "figma": {
+    "company_name": "Figma",
+    "file": "figma.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.figma.com&sz=128"
+  },
+  "tech-mahindra": {
+    "company_name": "Tech Mahindra",
+    "file": "tech-mahindra.png",
+    "source": "PNG 128x128 from https://www.google.com/s2/favicons?domain=www.techmahindra.com&sz=128"
+  },
+  "persistent": {
+    "company_name": "Persistent Systems",
+    "file": "persistent.png",
+    "source": "PNG 16x16 converted from https://www.persistent.com/favicon.ico"
+  },
+  "ltimindtree": {
+    "company_name": "LTIMindtree",
+    "file": "ltimindtree.png",
+    "source": "PNG 128x128 from https://www.ltm.com/refresh-images/icons/LTM_favicon.png"
+  }
+}

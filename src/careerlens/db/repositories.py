@@ -25,7 +25,9 @@ _ALLOWED_APPLICATION_STATUS: tuple[str, ...] = (
     "Offer received",
     "Rejected",
 )
-_ALLOWED_INTERVIEW_TYPES: frozenset[str] = frozenset({"technical", "hr", "project", "coding"})
+_ALLOWED_INTERVIEW_TYPES: frozenset[str] = frozenset(
+    {"technical", "coding", "hr", "behavioral", "project", "company"}
+)
 
 
 def _safe_unlink_upload(uploads_dir: Path | None, stored_filename: str) -> None:
@@ -88,6 +90,23 @@ def list_active_occupations(
     where_sql = " AND ".join(clauses)
     conn = get_connection(db_path, read_only=True)
     try:
+        occ_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(occupations);").fetchall()
+        }
+        domain_expr = (
+            "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
+        )
+        origin_expr = (
+            "o.role_origin"
+            if "role_origin" in occ_cols
+            else "'official_occupation' AS role_origin"
+        )
+        meta_expr = (
+            "o.profile_metadata_json"
+            if "profile_metadata_json" in occ_cols
+            else "'{}' AS profile_metadata_json"
+        )
         rows = conn.execute(
             f"""
             SELECT
@@ -98,6 +117,9 @@ def list_active_occupations(
                 o.title,
                 o.alt_labels_json,
                 o.description,
+                {domain_expr},
+                {origin_expr},
+                {meta_expr},
                 c.name AS category_name,
                 c.slug AS category_slug,
                 o.source_attribution,
@@ -121,6 +143,14 @@ def list_active_occupations(
         for row in rows:
             item = dict(row)
             item["alt_labels"] = json.loads(item.pop("alt_labels_json") or "[]")
+            item["career_domain"] = str(item.get("career_domain") or item.get("category_name") or "")
+            item["role_origin"] = str(item.get("role_origin") or "official_occupation")
+            raw_meta = item.pop("profile_metadata_json", "{}") or "{}"
+            try:
+                parsed_meta = json.loads(raw_meta)
+                item["profile_metadata"] = parsed_meta if isinstance(parsed_meta, dict) else {}
+            except Exception:
+                item["profile_metadata"] = {}
             results.append(item)
         return results
     finally:
@@ -131,17 +161,35 @@ def get_occupation_detail(db_path: Path, occupation_id: int) -> dict[str, Any] |
     """Return full occupation details and separate essential/optional skills."""
     conn = get_connection(db_path, read_only=True)
     try:
+        occ_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(occupations);").fetchall()
+        }
+        domain_expr = (
+            "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
+        )
+        origin_expr = (
+            "o.role_origin"
+            if "role_origin" in occ_cols
+            else "'official_occupation' AS role_origin"
+        )
+        meta_expr = (
+            "o.profile_metadata_json"
+            if "profile_metadata_json" in occ_cols
+            else "'{}' AS profile_metadata_json"
+        )
         occ_row = conn.execute(
-            """
+            f"""
             SELECT
                 o.id, o.occupation_code, o.isco_group, o.nco_2015_code, o.title,
                 o.alt_labels_json, o.description, o.source_attribution,
+                {domain_expr}, {origin_expr}, {meta_expr},
                 c.name AS category_name, dv.version_tag
             FROM occupations o
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
             INNER JOIN it_categories c ON c.id = o.category_id
             WHERE o.id = ? AND dv.validation_status = 'active' AND o.is_active = 1;
-            """,
+            """,  # noqa: S608 - static PRAGMA-guarded column expressions
             (occupation_id,),
         ).fetchone()
         if occ_row is None:
@@ -173,6 +221,14 @@ def get_occupation_detail(db_path: Path, occupation_id: int) -> dict[str, Any] |
 
         detail = dict(occ_row)
         detail["alt_labels"] = json.loads(detail.pop("alt_labels_json") or "[]")
+        detail["career_domain"] = str(detail.get("career_domain") or detail.get("category_name") or "")
+        detail["role_origin"] = str(detail.get("role_origin") or "official_occupation")
+        raw_meta = detail.pop("profile_metadata_json", "{}") or "{}"
+        try:
+            parsed_meta = json.loads(raw_meta)
+            detail["profile_metadata"] = parsed_meta if isinstance(parsed_meta, dict) else {}
+        except Exception:
+            detail["profile_metadata"] = {}
         detail["essential_skills"] = essential_skills
         detail["optional_skills"] = optional_skills
         return detail
@@ -629,11 +685,24 @@ def list_user_recommendations(
 
     conn = get_connection(db_path, read_only=True)
     try:
+        occ_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(occupations);").fetchall()
+        }
+        domain_expr = (
+            "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
+        )
+        origin_expr = (
+            "o.role_origin"
+            if "role_origin" in occ_cols
+            else "'official_occupation' AS role_origin"
+        )
         rows = conn.execute(
-            """
+            f"""
             SELECT
                 cr.id, cr.resume_id, cr.user_id, cr.occupation_id,
                 o.title AS occupation_title, o.isco_group, o.nco_2015_code,
+                {domain_expr}, {origin_expr},
                 c.name AS category_name,
                 cr.tfidf_similarity, cr.essential_coverage, cr.optional_coverage,
                 cr.overall_match_score, cr.matched_skills_json,
@@ -644,12 +713,14 @@ def list_user_recommendations(
             INNER JOIN it_categories c ON c.id = o.category_id
             WHERE cr.resume_id = ?
             ORDER BY cr.overall_match_score DESC, cr.id ASC;
-            """,
+            """,  # noqa: S608 - static PRAGMA-guarded column expressions
             (resume_id,),
         ).fetchall()
         results: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
+            item["career_domain"] = str(item.get("career_domain") or item.get("category_name") or "")
+            item["role_origin"] = str(item.get("role_origin") or "official_occupation")
             item["matched_skills"] = json.loads(item.pop("matched_skills_json") or "[]")
             item["missing_essential_skills"] = json.loads(
                 item.pop("missing_essential_skills_json") or "[]"
@@ -758,6 +829,8 @@ def export_user_data(
     saved = list_saved_jobs(db_path, actor=actor, target_user_id=target_user_id)
     applications = list_job_applications(db_path, actor=actor, target_user_id=target_user_id)
     interviews = list_interview_practice_logs(db_path, actor=actor, target_user_id=target_user_id)
+    interview_sessions = list_interview_sessions(db_path, actor=actor, target_user_id=target_user_id)
+    coding_subs = list_coding_submissions(db_path, actor=actor, target_user_id=target_user_id)
     notifications = list_user_notifications(db_path, actor=actor, target_user_id=target_user_id)
     coach_chat = list_ai_coach_messages(db_path, actor=actor, target_user_id=target_user_id)
 
@@ -785,6 +858,8 @@ def export_user_data(
         "saved_jobs": saved,
         "job_applications": applications,
         "interview_practice_logs": interviews,
+        "interview_sessions": interview_sessions,
+        "coding_submissions": coding_subs,
         "notifications": notifications,
         "ai_coach_messages": coach_chat,
     }
@@ -806,7 +881,7 @@ def get_user_career_profile(
             """
             SELECT user_id, target_category_name, preferred_city, remote_preference,
                    experience_level, weekly_study_hours, self_assessed_skills_json,
-                   career_goal_note, updated_at
+                   career_goal_note, onboarding_completed, onboarding_user_type, updated_at
             FROM user_career_profiles
             WHERE user_id = ?;
             """,
@@ -822,9 +897,12 @@ def get_user_career_profile(
                 "weekly_study_hours": 10,
                 "self_assessed_skills": [],
                 "career_goal_note": "",
+                "onboarding_completed": False,
+                "onboarding_user_type": None,
                 "updated_at": None,
             }
         item = dict(row)
+        item["onboarding_completed"] = bool(item.get("onboarding_completed"))
         item["self_assessed_skills"] = json.loads(item.pop("self_assessed_skills_json") or "[]")
         return item
     finally:
@@ -920,6 +998,68 @@ def upsert_user_career_profile(
                 "experience_level": experience_level,
                 "skills_count": len(dedup_skills),
             },
+        )
+    return get_user_career_profile(db_path, actor=actor, target_user_id=target_user_id)
+
+
+_ONBOARDING_USER_TYPE_MAP: dict[str, str] = {
+    "College Student": "student",
+    "School Student": "student",
+    "Working Professional": "mid",
+    "Other": "fresher",
+}
+
+
+def complete_user_onboarding(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+    full_name: str,
+    user_type: str,
+) -> dict[str, Any]:
+    """Persist short 4-step onboarding name and user type cleanly to user profile."""
+    require_owner_or_admin(
+        actor, target_user_id, db_path=db_path, resource=f"career_profile:{target_user_id}"
+    )
+    clean_name = " ".join(str(full_name).strip().split())
+    if not clean_name or len(clean_name) > 120:
+        raise ValueError("Please enter a valid full name (1 to 120 characters).")
+    clean_type = " ".join(str(user_type).strip().split())
+    mapped_exp = _ONBOARDING_USER_TYPE_MAP.get(clean_type)
+    if mapped_exp is None:
+        raise ValueError("Unsupported onboarding selection.")
+
+    now_iso = utc_now_iso()
+    with transaction(db_path) as conn:
+        conn.execute(
+            "UPDATE users SET full_name = ?, updated_at = ? WHERE id = ?;",
+            (clean_name, now_iso, target_user_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO user_career_profiles (
+                user_id, target_category_name, preferred_city, remote_preference,
+                experience_level, weekly_study_hours, self_assessed_skills_json,
+                career_goal_note, onboarding_completed, onboarding_user_type, updated_at
+            ) VALUES (?, NULL, 'Bengaluru', 'hybrid', ?, 10, '[]', '', 1, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                experience_level = excluded.experience_level,
+                onboarding_completed = 1,
+                onboarding_user_type = excluded.onboarding_user_type,
+                updated_at = excluded.updated_at;
+            """,
+            (target_user_id, mapped_exp, clean_type, now_iso),
+        )
+        record_audit_event(
+            conn,
+            user_id=actor.id,
+            actor_username=actor.username,
+            action="onboarding_completed",
+            resource_type="user_career_profiles",
+            resource_id=str(target_user_id),
+            status="success",
+            details={"onboarding_user_type": clean_type, "experience_level": mapped_exp},
         )
     return get_user_career_profile(db_path, actor=actor, target_user_id=target_user_id)
 
@@ -2018,6 +2158,7 @@ def append_ai_coach_message(
     provider_name: str,
     message_text: str,
     used_context: dict[str, Any] | None = None,
+    visual_payload: dict[str, Any] | None = None,
     conversation_id: str = "default",
     conversation_title: str | None = None,
 ) -> dict[str, Any]:
@@ -2050,8 +2191,9 @@ def append_ai_coach_message(
             """
             INSERT INTO ai_coach_messages (
                 user_id, conversation_id, conversation_title,
-                role, provider_name, message_text, used_context_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                role, provider_name, message_text, used_context_json,
+                visual_payload_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 target_user_id,
@@ -2061,6 +2203,7 @@ def append_ai_coach_message(
                 provider_name[:60],
                 clean_msg,
                 json.dumps(used_context or {}, ensure_ascii=False),
+                json.dumps(visual_payload or {}, ensure_ascii=False)[:64000],
                 now_iso,
                 now_iso,
             ),
@@ -2122,6 +2265,12 @@ def list_ai_coach_messages(
         for r in rows:
             item = dict(r)
             item["used_context"] = json.loads(item.pop("used_context_json") or "{}")
+            raw_visual = item.pop("visual_payload_json", "{}") or "{}"
+            try:
+                parsed_visual = json.loads(raw_visual)
+                item["visual_payload"] = parsed_visual if isinstance(parsed_visual, dict) else {}
+            except Exception:
+                item["visual_payload"] = {}
             out.append(item)
         return out
     finally:
@@ -2188,6 +2337,35 @@ def rename_ai_coach_conversation(
             (clean_title, now_iso, target_user_id, conv_clean),
         )
         return int(cur.rowcount)
+
+
+def update_ai_coach_message_visual_payload(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    message_id: int,
+    visual_payload: dict[str, Any],
+) -> bool:
+    """Persist interactive visual state (e.g. checklist ticks or saved roadmap link)."""
+    conn = get_connection(db_path, read_only=True)
+    try:
+        row = conn.execute(
+            "SELECT user_id FROM ai_coach_messages WHERE id = ?;",
+            (int(message_id),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return False
+    owner_id = int(row["user_id"])
+    require_owner_or_admin(actor, owner_id, db_path=db_path, resource=f"coach:{owner_id}")
+    encoded = json.dumps(visual_payload or {}, ensure_ascii=False)[:64000]
+    with transaction(db_path) as tx_conn:
+        tx_conn.execute(
+            "UPDATE ai_coach_messages SET visual_payload_json = ? WHERE id = ? AND user_id = ?;",
+            (encoded, int(message_id), owner_id),
+        )
+    return True
 
 
 def delete_ai_coach_messages_after(
@@ -2271,3 +2449,555 @@ def list_user_activity(
         return items
     finally:
         conn.close()
+
+
+def _hydrate_interview_session(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    d["final_report"] = json.loads(d.pop("final_report_json", "{}") or "{}")
+    return d
+
+
+def _hydrate_interview_turn(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    d["strengths"] = json.loads(d.pop("strengths_json", "[]") or "[]")
+    d["missing_points"] = json.loads(d.pop("missing_points_json", "[]") or "[]")
+    d["improvement_tips"] = json.loads(d.pop("improvement_tips_json", "[]") or "[]")
+    return d
+
+
+def create_interview_session(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+    occupation_id: int | None,
+    role_title: str,
+    experience_level: str,
+    category: str,
+    question_limit_seconds: int = 180,
+    total_questions: int = 5,
+) -> dict[str, Any]:
+    """Create a user-scoped mock interview session cleanly."""
+    require_owner_or_admin(
+        actor, target_user_id, db_path=db_path, resource=f"interview_session:{target_user_id}"
+    )
+    cat_clean = category.strip().lower()
+    if cat_clean not in _ALLOWED_INTERVIEW_TYPES:
+        raise ValueError(f"Unsupported interview category: {category}")
+    exp_clean = " ".join(experience_level.strip().lower().split())[:30] or "fresher"
+    limit_sec = max(30, min(int(question_limit_seconds), 1800))
+    total_q = max(1, min(int(total_questions), 20))
+    now_iso = utc_now_iso()
+    with transaction(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO interview_sessions (
+                user_id, occupation_id, role_title, experience_level, category,
+                status, question_limit_seconds, total_questions, answered_count,
+                elapsed_seconds, avg_score, final_report_json, started_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, 0, 0, 0.0, '{}', ?, ?);
+            """,
+            (
+                target_user_id,
+                occupation_id,
+                role_title[:160],
+                exp_clean,
+                cat_clean,
+                limit_sec,
+                total_q,
+                now_iso,
+                now_iso,
+            ),
+        )
+        sid = int(cur.lastrowid)
+        record_audit_event(
+            conn,
+            user_id=actor.id,
+            actor_username=actor.username,
+            action="interview_session_create",
+            resource_type="interview_sessions",
+            resource_id=str(sid),
+            status="success",
+            details={"category": cat_clean, "role": role_title[:80]},
+        )
+    row = get_interview_session(db_path, actor=actor, session_id=sid)
+    if row is None:
+        raise RuntimeError(f"Failed to reload created interview session {sid}")
+    return row
+
+
+def get_interview_session(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    session_id: int,
+) -> dict[str, Any] | None:
+    """Fetch a single mock interview session with strict owner-or-admin authorization."""
+    conn = get_connection(db_path, read_only=True)
+    try:
+        row = conn.execute(
+            "SELECT * FROM interview_sessions WHERE id = ?;",
+            (int(session_id),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    require_owner_or_admin(
+        actor,
+        int(row["user_id"]),
+        db_path=db_path,
+        resource=f"interview_session:{session_id}",
+    )
+    return _hydrate_interview_session(row)
+
+
+def list_interview_sessions(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """List mock interview sessions belonging strictly to target_user_id."""
+    require_owner_or_admin(
+        actor, target_user_id, db_path=db_path, resource=f"interview_session:{target_user_id}"
+    )
+    conn = get_connection(db_path, read_only=True)
+    try:
+        rows = conn.execute(
+            """
+            SELECT * FROM interview_sessions
+            WHERE user_id = ?
+            ORDER BY id ASC;
+            """,
+            (target_user_id,),
+        ).fetchall()
+        hydrated = []
+        for idx, r in enumerate(rows, start=1):
+            d = _hydrate_interview_session(r)
+            d["session_number"] = idx
+            hydrated.append(d)
+        hydrated.reverse()
+        return hydrated[: max(1, min(int(limit), 200))]
+    finally:
+        conn.close()
+
+
+def update_interview_session_state(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    session_id: int,
+    status: str | None = None,
+    elapsed_seconds: int | None = None,
+    final_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Update status ('active'|'paused'|'completed'|'ended'), elapsed timer, or final report."""
+    existing = get_interview_session(db_path, actor=actor, session_id=session_id)
+    if existing is None:
+        raise ValueError(f"Interview session not found: {session_id}")
+    next_status = existing["status"]
+    if status is not None:
+        st_clean = status.strip().lower()
+        if st_clean not in {"active", "paused", "completed", "ended"}:
+            raise ValueError(f"Invalid session status: {status}")
+        next_status = st_clean
+    next_elapsed = (
+        max(0, int(elapsed_seconds))
+        if elapsed_seconds is not None
+        else int(existing["elapsed_seconds"])
+    )
+    next_report_json = (
+        json.dumps(final_report, ensure_ascii=False)
+        if final_report is not None
+        else json.dumps(existing["final_report"], ensure_ascii=False)
+    )
+    now_iso = utc_now_iso()
+    completed_at = existing.get("completed_at")
+    if next_status in {"completed", "ended"} and not completed_at:
+        completed_at = now_iso
+    with transaction(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE interview_sessions
+            SET status = ?, elapsed_seconds = ?, final_report_json = ?,
+                updated_at = ?, completed_at = ?
+            WHERE id = ?;
+            """,
+            (next_status, next_elapsed, next_report_json, now_iso, completed_at, int(session_id)),
+        )
+    updated = get_interview_session(db_path, actor=actor, session_id=session_id)
+    if updated is None:
+        raise RuntimeError(f"Failed to reload updated interview session {session_id}")
+    return updated
+
+
+def record_interview_turn(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    session_id: int,
+    turn_index: int,
+    category: str,
+    focus_topic: str,
+    difficulty: str,
+    question_text: str,
+    answer_text: str,
+    input_mode: str,
+    time_spent_seconds: int,
+    timed_out: bool,
+    score: float,
+    technical_accuracy: float,
+    relevance_score: float,
+    clarity_score: float,
+    strengths: list[str],
+    missing_points: list[str],
+    suggested_answer: str,
+    improvement_tips: list[str],
+    evaluation_source: str,
+    evaluation_note: str = "",
+) -> dict[str, Any]:
+    """Persist one mock interview Q&A turn + detailed evaluation and update session aggregates."""
+    sess = get_interview_session(db_path, actor=actor, session_id=session_id)
+    if sess is None:
+        raise ValueError(f"Interview session not found: {session_id}")
+    owner_id = int(sess["user_id"])
+    mode_clean = "voice" if str(input_mode).lower() == "voice" else "text"
+    cat_clean = category.strip().lower()
+    if cat_clean not in _ALLOWED_INTERVIEW_TYPES:
+        cat_clean = "technical"
+    now_iso = utc_now_iso()
+    with transaction(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO interview_turns (
+                session_id, user_id, turn_index, category, focus_topic, difficulty,
+                question_text, answer_text, input_mode, time_spent_seconds, timed_out,
+                score, technical_accuracy, relevance_score, clarity_score,
+                strengths_json, missing_points_json, suggested_answer,
+                improvement_tips_json, evaluation_source, evaluation_note, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                int(session_id),
+                owner_id,
+                max(1, int(turn_index)),
+                cat_clean,
+                focus_topic[:100],
+                difficulty[:20] or "medium",
+                question_text[:1000],
+                answer_text[:4000],
+                mode_clean,
+                max(0, int(time_spent_seconds)),
+                1 if timed_out else 0,
+                round(max(0.0, min(float(score), 100.0)), 1),
+                round(max(0.0, min(float(technical_accuracy), 100.0)), 1),
+                round(max(0.0, min(float(relevance_score), 100.0)), 1),
+                round(max(0.0, min(float(clarity_score), 100.0)), 1),
+                json.dumps(list(strengths)[:6], ensure_ascii=False),
+                json.dumps(list(missing_points)[:6], ensure_ascii=False),
+                suggested_answer[:2000],
+                json.dumps(list(improvement_tips)[:6], ensure_ascii=False),
+                evaluation_source[:40],
+                evaluation_note[:300],
+                now_iso,
+            ),
+        )
+        turn_id = int(cur.lastrowid)
+        agg = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, COALESCE(AVG(score), 0.0) AS avg_s,
+                   COALESCE(SUM(time_spent_seconds), 0) AS total_sec
+            FROM interview_turns
+            WHERE session_id = ?;
+            """,
+            (int(session_id),),
+        ).fetchone()
+        cnt = int(agg["cnt"]) if agg else 1
+        avg_s = round(float(agg["avg_s"]) if agg else float(score), 1)
+        total_sec = int(agg["total_sec"]) if agg else max(0, int(time_spent_seconds))
+        conn.execute(
+            """
+            UPDATE interview_sessions
+            SET answered_count = ?, avg_score = ?, elapsed_seconds = MAX(elapsed_seconds, ?),
+                updated_at = ?
+            WHERE id = ?;
+            """,
+            (cnt, avg_s, total_sec, now_iso, int(session_id)),
+        )
+    turns = list_interview_turns(db_path, actor=actor, session_id=session_id)
+    return next(t for t in turns if int(t["id"]) == turn_id)
+
+
+def list_interview_turns(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    session_id: int,
+) -> list[dict[str, Any]]:
+    """Return ordered Q&A turns for a specific mock interview session."""
+    sess = get_interview_session(db_path, actor=actor, session_id=session_id)
+    if sess is None:
+        return []
+    conn = get_connection(db_path, read_only=True)
+    try:
+        rows = conn.execute(
+            """
+            SELECT * FROM interview_turns
+            WHERE session_id = ?
+            ORDER BY turn_index ASC, id ASC;
+            """,
+            (int(session_id),),
+        ).fetchall()
+        return [_hydrate_interview_turn(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def log_coding_submission(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+    problem_id: str,
+    language: str,
+    difficulty: str,
+    title: str,
+    action_type: str,
+    submitted_code: str,
+    execution_status: str,
+    passed_tests: int,
+    total_tests: int,
+    error_message: str = "",
+    results: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Persist user-scoped coding practice run or submit record."""
+    require_owner_or_admin(
+        actor, target_user_id, db_path=db_path, resource=f"coding:{target_user_id}"
+    )
+    lang_clean = language.strip().lower()
+    if lang_clean not in {"python", "java", "sql", "dsa"}:
+        raise ValueError(f"Unsupported coding language: {language}")
+    diff_clean = difficulty.strip().lower()
+    if diff_clean not in {"easy", "medium", "hard"}:
+        diff_clean = "medium"
+    act_clean = "submit" if action_type.strip().lower() == "submit" else "run"
+    st_clean = execution_status.strip().lower()
+    if st_clean not in {"passed", "failed", "error", "unavailable"}:
+        st_clean = "unavailable"
+    now_iso = utc_now_iso()
+    with transaction(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO coding_submissions (
+                user_id, problem_id, language, difficulty, title, action_type,
+                submitted_code, execution_status, passed_tests, total_tests,
+                error_message, results_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                target_user_id,
+                problem_id[:80],
+                lang_clean,
+                diff_clean,
+                title[:160],
+                act_clean,
+                submitted_code[:20000],
+                st_clean,
+                max(0, int(passed_tests)),
+                max(0, int(total_tests)),
+                error_message[:1000],
+                json.dumps(list(results or [])[:20], ensure_ascii=False),
+                now_iso,
+            ),
+        )
+        sub_id = int(cur.lastrowid)
+    subs = list_coding_submissions(db_path, actor=actor, target_user_id=target_user_id)
+    return next(s for s in subs if int(s["id"]) == sub_id)
+
+
+def list_coding_submissions(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """List user-scoped coding practice submissions ordered newest first."""
+    require_owner_or_admin(
+        actor, target_user_id, db_path=db_path, resource=f"coding:{target_user_id}"
+    )
+    conn = get_connection(db_path, read_only=True)
+    try:
+        rows = conn.execute(
+            """
+            SELECT * FROM coding_submissions
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT ?;
+            """,
+            (target_user_id, max(1, min(int(limit), 200))),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["results"] = json.loads(d.pop("results_json", "[]") or "[]")
+            out.append(d)
+        return out
+    finally:
+        conn.close()
+
+
+def compute_interview_performance_summary(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+) -> dict[str, Any]:
+    """Compute genuine performance analytics strictly from stored DB interview & coding records."""
+    require_owner_or_admin(
+        actor, target_user_id, db_path=db_path, resource=f"interview:{target_user_id}"
+    )
+    conn = get_connection(db_path, read_only=True)
+    try:
+        sess_rows = conn.execute(
+            "SELECT * FROM interview_sessions WHERE user_id = ? ORDER BY id ASC;",
+            (target_user_id,),
+        ).fetchall()
+        turn_rows = conn.execute(
+            "SELECT * FROM interview_turns WHERE user_id = ? ORDER BY id ASC;",
+            (target_user_id,),
+        ).fetchall()
+        log_rows = conn.execute(
+            "SELECT * FROM interview_practice_logs WHERE user_id = ? ORDER BY id ASC;",
+            (target_user_id,),
+        ).fetchall()
+        code_rows = conn.execute(
+            "SELECT * FROM coding_submissions WHERE user_id = ? ORDER BY id ASC;",
+            (target_user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    sessions = []
+    for idx, r in enumerate(sess_rows, start=1):
+        s_dict = _hydrate_interview_session(r)
+        s_dict["session_number"] = idx
+        sessions.append(s_dict)
+    turns = [_hydrate_interview_turn(r) for r in turn_rows]
+    practice_logs = [dict(r) for r in log_rows]
+    coding_subs = [dict(r) for r in code_rows]
+
+    completed_sessions = sum(
+        1
+        for s in sessions
+        if s["status"] == "completed"
+        and int(s["answered_count"] or 0) >= int(s["total_questions"] or 1)
+    )
+    ended_early_sessions = sum(
+        1
+        for s in sessions
+        if s["status"] == "ended"
+        or (
+            s["status"] == "completed"
+            and int(s["answered_count"] or 0) < int(s["total_questions"] or 1)
+        )
+    )
+    in_progress_sessions = sum(
+        1 for s in sessions if s["status"] in {"active", "paused"}
+    )
+    avg_mock_score = (
+        round(sum(float(t["score"]) for t in turns) / len(turns), 1) if turns else 0.0
+    )
+    avg_confidence = (
+        round(sum(float(r["confidence_rating"]) for r in practice_logs) / len(practice_logs), 2)
+        if practice_logs
+        else 0.0
+    )
+
+    cat_buckets: dict[str, dict[str, Any]] = {}
+    for t in turns:
+        c = str(t["category"] or "technical")
+        b = cat_buckets.setdefault(c, {"category": c, "scores": [], "practice_count": 0})
+        b["scores"].append(float(t["score"]))
+    for pl in practice_logs:
+        c = str(pl["question_type"] or "technical")
+        b = cat_buckets.setdefault(c, {"category": c, "scores": [], "practice_count": 0})
+        b["practice_count"] += 1
+
+    category_performance: list[dict[str, Any]] = []
+    for cat_key, bucket in sorted(cat_buckets.items()):
+        sc = bucket["scores"]
+        category_performance.append(
+            {
+                "category": cat_key,
+                "label": cat_key.replace("_", " ").title(),
+                "mock_answers": len(sc),
+                "avg_score": round(sum(sc) / len(sc), 1) if sc else None,
+                "practice_logs": int(bucket["practice_count"]),
+            }
+        )
+
+    topic_scores: dict[str, list[float]] = {}
+    for t in turns:
+        topic = str(t["focus_topic"] or t["category"] or "General").strip()
+        topic_scores.setdefault(topic, []).append(float(t["score"]))
+    ranked_topics = sorted(
+        (
+            {"topic": k, "avg_score": round(sum(v) / len(v), 1), "attempts": len(v)}
+            for k, v in topic_scores.items()
+        ),
+        key=lambda row: (-row["avg_score"], -row["attempts"], row["topic"]),
+    )
+    strongest_topics = [r for r in ranked_topics if r["avg_score"] >= 60.0][:5]
+    if not strongest_topics and ranked_topics:
+        strongest_topics = ranked_topics[:3]
+    weakest_topics = sorted(
+        (r for r in ranked_topics if r["avg_score"] < 70.0),
+        key=lambda row: (row["avg_score"], -row["attempts"], row["topic"]),
+    )[:5]
+
+    score_timeline = [
+        {
+            "date": str(t["created_at"])[:16].replace("T", " "),
+            "turn": idx + 1,
+            "score": float(t["score"]),
+            "category": str(t["category"]),
+            "topic": str(t["focus_topic"] or t["category"]),
+        }
+        for idx, t in enumerate(turns)
+    ]
+    confidence_timeline = [
+        {
+            "date": str(r["practiced_at"])[:16].replace("T", " "),
+            "entry": idx + 1,
+            "confidence": int(r["confidence_rating"]),
+            "type": str(r["question_type"]),
+        }
+        for idx, r in enumerate(practice_logs)
+    ]
+
+    coding_passed = sum(
+        1 for c in coding_subs if c["execution_status"] == "passed" and c["action_type"] == "submit"
+    )
+    return {
+        "total_sessions": len(sessions),
+        "completed_sessions": completed_sessions,
+        "ended_early_sessions": ended_early_sessions,
+        "in_progress_sessions": in_progress_sessions,
+        "total_mock_answers": len(turns),
+        "total_bank_practiced": len(practice_logs),
+        "total_questions_practiced": len(turns) + len(practice_logs),
+        "avg_mock_score": avg_mock_score,
+        "avg_confidence": avg_confidence,
+        "category_performance": category_performance,
+        "strongest_topics": strongest_topics,
+        "weakest_topics": weakest_topics,
+        "score_timeline": score_timeline,
+        "confidence_timeline": confidence_timeline,
+        "coding_attempts": len(coding_subs),
+        "coding_passed": coding_passed,
+        "recent_sessions": list(reversed(sessions))[:20],
+        "recent_coding": list(reversed(coding_subs))[:15],
+    }

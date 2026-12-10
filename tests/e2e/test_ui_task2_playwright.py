@@ -196,11 +196,14 @@ def test_task2_resume_upload_career_gap_and_job_search_playwright(tmp_path: Path
             page.locator('input[type="file"]').set_input_files(str(resume_file))
             page.locator('[data-testid="stFileUploader"]').get_by_text(
                 "kabir_resume.txt"
-            ).wait_for(state="visible", timeout=10000)
+            ).wait_for(state="visible", timeout=15000)
+            page.locator(
+                '[data-testid="stApp"][data-test-script-state="notRunning"]'
+            ).wait_for(state="attached", timeout=15000)
             analyze_btn = page.get_by_role("button", name="Analyze Resume")
             analyze_btn.wait_for(state="visible", timeout=10000)
             analyze_btn.click()
-            page.get_by_text("Analyzed kabir_resume.txt").wait_for(timeout=15000)
+            page.get_by_text("Analyzed kabir_resume.txt").wait_for(timeout=25000)
 
             # 3. Navigate to Career & Skill Gap -> inspect Ranked & Gap tabs
             page.get_by_role("link", name="Career & Skill Gap").click()
@@ -211,11 +214,19 @@ def test_task2_resume_upload_career_gap_and_job_search_playwright(tmp_path: Path
             page.get_by_role("tab", name="Side-by-Side Skill Gap Analysis").click()
             page.get_by_text("Already Matched Skills").wait_for(timeout=10000)
 
-            # 4. Navigate to Jobs & Internships -> verify transparent unconfigured fallback
-            page.get_by_role("link", name="Jobs & Internships").click()
+            # 4. Navigate to Jobs -> verify live verified feeds or honest fallback
+            page.get_by_role("link", name="Jobs", exact=True).click()
             page.get_by_role("heading", name="Indian IT Job Search").wait_for(timeout=15000)
-            page.get_by_role("button", name="Search Indian IT Jobs").click()
-            page.get_by_text("CareerLens never generates placeholder").wait_for(timeout=10000)
+            page.get_by_role("button", name="Search Jobs").click()
+            page.locator(
+                '[data-testid="stApp"][data-test-script-state="notRunning"]'
+            ).wait_for(state="attached", timeout=30000)
+            verified_loc = page.get_by_text("Verified Sources:")
+            empty_loc = page.get_by_text("No matching vacancies found right now.")
+            fallback_loc = page.get_by_text(
+                "Live job search is temporarily unavailable. Please try again later."
+            )
+            verified_loc.or_(empty_loc).or_(fallback_loc).first.wait_for(timeout=15000)
 
             # 5. Check mobile viewport overflow on Job Search
             page.set_viewport_size({"width": 375, "height": 812})

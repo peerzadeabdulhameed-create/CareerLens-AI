@@ -20,8 +20,10 @@ from careerlens.providers.base import (
     compute_vacancy_dedup_hash,
     extract_indian_city_and_state,
     is_valid_http_url,
+    normalize_employment_type,
     strip_html_snippet,
 )
+from careerlens.providers.internship_intelligence import enrich_vacancy_internship_fields
 from careerlens.security.logging_utils import redact_sensitive_text
 
 ADZUNA_BASE_URL = "https://api.adzuna.com/v1/api/jobs/in/search"
@@ -165,32 +167,44 @@ class AdzunaIndiaProvider:
             ]
             contract_type = ", ".join(p for p in contract_parts if p) or None
 
+            snippet = strip_html_snippet(item.get("description"))
+            emp_type = normalize_employment_type(
+                contract_raw=contract_type or "",
+                title=title,
+                description=snippet,
+            )
             vacancies.append(
-                NormalizedVacancy(
-                    provider_name="adzuna",
-                    external_job_id=ext_id,
-                    dedup_hash=compute_vacancy_dedup_hash(
-                        title, company_name, city or loc_display
-                    ),
-                    title=title,
-                    company_name=company_name,
-                    location_raw=loc_display,
-                    city=city,
-                    state=state,
-                    country="India",
-                    is_remote=is_remote,
-                    category_tag=category_tag,
-                    description_snippet=strip_html_snippet(item.get("description")),
-                    salary_min=sal_min,
-                    salary_max=sal_max,
-                    salary_currency=sal_currency,
-                    salary_period=sal_period,
-                    salary_is_predicted=is_predicted,
-                    salary_verified=salary_verified,
-                    contract_type=contract_type,
-                    posted_at=str(item.get("created") or "").strip() or None,
-                    redirect_url=redirect_url,
-                    raw_payload_hash=compute_payload_hash(item),
+                enrich_vacancy_internship_fields(
+                    NormalizedVacancy(
+                        provider_name="adzuna",
+                        external_job_id=ext_id,
+                        dedup_hash=compute_vacancy_dedup_hash(
+                            title, company_name, city or loc_display
+                        ),
+                        title=title,
+                        company_name=company_name,
+                        location_raw=loc_display,
+                        city=city,
+                        state=state,
+                        country="India",
+                        is_remote=is_remote,
+                        category_tag=category_tag,
+                        description_snippet=snippet,
+                        salary_min=sal_min,
+                        salary_max=sal_max,
+                        salary_currency=sal_currency,
+                        salary_period=sal_period,
+                        salary_is_predicted=is_predicted,
+                        salary_verified=salary_verified,
+                        contract_type=contract_type,
+                        posted_at=str(item.get("created") or "").strip() or None,
+                        redirect_url=redirect_url,
+                        apply_url=redirect_url,
+                        raw_payload_hash=compute_payload_hash(item),
+                        work_mode="remote" if is_remote else "unspecified",
+                        employment_type=emp_type,
+                        experience_tier="internship" if emp_type == "internship" else "unspecified",
+                    )
                 )
             )
 

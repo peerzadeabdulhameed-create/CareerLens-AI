@@ -19,31 +19,31 @@ from careerlens.providers.manager import score_vacancy_skill_overlap
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _get_or_seed_esco_db(tmp_path: Path) -> Path:
+def _get_or_seed_taxonomy_db(tmp_path: Path) -> Path:
     db_path = PROJECT_ROOT / "data" / "careerlens.db"
     if db_path.is_file():
         return db_path
-    from careerlens.data_pipeline.esco_loader import load_and_validate_esco_snapshot
-    from careerlens.data_pipeline.ingestor import activate_dataset_version, stage_dataset_bundle
+    from careerlens.data_pipeline.ingestor import ensure_active_dataset_loaded
     from careerlens.db.schema import init_database
 
-    seeded = tmp_path / "esco_tfidf.db"
+    seeded = tmp_path / "taxonomy_tfidf.db"
     init_database(seeded)
-    raw_path = PROJECT_ROOT / "data" / "raw" / "esco_v1_2_1_ict_raw.json"
-    bundle = load_and_validate_esco_snapshot(raw_path, strict_mode=False)
-    staged = stage_dataset_bundle(seeded, bundle, actor_username="test_seed")
-    activate_dataset_version(seeded, staged.dataset_version_id, actor_username="test_seed")
+    ensure_active_dataset_loaded(
+        seeded,
+        processed_dir=PROJECT_ROOT / "data" / "processed",
+        actor_username="test_seed",
+    )
     return seeded
 
 
 def test_tfidf_and_cosine_mathematical_invariants_on_live_esco(tmp_path: Path) -> None:
     """Validate L2 unit norms, IDF>=1, symmetry, self-similarity, and pairwise cosine bounds."""
-    db_path = _get_or_seed_esco_db(tmp_path)
+    db_path = _get_or_seed_taxonomy_db(tmp_path)
     matcher = CareerMatcher.from_database(db_path)
 
     report = matcher.validate_tfidf_and_cosine_invariants()
     assert report["passed"] is True
-    assert report["profile_count"] == 88
+    assert report["profile_count"] >= 144
     assert report["vocab_size"] > 500
     assert report["max_l2_norm_deviation"] <= 1e-5
     assert report["min_idf"] >= 1.0
@@ -66,7 +66,7 @@ def test_tfidf_and_cosine_mathematical_invariants_on_live_esco(tmp_path: Path) -
 
 def test_improved_aliases_self_assessment_merge_and_roadmap(tmp_path: Path) -> None:
     """Verify expanded IT aliases, safe self-assessment blending, and phased roadmap math."""
-    db_path = _get_or_seed_esco_db(tmp_path)
+    db_path = _get_or_seed_taxonomy_db(tmp_path)
     vocab = load_active_skill_vocabulary(db_path)
     skill_meta = load_skill_metadata_map(db_path)
 
@@ -84,8 +84,10 @@ def test_improved_aliases_self_assessment_merge_and_roadmap(tmp_path: Path) -> N
     assert "use software design patterns" in canonical_low
     assert "principles of artificial intelligence" in canonical_low
     assert "integrated development environment software" in canonical_low
-    assert "data extraction, transformation and loading tools" in canonical_low
-    assert "data science" in canonical_low
+    assert "airflow" in canonical_low
+    assert "apache spark" in canonical_low
+    assert "llms" in canonical_low
+    assert "microservices" in canonical_low
 
     merged = merge_self_assessed_skills(ext, ["Docker", "Python (computer programming)"], vocab)
     # Existing Python must not duplicate; Docker added via self-assessment

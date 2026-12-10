@@ -224,12 +224,25 @@ def test_jobs_view_unconfigured_fallback_and_mocked_live_search(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Module 7 shows honest unconfigured fallback & strict salary gate on live search."""
+    """Verify simplified student Job Hunter hides API warnings & renders live matched jobs."""
     db_path, _uploads_dir, owner, _other = _seed_test_db(tmp_path)
     monkeypatch.setenv("CAREERLENS_DB_PATH", str(db_path))
     monkeypatch.setenv("CAREERLENS_ENV", "testing")
 
-    # 1. Unconfigured auto search without Remotive supplement -> explicit fallback, 0 fake cards
+    import views.jobs_view as jobs_view_mod
+
+    prov_settings = load_settings(
+        project_root=tmp_path,
+        environ={"ADZUNA_APP_ID": "ui_id", "ADZUNA_APP_KEY": "ui_key"},
+    )
+
+    # 1. When all providers fail/unavailable -> clean user-friendly message (no technical API key UI)
+    monkeypatch.setattr(
+        jobs_view_mod,
+        "_get_job_search_manager",
+        lambda _settings: JobSearchManager(prov_settings, providers={}),
+    )
+
     at_jobs = AppTest.from_string(
         f"""
 import sys
@@ -243,17 +256,18 @@ render_jobs_page()
     at_jobs.session_state["careerlens_user_id"] = owner.id
     at_jobs.run()
     assert len(at_jobs.exception) == 0
+    initial_txt = _all_text(at_jobs)
+    assert "API Keys Unset" not in initial_txt
+    assert "Ready (Zero-Key)" not in initial_txt
+    assert not any(sb.key == "cl_job_provider" for sb in at_jobs.selectbox)
+    assert not any(cb.key == "cl_job_bypass_cache" for cb in at_jobs.checkbox)
+
     at_jobs.text_input(key="cl_job_keywords").set_value("Python")
-    [b for b in at_jobs.button if b.label == "Search Indian IT Jobs"][0].click().run()
+    [b for b in at_jobs.button if b.label == "Search Jobs"][0].click().run()
     assert len(at_jobs.exception) == 0
-    assert any("not configured" in w.value.lower() for w in at_jobs.warning)
+    assert any("temporarily unavailable" in i.value.lower() for i in at_jobs.info)
 
-    # 2. Inject mocked Adzuna manager -> verify attribution, verified INR & predicted suppression
-    prov_settings = load_settings(
-        project_root=tmp_path,
-        environ={"ADZUNA_APP_ID": "ui_id", "ADZUNA_APP_KEY": "ui_key"},
-    )
-
+    # 2. Inject mocked Adzuna manager -> automatic search works cleanly without Provider Mode UI
     def _adzuna_handler(request: httpx.Request) -> httpx.Response:
         del request
         return httpx.Response(
@@ -287,8 +301,6 @@ render_jobs_page()
             },
         )
 
-    import views.jobs_view as jobs_view_mod
-
     monkeypatch.setattr(
         jobs_view_mod,
         "_get_job_search_manager",
@@ -303,8 +315,7 @@ render_jobs_page()
         ),
     )
 
-    at_jobs.selectbox(key="cl_job_provider").set_value("adzuna")
-    [b for b in at_jobs.button if b.label == "Search Indian IT Jobs"][0].click().run()
+    [b for b in at_jobs.button if b.label == "Search Jobs"][0].click().run()
     assert len(at_jobs.exception) == 0
     jobs_text = _all_text(at_jobs)
     assert "Senior Python API Engineer" in jobs_text

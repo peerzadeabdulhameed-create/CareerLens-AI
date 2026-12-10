@@ -1,0 +1,167 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  font-family: "Plus Jakarta Sans", "Inter", system-ui, sans-serif;
+  background: transparent;
+}
+
+.cl-ed-shell {
+  border: 1px solid #d8cbfa;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #fdfcff;
+  box-shadow: 0 10px 26px rgba(79, 37, 205, 0.06);
+}
+
+.cl-ed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.52rem 0.85rem;
+  background: linear-gradient(90deg, #f5f2ff 0%, #ede9fe 100%);
+  border-bottom: 1px solid #ddd6fe;
+}
+
+.cl-ed-left,
+.cl-ed-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+}
+
+.cl-ed-lang {
+  display: inline-block;
+  padding: 0.18rem 0.56rem;
+  border-radius: 999px;
+  background: #7c3aed;
+  color: #ffffff;
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.cl-ed-diff {
+  display: inline-block;
+  padding: 0.18rem 0.52rem;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #ddd6fe;
+  color: #4f25cd;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.cl-ed-reset {
+  border: 1px solid #d8cbfa;
+  background: #ffffff;
+  color: #4f25cd;
+  border-radius: 8px;
+  padding: 0.22rem 0.6rem;
+  font-size: 0.73rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cl-ed-reset:hover {
+  background: #f5f2ff;
+}
+
+.cl-ed-sync {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.cl-ed-body {
+  position: relative;
+  display: flex;
+  height: 280px;
+  background: #fbfaff;
+}
+
+.cl-ed-gutter {
+  margin: 0;
+  padding: 0.75rem 0.6rem 0.75rem 0.75rem;
+  min-width: 44px;
+  text-align: right;
+  font-family: "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, monospace;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: #94a3b8;
+  background: #f5f3fb;
+  border-right: 1px solid #ebe5ff;
+  user-select: none;
+  overflow: hidden;
+}
+
+.cl-ed-stage {
+  position: relative;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.cl-ed-highlight,
+.cl-ed-textarea {
+  margin: 0;
+  padding: 0.75rem 0.9rem;
+  width: 100%;
+  height: 100%;
+  font-family: "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, monospace;
+  font-size: 13.5px;
+  line-height: 1.55;
+  tab-size: 4;
+  white-space: pre;
+  overflow: auto;
+  border: 0;
+}
+
+.cl-ed-highlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: #17143d;
+  background: transparent;
+}
+
+.cl-ed-textarea {
+  position: relative;
+  z-index: 2;
+  color: transparent;
+  caret-color: #4f25cd;
+  background: transparent;
+  resize: none;
+  outline: none;
+}
+
+.cl-ed-textarea::selection {
+  background: rgba(124, 58, 237, 0.22);
+}
+
+.tok-kw {
+  color: #7c3aed;
+  font-weight: 700;
+}
+
+.tok-type {
+  color: #2563eb;
+  font-weight: 600;
+}
+
+.tok-str {
+  color: #047857;
+}
+
+.tok-cmt {
+  color: #64748b;
+  font-style: italic;
+}
+
+.tok-num {
+  color: #b45309;
+}

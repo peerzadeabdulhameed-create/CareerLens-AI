@@ -29,6 +29,7 @@ from careerlens.providers.manager import (
     clear_vacancy_cache,
     get_api_usage_summary,
     get_vacancy_analytics_summary,
+    list_flagged_internships_for_admin,
 )
 from careerlens.security.audit import list_audit_events, record_audit_event
 from careerlens.security.backup import (
@@ -38,7 +39,13 @@ from careerlens.security.backup import (
     restore_database_from_backup,
     verify_backup_file,
 )
-from careerlens.ui.components import KpiCardSpec, esc, render_hero, render_kpi_grid
+from careerlens.ui.components import (
+    KpiCardSpec,
+    esc,
+    render_hero,
+    render_kpi_grid,
+    wifi_loading_overlay,
+)
 from careerlens.ui.runtime import (
     consume_flash_message,
     get_career_matcher_cached,
@@ -301,17 +308,32 @@ def render_admin_jobs_page() -> None:
 
     st.subheader("Manual Job Feed Refresh (Genuine Providers Only)")
     with st.form("cl_adm_job_refresh_form"):
-        jc1, jc2, jc3 = st.columns(3)
+        jc1, jc2, jc3, jc4 = st.columns([1.2, 1.4, 1.2, 0.8], vertical_alignment="bottom")
         with jc1:
             p_mode = st.selectbox(
                 "Provider",
-                options=["jobsforce", "remotive", "auto"],
+                options=[
+                    "auto",
+                    "internships_india",
+                    "all_public_india",
+                    "company_feeds",
+                    "unstop",
+                    "ashby",
+                    "jobsforce",
+                    "greenhouse",
+                    "lever",
+                    "remotive",
+                    "adzuna",
+                    "jooble",
+                ],
                 key="cl_adm_jr_prov",
             )
         with jc2:
             kw = st.text_input("Keywords", value="python", key="cl_adm_jr_kw")
         with jc3:
             city = st.selectbox("Hub", options=["All India", *INDIAN_IT_HUBS], key="cl_adm_jr_city")
+        with jc4:
+            adm_bypass = st.checkbox("Bypass Cache", value=True, key="cl_adm_jr_bypass")
         if st.form_submit_button("Refresh Job Feed Now", type="primary"):
             mgr = JobSearchManager(settings)
             outcome = mgr.search_jobs(
@@ -322,7 +344,7 @@ def render_admin_jobs_page() -> None:
                     results_per_page=15,
                 ),
                 provider_mode=p_mode,  # type: ignore[arg-type]
-                bypass_cache=True,
+                bypass_cache=adm_bypass,
             )
             st.info(f"Refresh status: {outcome.status} — {outcome.status_message}")
 
@@ -341,6 +363,25 @@ def render_admin_jobs_page() -> None:
         st.dataframe(
             pd.DataFrame(rep["failed_requests"]), use_container_width=True, hide_index=True
         )
+
+    flagged = list_flagged_internships_for_admin(settings.db_path)
+    st.subheader("Held / Flagged Internships Pending Safety Review")
+    if flagged:
+        f_rows = [
+            {
+                "Title": v.title,
+                "Company": v.company_name,
+                "Provider": v.provider_name,
+                "Safety Status": v.safety_status,
+                "Fee Status": v.fee_status,
+                "Flags": ", ".join(v.safety_flags),
+                "Source URL": v.apply_url or v.redirect_url,
+            }
+            for v in flagged
+        ]
+        st.dataframe(pd.DataFrame(f_rows), use_container_width=True, hide_index=True)
+    else:
+        st.caption("No internships are currently flagged for registration/training fee review.")
 
 
 def render_admin_monitoring_page() -> None:
@@ -455,7 +496,7 @@ def render_admin_monitoring_page() -> None:
             use_container_width=True,
             key="cl_admin_test_gemini_btn",
         ):
-            with st.spinner("Testing live Gemini API & model list..."):
+            with wifi_loading_overlay():
                 vres = verify_gemini_connection(settings, db_path=settings.db_path)
             record_audit_event(
                 settings.db_path,

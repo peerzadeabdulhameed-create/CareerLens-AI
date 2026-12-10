@@ -21,7 +21,7 @@ def test_init_database_creates_all_fifteen_tables_and_wal_mode(tmp_path: Path) -
     conn = get_connection(db_path)
     try:
         tables = get_table_names(conn)
-        assert len(EXPECTED_TABLES) == 30
+        assert len(EXPECTED_TABLES) == 33
         assert set(tables) == set(EXPECTED_TABLES)
 
         fk_enabled = conn.execute("PRAGMA foreign_keys;").fetchone()[0]

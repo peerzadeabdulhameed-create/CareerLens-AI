@@ -70,7 +70,8 @@ def render_privacy_page(*, show_hero: bool = True) -> None:
             key="cl_priv_agg_consent",
         )
         consent_ext_ai = st.checkbox(
-            "Allow sending my career goal & normalized skill names to a configured AI Coach API",
+            "Include saved career goals, normalized skills & readiness context in AI Career Coach "
+            "(general AI chat remains active even when unchecked)",
             value=bool(prefs.get("consent_external_ai", False)),
             key="cl_priv_ext_ai_consent",
         )

@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CareerLens AI Chat Composer</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="composer-root" id="composerRoot">
+      <!-- Compact Plus (+) Action Menu positioned cleanly above the composer -->
+      <div
+        class="plus-menu"
+        id="plusMenu"
+        role="menu"
+        aria-label="Chat attachments and prompt actions"
+        hidden
+      >
+        <div id="menuMainView">
+          <button
+            type="button"
+            class="menu-item"
+            data-action="upload_resume"
+            role="menuitem"
+          >
+            <span class="menu-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+            </span>
+            <span class="menu-copy">
+              <span class="menu-title">Upload Resume</span>
+              <span class="menu-sub">PDF or TXT · secure local check</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="menu-item"
+            data-action="use_existing_resume"
+            role="menuitem"
+          >
+            <span class="menu-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="16" y1="13" x2="8" y2="13" />
+                <line x1="16" y1="17" x2="8" y2="17" />
+              </svg>
+            </span>
+            <span class="menu-copy">
+              <span class="menu-title">Use Existing Resume</span>
+              <span class="menu-sub" id="resumeMenuSub">Attach saved resume context</span>
+            </span>
+            <span class="menu-pill" id="resumeMenuBadge">Off</span>
+          </button>
+
+          <button
+            type="button"
+            class="menu-item"
+            data-action="toggle_profile"
+            role="menuitem"
+          >
+            <span class="menu-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                <circle cx="12" cy="7" r="4" />
+              </svg>
+            </span>
+            <span class="menu-copy">
+              <span class="menu-title">Include Career Profile</span>
+              <span class="menu-sub">Role target, skills & readiness</span>
+            </span>
+            <span class="menu-pill is-on" id="profileMenuBadge">On</span>
+          </button>
+
+          <div class="menu-divider" role="separator"></div>
+
+          <button
+            type="button"
+            class="menu-item"
+            data-action="open_suggested"
+            role="menuitem"
+          >
+            <span class="menu-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l1.9 4.9L19 9.8l-5.1 1.9L12 16.6l-1.9-4.9L5 9.8l5.1-1.9L12 3z" />
+              </svg>
+            </span>
+            <span class="menu-copy">
+              <span class="menu-title">Suggested Questions</span>
+              <span class="menu-sub">Quick prompts for your career</span>
+            </span>
+            <span class="menu-chevron" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+            </span>
+          </button>
+        </div>
+
+        <div id="menuQuestionsView" hidden>
+          <button type="button" class="menu-back" id="menuBackBtn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+            <span>Suggested Questions</span>
+          </button>
+          <div class="menu-q-list" id="menuQuestionsList"></div>
+        </div>
+      </div>
+
+      <!-- Bottom Rounded ChatGPT-Style Pill Composer -->
+      <div class="composer-pill" id="composerPill">
+        <button
+          type="button"
+          class="plus-btn"
+          id="plusBtn"
+          aria-label="Open composer actions"
+          aria-haspopup="menu"
+          aria-expanded="false"
+          title="Add context or prompts"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+        </button>
+
+        <textarea
+          id="promptInput"
+          class="prompt-input"
+          rows="1"
+          placeholder="Ask me anything about your career..."
+          aria-label="Ask me anything about your career"
+          maxlength="2000"
+        ></textarea>
+
+        <button
+          type="button"
+          class="send-btn"
+          id="sendBtn"
+          aria-label="Send message"
+          title="Send message"
+          disabled
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="19" x2="12" y2="5" />
+            <polyline points="5 12 12 5 19 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="composer-foot" id="composerFoot">
+        Enter to send · Shift + Enter for new line
+      </div>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

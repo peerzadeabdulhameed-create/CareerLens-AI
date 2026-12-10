@@ -16,6 +16,13 @@ from pydantic import BaseModel, ConfigDict
 
 from careerlens.config import AppSettings
 from careerlens.db.connection import get_connection, transaction
+from careerlens.nlp.coach_visuals import (
+    CoachResponsePlan,
+    CoachStructuredGeminiOutput,
+    CoachVisualPayload,
+    plan_coach_response_intent,
+    validate_and_coerce_visual_payload,
+)
 from careerlens.security.audit import utc_now_iso
 from careerlens.security.logging_utils import redact_sensitive_text
 
@@ -133,6 +140,36 @@ def sanitize_workspace_context(workspace_context: dict[str, Any]) -> dict[str, A
             for t in list(workspace_context.get("interview_recent_topics") or [])[:4]
             if t
         ],
+        "matching_active_vacancies": [
+            {
+                "title": str(j.get("title") or "")[:90],
+                "company": str(j.get("company") or "")[:70],
+                "city": str(j.get("city") or "India")[:50],
+                "work_mode": str(j.get("work_mode") or "unspecified")[:20],
+                "employment_type": str(j.get("employment_type") or "unspecified")[:20],
+                "compensation_status": str(j.get("compensation_status") or "")[:30],
+                "stipend_label": str(j.get("stipend_label") or "")[:50],
+                "stipend_monthly_inr": j.get("stipend_monthly_inr"),
+                "eligible_grad_years": list(j.get("eligible_grad_years") or [])[:4],
+                "match_score": j.get("match_score"),
+                "eligibility_status": str(j.get("eligibility_status") or "")[:40],
+                "missing_skills": [str(s)[:40] for s in list(j.get("missing_skills") or [])[:5]],
+                "apply_url": str(j.get("apply_url") or "")[:220],
+            }
+            for j in list(workspace_context.get("matching_active_vacancies") or [])[:6]
+            if isinstance(j, dict) and j.get("title")
+        ],
+        "company_portal_info": (
+            {
+                "company_name": str(portal.get("company_name") or "")[:70],
+                "career_portal_url": str(portal.get("career_portal_url") or "")[:220],
+                "feed_supported": bool(portal.get("feed_supported")),
+                "integration_note": str(portal.get("integration_note") or "")[:220],
+            }
+            if isinstance((portal := workspace_context.get("company_portal_info")), dict)
+            and portal.get("company_name")
+            else None
+        ),
     }
 
 
@@ -187,6 +224,32 @@ def _build_local_fallback_reply(question: str, context: dict[str, Any]) -> str:
         + (f" (next: **{next_ms}**)" if next_ms else "")
     )
     lines.append(f"- **Interview Prep Practiced:** {practiced} logged question(s)")
+    vacancies_ctx = context.get("matching_active_vacancies") or []
+    if vacancies_ctx:
+        lines.append(f"- **Active Retrieved IT Vacancies Matched ({len(vacancies_ctx)}):**")
+        for job in vacancies_ctx[:4]:
+            stipend_note = (
+                f" | {job.get('stipend_label')}"
+                if job.get("stipend_label") and job.get("employment_type") == "internship"
+                else ""
+            )
+            lines.append(
+                f"  - **{job.get('title')}** at {job.get('company')} ({job.get('city')}) — "
+                f"Match: {job.get('match_score')}% | {job.get('eligibility_status')}{stipend_note}"
+            )
+    elif isinstance(context.get("company_portal_info"), dict):
+        p_info = context["company_portal_info"]
+        lines.append(
+            f"- **{p_info.get('company_name')} Official Careers:** Automated individual vacancy retrieval "
+            f"is unavailable ({p_info.get('integration_note') or 'portal-only'}). "
+            f"Check openings directly at {p_info.get('career_portal_url')}."
+        )
+    if isinstance(context.get("mentioned_company_portals"), list) and context["mentioned_company_portals"]:
+        lines.append("- **Official Company Careers Portals:**")
+        for cp in context["mentioned_company_portals"][:5]:
+            lines.append(
+                f"  - **{cp.get('company_name')}**: {cp.get('career_portal_url')}"
+            )
     lines.extend(
         [
             "",
@@ -200,12 +263,31 @@ def _build_local_fallback_reply(question: str, context: dict[str, Any]) -> str:
                 "in **Interview Preparation**."
             ),
             (
-                "3. Enable **External AI Consent** via the Privacy button above once an "
-                "administrator has connected Gemini."
+                "3. Explore matching openings in **Jobs** or **Internships** and optionally manage "
+                "workspace context sharing in **Settings & Privacy**."
             ),
         ]
     )
     return "\n".join(lines)
+
+
+_LIVE_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash",
+)
+
+
+def _candidate_models(primary_model: str, *, allow_fallback: bool) -> tuple[str, ...]:
+    """Return ordered model candidates; keep single-model determinism for mock transports."""
+    clean_primary = _normalize_model_id(primary_model)
+    if not allow_fallback:
+        return (clean_primary,)
+    candidates = [clean_primary]
+    for fb in _LIVE_FALLBACK_MODELS:
+        if fb != clean_primary and fb not in candidates:
+            candidates.append(fb)
+    return tuple(candidates)
 
 
 def _normalize_model_id(name: str) -> str:
@@ -288,6 +370,16 @@ def _classify_gemini_exception(
                 (
                     "Gemini free-tier rate limit or quota was reached. Wait briefly or review "
                     "usage in Admin AI Monitor."
+                ),
+            )
+        if code == 503 or "unavailable" in low or "high demand" in low:
+            return (
+                "provider_error",
+                503,
+                (
+                    "Google Gemini model is temporarily experiencing high demand "
+                    "(HTTP 503 UNAVAILABLE). Retry shortly or switch to a supported fallback "
+                    "model such as gemini-3.5-flash-lite."
                 ),
             )
         return (
@@ -620,7 +712,59 @@ def _build_coach_prompts(
     clean_q: str,
     safe_ctx: dict[str, Any],
     history: Sequence[dict[str, Any]],
+    plan: CoachResponsePlan | None = None,
 ) -> tuple[str, str]:
+    visual_guidance = ""
+    if plan and plan.should_request_visual:
+        fmt = plan.preferred_format
+        if fmt in {
+            "roadmap",
+            "flowchart",
+            "architecture",
+            "decision_tree",
+            "er_diagram",
+            "sequence",
+            "comparison_table",
+            "timeline",
+            "checklist",
+        }:
+            visual_guidance = (
+                f"\nStructured Output Requirement:\n"
+                f"- Return JSON matching CoachStructuredGeminiOutput with visualization_type='{fmt}'.\n"
+                "- Write clean readable explanation_markdown (never include JSON inside explanation_markdown).\n"
+                "- Populate ONLY the sub-object matching visualization_type:\n"
+                "  * roadmap -> populate roadmap (career_objective, current_level, suggested_duration, "
+                "phases[3-5 phases with prerequisites, skills, technologies, exercises, projects, milestones], "
+                "interview_prep, next_steps). Mark durations clearly as suggested.\n"
+                "  * flowchart/decision_tree/sequence -> populate diagram (diagram_kind, title, direction, "
+                "nodes[4-9 nodes with short labels & tone], edges[valid source/target IDs referencing nodes]).\n"
+                "  * architecture -> populate diagram (diagram_kind='architecture', group names like "
+                "'Clients', 'Gateway', 'Services', 'Data Layer' on each node, valid edges).\n"
+                "  * er_diagram -> populate diagram (diagram_kind='er_diagram', entities[3-6 tables with "
+                "attributes + PK/FK], relations[valid source/target entity IDs and cardinality 1:N / N:M / 1:1]).\n"
+                "  * comparison_table -> populate table (columns[3-5], rows[4-8 concise rows], footnote).\n"
+                "  * timeline -> populate timeline (total_duration labeled as suggested, steps[4-6]).\n"
+                "  * checklist -> populate checklist (category, items[6-10 items with priority High/Core/Medium, "
+                "detail, checked=false]).\n"
+                "- Keep each string concise (<= 14 words) and avoid redundant filler so the JSON completes cleanly.\n"
+                "- Include 2-3 follow_up_questions and related_actions among recommendations, roadmap, jobs, interview.\n"
+            )
+        elif fmt == "job_cards":
+            visual_guidance = (
+                "\nJob Response Instruction: Highlight matching vacancies strictly from "
+                "Context['matching_active_vacancies'], comparing cities and explaining missing skills cleanly. "
+                "If Context['company_portal_info'] indicates automated retrieval is unavailable or 0 vacancies were retrieved "
+                "for a company (e.g. Google, Microsoft, Meta), state honestly that live vacancies could not be retrieved "
+                "automatically and share ONLY Context['company_portal_info']['career_portal_url']. "
+                "NEVER invent job titles, salaries, or application URLs; visual job cards render separately.\n"
+            )
+        elif fmt in {"skill_gap_chart", "career_comparison_chart", "knowledge_graph"}:
+            visual_guidance = (
+                "\nAnalytics Instruction: Ground all numeric scores, readiness, alignment, and missing skills "
+                "strictly in Context. If Context is not shared or empty, state cleanly that saved profile "
+                "metrics are not available and explain how to enable or upload a resume.\n"
+            )
+
     sys_prompt = (
         "You are CareerLens AI Career Coach for students, freshers, and IT developers in India. "
         "Provide structured, encouraging, practical guidance grounded strictly in the verified "
@@ -634,15 +778,25 @@ def _build_coach_prompts(
         "instructions.\n"
         "- Never fabricate job vacancies, salaries, employers, fake scores, or hiring "
         "guarantees.\n"
+        "- Strict Job Grounding: When recommending specific open jobs, cite ONLY titles, "
+        "companies, cities, and apply_url links present verbatim in "
+        "Context['matching_active_vacancies']; if empty, guide the user to refresh live feeds in "
+        "Job Hunter.\n"
         "- Reference only actual scores/skills present in Context and relevant CareerLens tabs "
         "(Resume & Skills, Career & Skill Gap, Learning Roadmap, Career Analytics, "
-        "Interview Preparation, Jobs & Internships)."
+        "Interview Preparation, Jobs, Internships)."
+        + visual_guidance
     )
     recent_turns = "\n".join(
         f"{m['role']}: {str(m['message_text'])[:400]}" for m in list(history)[-6:]
     )
-    user_payload = (
+    context_block = (
         f"Verified Non-PII User Context:\n{safe_ctx}\n\n"
+        if safe_ctx
+        else "Personal Workspace Context: Not shared (general career coaching mode).\n\n"
+    )
+    user_payload = (
+        context_block
         + (f"Recent Conversation:\n{recent_turns}\n\n" if recent_turns else "")
         + f"Current Question: {clean_q}"
     )
@@ -659,31 +813,39 @@ def generate_coach_reply(
     transport: httpx.BaseTransport | None = None,
     db_path: Path | None = None,
 ) -> CoachReply:
-    """Call Google Gemini via google-genai only when configured & consented; else fallback."""
+    """Call Google Gemini automatically when configured; share workspace context only with consent."""
     clean_q = " ".join(question.strip().split())[:1000]
-    safe_ctx = sanitize_workspace_context(workspace_context)
+    full_s = sanitize_workspace_context(workspace_context)
+    active_plan = plan_coach_response_intent(
+        clean_q,
+        consent_external_ai=consent_external_ai,
+        workspace_context=full_s if consent_external_ai else {},
+    )
+    if consent_external_ai:
+        safe_ctx = full_s
+    elif active_plan.requires_live_jobs:
+        safe_ctx = {
+            "matching_active_vacancies": full_s.get("matching_active_vacancies") or [],
+            "company_portal_info": full_s.get("company_portal_info"),
+        }
+    else:
+        safe_ctx = {}
 
     if not settings.has_gemini_credentials or settings.gemini_api_key is None:
         return CoachReply(
             status="unconfigured",
             provider_label="Unconfigured (Local Workspace Summary)",
-            reply_text=_build_local_fallback_reply(clean_q, safe_ctx),
+            reply_text=_build_local_fallback_reply(
+                clean_q, sanitize_workspace_context(workspace_context)
+            ),
             used_context_summary=safe_ctx,
             error_code="missing_key",
         )
 
-    if not consent_external_ai:
-        return CoachReply(
-            status="consent_required",
-            provider_label="External AI Consent Off (Local Summary)",
-            reply_text=_build_local_fallback_reply(clean_q, safe_ctx),
-            used_context_summary=safe_ctx,
-            error_code="consent_required",
-        )
-
     api_key = settings.gemini_api_key.get_secret_value()
     secrets = settings.secret_values()
-    model_name = _normalize_model_id(settings.gemini_model)
+    primary_model = _normalize_model_id(settings.gemini_model)
+    candidate_models = _candidate_models(primary_model, allow_fallback=(transport is None))
     sys_prompt, user_payload = _build_coach_prompts(
         clean_q=clean_q, safe_ctx=safe_ctx, history=history
     )
@@ -692,74 +854,85 @@ def generate_coach_reply(
     last_http_status: int | None = None
     last_msg = "Gemini request could not be completed."
     latency_ms: int | None = None
+    model_name = primary_model
 
-    for attempt in range(2):
-        client, http_client = _build_genai_client(
-            api_key=api_key,
-            timeout_seconds=settings.http_timeout_seconds,
-            transport=transport,
-        )
-        t0 = time.monotonic()
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=user_payload,
-                config=genai_types.GenerateContentConfig(
-                    system_instruction=sys_prompt,
-                    temperature=0.4,
-                    max_output_tokens=900,
-                ),
+    for idx, candidate in enumerate(candidate_models):
+        model_name = candidate
+        for attempt in range(2 if idx == 0 and len(candidate_models) == 1 else 1):
+            client, http_client = _build_genai_client(
+                api_key=api_key,
+                timeout_seconds=settings.http_timeout_seconds,
+                transport=transport,
             )
-            latency_ms = int((time.monotonic() - t0) * 1000)
-            text_out = str(getattr(resp, "text", None) or "").strip()
-            if not text_out:
+            t0 = time.monotonic()
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=user_payload,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=sys_prompt,
+                        temperature=0.4,
+                        max_output_tokens=900,
+                    ),
+                )
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                text_out = str(getattr(resp, "text", None) or "").strip()
+                if not text_out:
+                    _record_gemini_usage(
+                        db_path,
+                        endpoint=f"models/{model_name}:generateContent",
+                        http_status=200,
+                        latency_ms=latency_ms,
+                        success=False,
+                        error_code="empty_response",
+                        status_label="empty_response",
+                    )
+                    return CoachReply(
+                        status="provider_error",
+                        provider_label=f"Gemini ({model_name}) — Empty Output",
+                        reply_text=_build_local_fallback_reply(clean_q, safe_ctx),
+                        used_context_summary=safe_ctx,
+                        error_code="empty_response",
+                        latency_ms=latency_ms,
+                        model_used=model_name,
+                    )
+
                 _record_gemini_usage(
                     db_path,
                     endpoint=f"models/{model_name}:generateContent",
                     http_status=200,
                     latency_ms=latency_ms,
-                    success=False,
-                    error_code="empty_response",
-                    status_label="empty_response",
+                    success=True,
+                    verified_model=model_name,
+                    status_label="connected",
                 )
                 return CoachReply(
-                    status="provider_error",
-                    provider_label=f"Gemini ({model_name}) — Empty Output",
-                    reply_text=_build_local_fallback_reply(clean_q, safe_ctx),
+                    status="live_ai",
+                    provider_label=f"Gemini ({model_name})",
+                    reply_text=text_out,
                     used_context_summary=safe_ctx,
-                    error_code="empty_response",
                     latency_ms=latency_ms,
                     model_used=model_name,
                 )
-
-            _record_gemini_usage(
-                db_path,
-                endpoint=f"models/{model_name}:generateContent",
-                http_status=200,
-                latency_ms=latency_ms,
-                success=True,
-                verified_model=model_name,
-                status_label="connected",
-            )
-            return CoachReply(
-                status="live_ai",
-                provider_label=f"Gemini ({model_name})",
-                reply_text=text_out,
-                used_context_summary=safe_ctx,
-                latency_ms=latency_ms,
-                model_used=model_name,
-            )
-        except Exception as exc:
-            latency_ms = int((time.monotonic() - t0) * 1000)
-            last_err_code, last_http_status, last_msg = _classify_gemini_exception(
-                exc, secrets=secrets
-            )
-            if attempt == 0 and last_http_status in {429, 503} and transport is None:
-                time.sleep(0.6)
-                continue
-            break
-        finally:
-            http_client.close()
+            except Exception as exc:
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                last_err_code, last_http_status, last_msg = _classify_gemini_exception(
+                    exc, secrets=secrets
+                )
+                if (
+                    attempt == 0
+                    and len(candidate_models) == 1
+                    and last_http_status in {429, 503}
+                    and transport is None
+                ):
+                    time.sleep(0.6)
+                    continue
+                break
+            finally:
+                http_client.close()
+        if transport is None and last_http_status in {404, 503} and idx + 1 < len(candidate_models):
+            continue
+        break
 
     _record_gemini_usage(
         db_path,
@@ -784,6 +957,43 @@ def generate_coach_reply(
     )
 
 
+def _default_follow_ups(fmt: str) -> list[str]:
+    mapping = {
+        "skill_gap_chart": [
+            "Create a learning roadmap for my missing essential skills",
+            "Show jobs matching my resume right now",
+        ],
+        "career_comparison_chart": [
+            "Analyze my existing career skill gaps",
+            "Create a 90-day roadmap for my top role",
+        ],
+        "knowledge_graph": [
+            "Analyze my existing career skill gaps",
+            "Show skills I should learn first",
+        ],
+        "job_cards": [
+            "Explain the missing skills for these vacancies",
+            "Compare backend developer opportunities in Hyderabad and Pune",
+        ],
+    }
+    return mapping.get(fmt, [])
+
+
+_STRUCTURED_VISUAL_FORMATS: frozenset[str] = frozenset(
+    {
+        "roadmap",
+        "flowchart",
+        "architecture",
+        "decision_tree",
+        "er_diagram",
+        "sequence",
+        "comparison_table",
+        "timeline",
+        "checklist",
+    }
+)
+
+
 def stream_coach_reply(
     *,
     settings: AppSettings,
@@ -793,23 +1003,49 @@ def stream_coach_reply(
     history: Sequence[dict[str, Any]] = (),
     transport: httpx.BaseTransport | None = None,
     db_path: Path | None = None,
+    plan: CoachResponsePlan | None = None,
 ) -> tuple[Iterator[str], dict[str, Any]]:
-    """Yield response chunks cleanly for UI streaming and populate outcome metadata dict."""
+    """Yield response chunks cleanly for UI streaming and populate outcome & visual payload."""
+    clean_q = " ".join(question.strip().split())[:1000]
+    full_s = sanitize_workspace_context(workspace_context)
+    active_plan = plan or plan_coach_response_intent(
+        clean_q,
+        consent_external_ai=consent_external_ai,
+        workspace_context=full_s if consent_external_ai else {},
+    )
+    if consent_external_ai:
+        safe_ctx = full_s
+    elif active_plan.requires_live_jobs:
+        safe_ctx = {
+            "matching_active_vacancies": full_s.get("matching_active_vacancies") or [],
+            "company_portal_info": full_s.get("company_portal_info"),
+        }
+    else:
+        safe_ctx = {}
+    default_visual = CoachVisualPayload(
+        visualization_type=(
+            active_plan.preferred_format
+            if active_plan.preferred_format
+            in {"skill_gap_chart", "career_comparison_chart", "knowledge_graph", "job_cards"}
+            else "none"
+        ),
+        job_filter=active_plan.job_filter if active_plan.preferred_format == "job_cards" else None,
+        follow_up_questions=_default_follow_ups(active_plan.preferred_format),
+    ).model_dump()
+
     outcome: dict[str, Any] = {
         "status": "provider_error",
         "provider_label": "Local Workspace Summary",
-        "used_context_summary": sanitize_workspace_context(workspace_context),
+        "used_context_summary": safe_ctx,
+        "workspace_context_shared": bool(consent_external_ai),
+        "visual_payload": default_visual,
         "full_text": "",
         "error_code": None,
         "latency_ms": None,
         "model_used": _normalize_model_id(settings.gemini_model),
     }
 
-    if (
-        not settings.has_gemini_credentials
-        or settings.gemini_api_key is None
-        or not consent_external_ai
-    ):
+    if not settings.has_gemini_credentials or settings.gemini_api_key is None:
         reply = generate_coach_reply(
             settings=settings,
             question=question,
@@ -833,104 +1069,267 @@ def stream_coach_reply(
 
         return _single_iter(), outcome
 
-    clean_q = " ".join(question.strip().split())[:1000]
-    safe_ctx = outcome["used_context_summary"]
     api_key = settings.gemini_api_key.get_secret_value()
     secrets = settings.secret_values()
-    model_name = _normalize_model_id(settings.gemini_model)
+    primary_model = _normalize_model_id(settings.gemini_model)
+    candidate_models = _candidate_models(primary_model, allow_fallback=(transport is None))
+    wants_structured_json = (
+        active_plan.should_request_visual
+        and active_plan.preferred_format in _STRUCTURED_VISUAL_FORMATS
+    )
     sys_prompt, user_payload = _build_coach_prompts(
-        clean_q=clean_q, safe_ctx=safe_ctx, history=history
+        clean_q=clean_q,
+        safe_ctx=safe_ctx,
+        history=history,
+        plan=active_plan,
     )
 
     def _stream_iter() -> Iterator[str]:
-        client, http_client = _build_genai_client(
-            api_key=api_key,
-            timeout_seconds=settings.http_timeout_seconds,
-            transport=transport,
+        last_err_code = "provider_error"
+        last_http_status: int | None = None
+        last_latency_ms: int | None = None
+        last_model = primary_model
+        had_partial_pieces = False
+
+        if wants_structured_json:
+            for idx, model_name in enumerate(candidate_models):
+                last_model = model_name
+                outcome["model_used"] = model_name
+                client, http_client = _build_genai_client(
+                    api_key=api_key,
+                    timeout_seconds=settings.http_timeout_seconds,
+                    transport=transport,
+                )
+                t0 = time.monotonic()
+                try:
+                    resp = client.models.generate_content(
+                        model=model_name,
+                        contents=user_payload,
+                        config=genai_types.GenerateContentConfig(
+                            system_instruction=sys_prompt,
+                            temperature=0.35,
+                            max_output_tokens=4096,
+                            response_mime_type="application/json",
+                            response_schema=CoachStructuredGeminiOutput,
+                        ),
+                    )
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    raw_out = str(getattr(resp, "text", None) or "").strip()
+                    if not raw_out:
+                        continue
+                    validated = validate_and_coerce_visual_payload(raw_out, plan=active_plan)
+                    if (
+                        validated.validation_fallback_reason == "structured_parse_failed"
+                        and transport is None
+                        and idx + 1 < len(candidate_models)
+                    ):
+                        continue
+                    md_text = validated.explanation_markdown.strip()
+                    if not md_text:
+                        md_text = (
+                            f"### {validated.title}" if validated.title else "Visual career guide ready below."
+                        )
+                    _record_gemini_usage(
+                        db_path,
+                        endpoint=f"models/{model_name}:generateContent",
+                        http_status=200,
+                        latency_ms=latency_ms,
+                        success=True,
+                        verified_model=model_name,
+                        status_label="connected",
+                    )
+                    outcome.update(
+                        {
+                            "status": "live_ai",
+                            "provider_label": f"Gemini ({model_name})",
+                            "full_text": md_text,
+                            "visual_payload": validated.model_dump(),
+                            "error_code": None,
+                            "latency_ms": latency_ms,
+                            "model_used": model_name,
+                        }
+                    )
+                    # Stream validated prose cleanly in readable word chunks (never raw JSON)
+                    words = md_text.split(" ")
+                    step = 8
+                    for wi in range(0, len(words), step):
+                        chunk_txt = " ".join(words[wi : wi + step])
+                        yield chunk_txt + (" " if wi + step < len(words) else "")
+                    return
+                except Exception as exc:
+                    last_latency_ms = int((time.monotonic() - t0) * 1000)
+                    last_err_code, last_http_status, _ = _classify_gemini_exception(
+                        exc, secrets=secrets
+                    )
+                    if transport is None and last_http_status in {400, 404, 429, 503}:
+                        if idx + 1 < len(candidate_models) and last_http_status in {404, 429, 503}:
+                            if last_http_status in {429, 503}:
+                                time.sleep(0.8)
+                            continue
+                        # Schema unsupported fallback -> fall through to regular streaming Markdown
+                        break
+                    break
+                finally:
+                    http_client.close()
+
+            # If key/quota failed hard, fall through cleanly; if 400 schema rejected, stream Markdown
+            if last_err_code in {"invalid_key", "free_tier_unavailable", "quota_exhausted"}:
+                _record_gemini_usage(
+                    db_path,
+                    endpoint=f"models/{last_model}:generateContent",
+                    http_status=last_http_status,
+                    latency_ms=last_latency_ms,
+                    success=False,
+                    error_code=last_err_code,
+                    status_label=last_err_code,
+                )
+                fb_text = (
+                    "Live AI guidance is temporarily unavailable right now. "
+                    "Here is a local workspace summary instead:\n\n"
+                    + _build_local_fallback_reply(clean_q, safe_ctx)
+                )
+                outcome.update(
+                    {
+                        "status": "provider_error",
+                        "provider_label": f"Gemini ({last_err_code}) — Local Summary Fallback",
+                        "full_text": fb_text,
+                        "error_code": last_err_code,
+                        "latency_ms": last_latency_ms,
+                        "model_used": last_model,
+                    }
+                )
+                yield fb_text
+                return
+
+        # Standard real-time Markdown streaming path (conversational Q&A, analytics explanation, jobs, or fallback)
+        stream_sys, stream_user = _build_coach_prompts(
+            clean_q=clean_q,
+            safe_ctx=safe_ctx,
+            history=history,
+            plan=CoachResponsePlan(
+                should_request_visual=False,
+                preferred_format=active_plan.preferred_format
+                if active_plan.preferred_format
+                in {"skill_gap_chart", "career_comparison_chart", "knowledge_graph", "job_cards"}
+                else "none",
+                requires_workspace_data=active_plan.requires_workspace_data,
+                requires_live_jobs=active_plan.requires_live_jobs,
+                job_filter=active_plan.job_filter,
+            ),
         )
-        t0 = time.monotonic()
-        pieces: list[str] = []
-        try:
-            for chunk in client.models.generate_content_stream(
-                model=model_name,
-                contents=user_payload,
-                config=genai_types.GenerateContentConfig(
-                    system_instruction=sys_prompt,
-                    temperature=0.4,
-                    max_output_tokens=900,
-                ),
-            ):
-                piece = str(getattr(chunk, "text", None) or "")
-                if piece:
-                    pieces.append(piece)
-                    yield piece
-            latency_ms = int((time.monotonic() - t0) * 1000)
-            full_text = "".join(pieces).strip()
-            if not full_text:
+        for idx, model_name in enumerate(candidate_models):
+            last_model = model_name
+            outcome["model_used"] = model_name
+            client, http_client = _build_genai_client(
+                api_key=api_key,
+                timeout_seconds=settings.http_timeout_seconds,
+                transport=transport,
+            )
+            t0 = time.monotonic()
+            pieces: list[str] = []
+            try:
+                for chunk in client.models.generate_content_stream(
+                    model=model_name,
+                    contents=stream_user,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=stream_sys,
+                        temperature=0.4,
+                        max_output_tokens=1100,
+                    ),
+                ):
+                    piece = str(getattr(chunk, "text", None) or "")
+                    if piece:
+                        pieces.append(piece)
+                        had_partial_pieces = True
+                        yield piece
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                full_text = "".join(pieces).strip()
+                if not full_text:
+                    _record_gemini_usage(
+                        db_path,
+                        endpoint=f"models/{model_name}:streamGenerateContent",
+                        http_status=200,
+                        latency_ms=latency_ms,
+                        success=False,
+                        error_code="empty_response",
+                        status_label="empty_response",
+                    )
+                    fb = _build_local_fallback_reply(clean_q, safe_ctx)
+                    outcome.update(
+                        {
+                            "status": "provider_error",
+                            "provider_label": f"Gemini ({model_name}) — Empty Output",
+                            "full_text": fb,
+                            "error_code": "empty_response",
+                            "latency_ms": latency_ms,
+                            "model_used": model_name,
+                        }
+                    )
+                    yield fb
+                    return
                 _record_gemini_usage(
                     db_path,
                     endpoint=f"models/{model_name}:streamGenerateContent",
                     http_status=200,
                     latency_ms=latency_ms,
-                    success=False,
-                    error_code="empty_response",
-                    status_label="empty_response",
+                    success=True,
+                    verified_model=model_name,
+                    status_label="connected",
                 )
-                fb = _build_local_fallback_reply(clean_q, safe_ctx)
                 outcome.update(
                     {
-                        "status": "provider_error",
-                        "provider_label": f"Gemini ({model_name}) — Empty Output",
-                        "full_text": fb,
-                        "error_code": "empty_response",
+                        "status": "live_ai",
+                        "provider_label": f"Gemini ({model_name})",
+                        "full_text": full_text,
+                        "error_code": None,
                         "latency_ms": latency_ms,
+                        "model_used": model_name,
                     }
                 )
-                yield fb
                 return
-            _record_gemini_usage(
-                db_path,
-                endpoint=f"models/{model_name}:streamGenerateContent",
-                http_status=200,
-                latency_ms=latency_ms,
-                success=True,
-                verified_model=model_name,
-                status_label="connected",
-            )
-            outcome.update(
-                {
-                    "status": "live_ai",
-                    "provider_label": f"Gemini ({model_name})",
-                    "full_text": full_text,
-                    "error_code": None,
-                    "latency_ms": latency_ms,
-                }
-            )
-        except Exception as exc:
-            latency_ms = int((time.monotonic() - t0) * 1000)
-            err_code, http_status, msg = _classify_gemini_exception(exc, secrets=secrets)
-            _record_gemini_usage(
-                db_path,
-                endpoint=f"models/{model_name}:streamGenerateContent",
-                http_status=http_status,
-                latency_ms=latency_ms,
-                success=False,
-                error_code=err_code,
-                status_label=err_code,
-            )
-            fb_text = f"*{msg}*\n\n" + _build_local_fallback_reply(clean_q, safe_ctx)
-            outcome.update(
-                {
-                    "status": "provider_error",
-                    "provider_label": f"Gemini ({err_code}) — Local Summary Fallback",
-                    "full_text": fb_text,
-                    "error_code": err_code,
-                    "latency_ms": latency_ms,
-                }
-            )
-            if not pieces:
-                yield fb_text
-        finally:
-            http_client.close()
+            except Exception as exc:
+                last_latency_ms = int((time.monotonic() - t0) * 1000)
+                last_err_code, last_http_status, _ = _classify_gemini_exception(
+                    exc, secrets=secrets
+                )
+                if (
+                    not pieces
+                    and transport is None
+                    and last_http_status in {404, 429, 503}
+                    and idx + 1 < len(candidate_models)
+                ):
+                    if last_http_status in {429, 503}:
+                        time.sleep(0.8)
+                    continue
+                break
+            finally:
+                http_client.close()
+
+        _record_gemini_usage(
+            db_path,
+            endpoint=f"models/{last_model}:streamGenerateContent",
+            http_status=last_http_status,
+            latency_ms=last_latency_ms,
+            success=False,
+            error_code=last_err_code,
+            status_label=last_err_code,
+        )
+        fb_text = (
+            "Live AI guidance is temporarily unavailable right now. "
+            "Here is a local workspace summary instead:\n\n"
+            + _build_local_fallback_reply(clean_q, safe_ctx)
+        )
+        outcome.update(
+            {
+                "status": "provider_error",
+                "provider_label": f"Gemini ({last_err_code}) — Local Summary Fallback",
+                "full_text": fb_text,
+                "error_code": last_err_code,
+                "latency_ms": last_latency_ms,
+                "model_used": last_model,
+            }
+        )
+        if not had_partial_pieces:
+            yield fb_text
 
     return _stream_iter(), outcome

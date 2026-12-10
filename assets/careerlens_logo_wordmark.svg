@@ -1,13 +1,37 @@
-<svg width="210" height="38" viewBox="0 0 210 38" fill="none" xmlns="http://www.w3.org/2000/svg">
+<svg width="212" height="42" viewBox="0 0 212 42" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="clwGrad" x1="2" y1="3" x2="32" y2="33" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#9B6BFF"/>
-      <stop offset="0.55" stop-color="#7C3AED"/>
-      <stop offset="1" stop-color="#4F25CD"/>
+    <linearGradient id="clwLow" x1="36" y1="86" x2="95" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4B20C4"/>
+      <stop offset="0.45" stop-color="#7636F2"/>
+      <stop offset="100%" stop-color="#A16EFF"/>
     </linearGradient>
+    <linearGradient id="clwTop" x1="20" y1="18" x2="66" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A362FF"/>
+      <stop offset="0.55" stop-color="#7130F0"/>
+      <stop offset="100%" stop-color="#3C13AA"/>
+    </linearGradient>
+    <linearGradient id="clwArr" x1="72" y1="43" x2="103" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6A2CE8"/>
+      <stop offset="100%" stop-color="#4819B8"/>
+    </linearGradient>
+    <linearGradient id="clwAi" x1="154" y1="10" x2="184" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#5B21B6"/>
+    </linearGradient>
+    <clipPath id="clwClip">
+      <path d="M90.8 32.8C83.5 23.1 72 17 59 17C36.9 17 19 34.9 19 57C19 79.1 36.9 97 59 97C71.5 97 82.8 91.2 90.2 82.1C91.7 80.2 91.4 77.5 89.6 75.9L83.2 70.3C81.5 68.8 78.9 69.1 77.4 70.8C72.9 75.8 66.3 79 59 79C46.8 79 37 69.2 37 57C37 44.8 46.8 35 59 35C66.6 35 73.3 38.4 77.7 43.7C79.3 45.6 82.1 45.8 84 44.1L90.2 38.6C92.1 37 92.3 34.7 90.8 32.8Z"/>
+    </clipPath>
   </defs>
-  <path d="M25.6 25.1C23.6 28.6 19.7 31 15.3 31C8.8 31 3.5 25.7 3.5 19.2C3.5 12.7 8.8 7.4 15.3 7.4C17.9 7.4 20.3 8.2 22.3 9.7C19.4 9.1 16.3 9.9 13.9 11.9C10.3 15 9.8 20.4 12.9 24C15.9 27.6 21.3 28.1 24.9 25C25.2 25 25.4 25 25.6 25.1Z" fill="url(#clwGrad)"/>
-  <path d="M26.5 6L28 10.4L32.4 11.9L28 13.4L26.5 17.8L25 13.4L20.6 11.9L25 10.4L26.5 6Z" fill="url(#clwGrad)"/>
-  <text x="41" y="25.5" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="19" font-weight="800" fill="#17143D" letter-spacing="-0.4">CareerLens</text>
-  <text x="150" y="25.5" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="19" font-weight="800" fill="#7C3AED">AI</text>
+  <g transform="translate(0, 2) scale(0.32)">
+    <g clip-path="url(#clwClip)">
+      <rect x="16" y="14" width="80" height="86" fill="url(#clwLow)"/>
+      <path d="M16 14H94V50H46C34 50 32 66 44 80C52 89 62 94.5 76 99H16V14Z" fill="url(#clwTop)"/>
+    </g>
+    <path
+      d="M76.5 47.4L99.4 41.4C102.4 40.6 105.1 43.3 104.2 46.3L97.3 68.9C96.3 71.9 92.3 72.5 90.7 69.7L85.7 61C85 59.8 84 58.8 82.8 58.1L75.7 54.1C72.9 52.5 73.5 48.2 76.5 47.4Z"
+      fill="url(#clwArr)"
+    />
+  </g>
+  <text x="41" y="28" font-family="Plus Jakarta Sans, Inter, Segoe UI, system-ui, sans-serif" font-size="20.5" font-weight="800" fill="#100F3D" letter-spacing="-0.5">CareerLens</text>
+  <text x="155" y="28" font-family="Plus Jakarta Sans, Inter, Segoe UI, system-ui, sans-serif" font-size="20.5" font-weight="800" fill="url(#clwAi)">AI</text>
 </svg>

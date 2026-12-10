@@ -21,16 +21,18 @@
     const args = ev.data.args || {};
     const connected = Boolean(args.gemini_connected);
     const thinking = Boolean(args.is_thinking);
-    const label = String(args.status_label || (connected ? "Gemini Connected" : "Local Summary Mode"));
+    const offlineNotice = String(args.offline_label || "").trim();
     const hint = String(args.context_hint || "");
 
     if (hero) {
       hero.classList.toggle("is-thinking", thinking);
     }
     if (statusPill && statusLabel) {
-      statusPill.classList.toggle("is-connected", connected);
-      statusPill.classList.toggle("is-offline", !connected);
-      statusLabel.textContent = thinking ? "Thinking..." : label;
+      const showPill = thinking || (!connected && Boolean(offlineNotice));
+      statusPill.hidden = !showPill;
+      statusPill.classList.remove("is-connected");
+      statusPill.classList.toggle("is-offline", showPill);
+      statusLabel.textContent = thinking ? "Thinking..." : offlineNotice;
     }
     if (contextLine) {
       contextLine.textContent = hint;

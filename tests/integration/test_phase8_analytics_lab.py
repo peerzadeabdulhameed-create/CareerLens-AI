@@ -354,7 +354,7 @@ def test_analytics_lab_5tabs_filters_and_user_isolation_apptest(
     monkeypatch.setenv("CAREERLENS_UPLOADS_DIR", str(uploads))
     monkeypatch.setenv("CAREERLENS_ENV", "testing")
 
-    # 1. User A (with resume + 5 tabs + filters + 3D toggle)
+    # 1. User A (with resume, KPI summary cards, 5 analytics graphs & target role filter)
     at_a = AppTest.from_string(
         f"""
 import sys
@@ -369,18 +369,20 @@ render_analytics_page()
     at_a.session_state["careerlens_session_portal"] = "user"
     at_a.run()
     assert not at_a.exception
-    assert [t.label for t in at_a.tabs] == [
-        "Career Overview",
-        "Skill Intelligence",
-        "Career Path Explorer",
-        "Learning Progress",
-        "Market Intelligence",
-    ]
-    at_a.selectbox(key="cl_analytics_hm_cat").set_value("Databases & SQL")
-    at_a.checkbox(key="cl_analytics_show_3d").set_value(True).run()
-    assert not at_a.exception
+    a_markdown = "\n".join(m.value for m in at_a.markdown)
+    assert "Career Analytics" in a_markdown
+    assert "Career Readiness" in a_markdown
+    assert "Identified Skills" in a_markdown
+    assert "Best Career Match" in a_markdown
+    assert "Export Chart CSV" not in a_markdown
+    assert len(at_a.get("plotly_chart")) >= 2
 
-    # 2. User B (new user with zero resumes) never sees User A's resume
+    target_sel = at_a.selectbox(key="cl_analytics_target_role")
+    if len(target_sel.options) > 1:
+        target_sel.set_value(target_sel.options[-1]).run()
+        assert not at_a.exception
+
+    # 2. User B (new user with zero resumes) sees clean onboarding state & never User A's resume
     at_b = AppTest.from_string(
         f"""
 import sys
@@ -395,8 +397,8 @@ render_analytics_page()
     at_b.session_state["careerlens_session_portal"] = "user"
     at_b.run()
     assert not at_b.exception
-    b_txt = "\n".join(m.value for m in at_b.info)
-    assert "Upload and analyze a selectable-text resume" in b_txt
+    b_txt = "\n".join(m.value for m in at_b.markdown)
+    assert "Upload your resume to unlock Top 5 career matches" in b_txt
     assert "alpha_secret_cv.txt" not in str([s.options for s in at_b.selectbox])
 
     # Keep JobSearchManager & list_active_occupations smoke clean

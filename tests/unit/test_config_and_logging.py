@@ -198,7 +198,7 @@ def test_redact_sensitive_text_patterns() -> None:
 
 def test_mask_email_behavior() -> None:
     """Emails are masked safely and malformed emails do not crash."""
-    assert mask_email("muaaz@example.com") == "m***z@example.com"
+    assert mask_email("student@example.com") == "s***t@example.com"
     assert mask_email("a@example.com") == "*@example.com"
     assert mask_email(None) == "[invalid-email]"
     assert mask_email("not-an-email") == "[invalid-email]"

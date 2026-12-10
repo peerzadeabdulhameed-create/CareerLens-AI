@@ -140,13 +140,16 @@ def test_analytics_explorer_docs_and_privacy_deletion(
     """Verify Analytics charts, Data Explorer, Docs, Privacy prefs & account deletion."""
     db_path, std_user, admin_user = _setup_env(tmp_path, monkeypatch)
 
-    # 1. Analytics renders cleanly without predicting fake salaries
+    # 1. Analytics renders cleanly without fabricated metrics or unnecessary clutter
     at_an = _run_view(
         "from views.analytics_view import render_analytics_page; render_analytics_page()",
         std_user.id,
     )
     assert len(at_an.exception) == 0
-    assert "Salary distribution chart suppressed" in _text(at_an)
+    an_txt = _text(at_an)
+    assert "Career Analytics" in an_txt
+    assert "How Your Career Match Works" in an_txt
+    assert "Export Chart CSV" not in an_txt
 
     # 2. Data Explorer clearly separates Reference Taxonomy from job listings
     at_exp = _run_view(

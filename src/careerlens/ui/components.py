@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import base64
 import html
-from collections.abc import Sequence
+import json
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from careerlens.providers.base import NormalizedVacancy, is_valid_http_url
+from careerlens.providers.companies import build_company_logo_badge
 
 _ALLOWED_TONES: frozenset[str] = frozenset({"default", "cyan", "emerald", "amber"})
 
@@ -102,6 +106,7 @@ def inject_unauthenticated_viewport_css() -> None:
         [data-testid="stToolbar"],
         [data-testid="stDecoration"],
         [data-testid="stStatusWidget"],
+        [data-testid="stSkeleton"],
         #MainMenu,
         footer,
         header[data-testid="stHeader"] {
@@ -287,6 +292,18 @@ def build_recommendation_card_html(rec: dict[str, Any], rank: int) -> str:
     """Render an explainable occupation recommendation card with strict non-hiring framing."""
     title = esc(rec.get("occupation_title") or "IT Role")
     category = esc(rec.get("category_name") or "Software Development")
+    domain = esc(rec.get("career_domain") or "")
+    role_origin = str(rec.get("role_origin") or "official_occupation")
+    origin_label = (
+        "CareerLens Specialization"
+        if role_origin == "careerlens_specialization"
+        else "Official Occupation"
+    )
+    origin_cls = (
+        "cl-badge-indigo"
+        if role_origin == "careerlens_specialization"
+        else "cl-badge-ref"
+    )
     score = float(rec.get("overall_match_score") or 0.0)
     ess_cov = float(rec.get("essential_coverage") or 0.0) * 100.0
     opt_cov = float(rec.get("optional_coverage") or 0.0) * 100.0
@@ -304,6 +321,12 @@ def build_recommendation_card_html(rec: dict[str, Any], rank: int) -> str:
     else:
         gap_text = "No missing essential skills detected for this target profile."
 
+    domain_badge = (
+        f'<span class="cl-badge cl-badge-ref">{domain}</span> '
+        if domain and domain != category
+        else ""
+    )
+
     return (
         '<article class="cl-card">'
         '<div class="cl-card-header">'
@@ -311,6 +334,8 @@ def build_recommendation_card_html(rec: dict[str, Any], rank: int) -> str:
         f'<span class="cl-score-pill">{score:.1f}% Alignment</span>'
         "</div>"
         f'<span class="cl-badge cl-badge-cyan">{category}</span> '
+        f"{domain_badge}"
+        f'<span class="cl-badge {origin_cls}">{origin_label}</span> '
         f'<span class="cl-badge cl-badge-ref">{len(matched)} matched skills</span>'
         '<div class="cl-subscore-row">'
         f"<span>Essential Coverage: <strong>{ess_cov:.0f}%</strong></span>"
@@ -324,6 +349,72 @@ def build_recommendation_card_html(rec: dict[str, Any], rank: int) -> str:
         "</div>"
         "</article>"
     )
+
+
+def format_internship_compensation_badge(vacancy: NormalizedVacancy) -> tuple[str, str]:
+    """Return `(label, badge_css_class)` summarizing stipend status without fabricated values."""
+    status = getattr(vacancy, "compensation_status", "not_disclosed") or "not_disclosed"
+    monthly_inr = getattr(vacancy, "stipend_monthly_inr", None)
+    comp_raw = str(getattr(vacancy, "compensation_raw_text", "") or "").strip()
+    if status == "confirmed_paid":
+        if monthly_inr and monthly_inr > 0:
+            return f"Paid · INR {monthly_inr:,.0f}/mo", "cl-badge-emerald"
+        if comp_raw:
+            return f"Paid · {comp_raw[:42]}", "cl-badge-emerald"
+        return "Confirmed Paid Stipend", "cl-badge-emerald"
+    if status == "paid_undisclosed":
+        return "Paid Stipend (Undisclosed)", "cl-badge-emerald"
+    if status == "performance_based":
+        return "Performance-Based Stipend", "cl-badge-amber"
+    if status == "unpaid":
+        return "Unpaid Internship", "cl-badge-ref"
+    if status == "fee_required":
+        return "Fee / Deposit Flagged", "cl-badge-amber"
+    return "Stipend Not Disclosed", "cl-badge-ref"
+
+
+def _build_internship_badges_html(vacancy: NormalizedVacancy) -> str:
+    """Render stipend, batch/degree eligibility, duration, deadline, and safety verification chips."""
+    is_intern = (
+        getattr(vacancy, "employment_type", "") == "internship"
+        or getattr(vacancy, "experience_tier", "") == "internship"
+        or (getattr(vacancy, "compensation_status", "not_disclosed") != "not_disclosed")
+    )
+    parts: list[str] = []
+    if is_intern:
+        comp_lbl, comp_cls = format_internship_compensation_badge(vacancy)
+        parts.append(f'<span class="cl-badge {comp_cls}">{esc(comp_lbl)}</span>')
+
+        grad_years = getattr(vacancy, "eligible_grad_years", ()) or ()
+        if grad_years:
+            yrs = "/".join(str(y) for y in grad_years[:4])
+            parts.append(f'<span class="cl-badge cl-badge-indigo">Batch {esc(yrs)}</span>')
+        degs = getattr(vacancy, "eligible_degrees", ()) or ()
+        if degs:
+            parts.append(f'<span class="cl-badge cl-badge-ref">{esc(", ".join(degs[:3]))}</span>')
+        min_cgpa = getattr(vacancy, "min_cgpa", None)
+        if min_cgpa is not None:
+            parts.append(f'<span class="cl-badge cl-badge-ref">CGPA &ge; {min_cgpa:.1f}</span>')
+        duration_text = getattr(vacancy, "duration_text", None)
+        if duration_text:
+            parts.append(f'<span class="cl-badge cl-badge-ref">{esc(duration_text)}</span>')
+        deadline = getattr(vacancy, "application_deadline", None)
+        if deadline:
+            parts.append(f'<span class="cl-badge cl-badge-ref">Apply by {esc(str(deadline)[:10])}</span>')
+
+        safety = getattr(vacancy, "safety_status", "no_fee_unverified_portal")
+        fee_st = getattr(vacancy, "fee_status", "unknown")
+        if safety == "verified_official":
+            parts.append('<span class="cl-badge cl-badge-emerald">Verified Official Source</span>')
+        elif safety == "no_fee_unverified_portal":
+            lbl = "Portal Listed · No Fee Reported" if fee_st == "confirmed_no_fee" else "Official/Portal · Fee Unknown"
+            parts.append(f'<span class="cl-badge cl-badge-cyan">{esc(lbl)}</span>')
+        elif safety in {"pending_admin_review", "blocked_fee_required"}:
+            parts.append('<span class="cl-badge cl-badge-amber">Flagged for Safety Review</span>')
+
+    if not parts:
+        return ""
+    return '<div style="display:flex;flex-wrap:wrap;gap:0.35rem;margin:0.35rem 0;">' + "".join(parts) + "</div>"
 
 
 def format_verified_salary(vacancy: NormalizedVacancy) -> str:
@@ -348,64 +439,130 @@ def build_vacancy_card_html(
     matched_skills: Sequence[str] = (),
     missing_skills: Sequence[str] = (),
     freshness_label: str | None = None,
+    match_score: float | None = None,
+    eligibility_status: str | None = None,
 ) -> str:
-    """Render an external job vacancy card with provenance, skill overlap, and salary gate."""
+    """Render an external job vacancy card with provenance, skill match, eligibility & apply links."""
     city_label = vacancy.city or vacancy.location_raw or "India"
-    remote_badge = (
-        '<span class="cl-badge cl-badge-emerald">Remote</span>'
-        if vacancy.is_remote
-        else '<span class="cl-badge cl-badge-ref">On-site / Hybrid</span>'
+    work_mode_disp = (
+        "Remote"
+        if vacancy.is_remote or vacancy.work_mode == "remote"
+        else ("Hybrid" if vacancy.work_mode == "hybrid" else ("On-site" if vacancy.work_mode == "onsite" else "On-site / Hybrid"))
     )
+    remote_cls = "cl-badge-emerald" if work_mode_disp == "Remote" else "cl-badge-ref"
+    remote_badge = f'<span class="cl-badge {remote_cls}">{work_mode_disp}</span>'
+
     provider_badge = (
         f'<span class="cl-badge cl-badge-cyan">{esc(vacancy.provider_name.title())}</span>'
     )
-    geo_badge = (
-        '<span class="cl-badge cl-badge-amber">International Remote</span>'
-        if vacancy.provider_name == "remotive" and vacancy.country.lower() != "india"
-        else '<span class="cl-badge cl-badge-ref">India IT Listing</span>'
+    emp_badge = (
+        f' <span class="cl-badge cl-badge-indigo">{esc(vacancy.employment_type.title())}</span>'
+        if vacancy.employment_type and vacancy.employment_type != "unspecified"
+        else ""
     )
+    exp_label = ""
+    if vacancy.experience_tier and vacancy.experience_tier != "unspecified":
+        if not (
+            vacancy.experience_tier == "internship"
+            and vacancy.employment_type == "internship"
+        ):
+            exp_label = vacancy.experience_tier.title()
+            if vacancy.experience_min_years is not None:
+                exp_label += f" ({vacancy.experience_min_years:g}+ yrs)"
+    elif vacancy.experience_min_years is not None:
+        exp_label = f"{vacancy.experience_min_years:g}+ yrs exp"
+    exp_badge = f' <span class="cl-badge cl-badge-ref">{esc(exp_label)}</span>' if exp_label else ""
+
+    score_pill = (
+        f' <span class="cl-score-pill">{float(match_score):.1f}% Job Match</span>'
+        if match_score is not None
+        else ""
+    )
+    elig_badge = ""
+    if eligibility_status:
+        if eligibility_status == "Meets published requirements":
+            elig_cls = "cl-badge-emerald"
+        elif eligibility_status == "Some requirements missing":
+            elig_cls = "cl-badge-amber"
+        else:
+            elig_cls = "cl-badge-ref"
+        elig_badge = f' <span class="cl-badge {elig_cls}">{esc(eligibility_status)}</span>'
+
     freshness_badge = (
         f' <span class="cl-badge cl-badge-ref">{esc(freshness_label)}</span>'
         if freshness_label
         else ""
     )
+    internship_meta_html = _build_internship_badges_html(vacancy)
     salary_text = esc(format_verified_salary(vacancy))
-    snippet = esc((vacancy.description_snippet or "")[:220])
-    if len(vacancy.description_snippet or "") > 220:
+    posted_part = f" &middot; Posted: {esc(vacancy.posted_at[:10])}" if vacancy.posted_at else ""
+    snippet = esc((vacancy.description_snippet or "")[:240])
+    if len(vacancy.description_snippet or "") > 240:
         snippet += "..."
 
     overlap_html = ""
+    if vacancy.required_skills:
+        req_pills = " ".join(
+            f'<span class="cl-badge cl-badge-ref" style="margin-right:4px;">{esc(s)}</span>'
+            for s in list(vacancy.required_skills)[:6]
+        )
+        overlap_html += f'<div style="margin-top:0.45rem;">Required skills: {req_pills}</div>'
     if matched_skills:
         pills = " ".join(
             f'<span class="cl-badge cl-badge-emerald" style="margin-right:4px;">{esc(s)}</span>'
             for s in list(matched_skills)[:6]
         )
-        overlap_html = f'<div style="margin-top:0.45rem;">Your matched skills: {pills}</div>'
+        overlap_html += f'<div style="margin-top:0.35rem;">Your matched skills: {pills}</div>'
     if missing_skills:
         miss_pills = " ".join(
             f'<span class="cl-badge cl-badge-amber" style="margin-right:4px;">{esc(s)}</span>'
             for s in list(missing_skills)[:5]
         )
         overlap_html += (
-            f'<div style="margin-top:0.35rem;">Listing gaps to learn: {miss_pills}</div>'
+            f'<div style="margin-top:0.35rem;">Missing skills: {miss_pills}</div>'
         )
 
-    link_html = (
-        f'<a class="cl-vacancy-link" href="{esc(vacancy.redirect_url)}" '
-        'target="_blank" rel="noopener noreferrer">Open external listing &nearr;</a>'
-        if is_valid_http_url(vacancy.redirect_url)
+    apply_target = (
+        vacancy.apply_url
+        if is_valid_http_url(getattr(vacancy, "apply_url", ""))
+        else vacancy.redirect_url
+    )
+    apply_html = (
+        f'<a class="cl-vacancy-link" href="{esc(apply_target)}" '
+        'target="_blank" rel="noopener noreferrer"><strong>Apply Now &nearr;</strong></a>'
+        if is_valid_http_url(apply_target)
         else '<span class="cl-disclaimer">External link unavailable</span>'
     )
+    source_html = (
+        f' &middot; <a class="cl-vacancy-link" href="{esc(vacancy.redirect_url)}" '
+        'target="_blank" rel="noopener noreferrer">Original Posting</a>'
+        if is_valid_http_url(vacancy.redirect_url) and apply_target != vacancy.redirect_url
+        else ""
+    )
+    verified_note = (
+        f' &middot; Checked: {esc(vacancy.last_verified_at[:16].replace("T", " "))} UTC'
+        if vacancy.last_verified_at
+        else ""
+    )
 
+    logo_html = build_company_logo_badge(vacancy.company_name, size_px=48)
     return (
         '<article class="cl-vacancy-card">'
-        f'<div class="cl-card-header"><h4 class="cl-card-title">{esc(vacancy.title)}</h4>'
-        f"<div>{provider_badge} {geo_badge} {remote_badge}{freshness_badge}</div></div>"
-        f'<div class="cl-vacancy-meta">{esc(vacancy.company_name)} &middot; {esc(city_label)} '
-        f"&middot; {salary_text}</div>"
+        '<div class="cl-card-header">'
+        '<div style="display:flex;align-items:center;gap:0.75rem;min-width:0;flex:1 1 260px;">'
+        f"{logo_html}"
+        '<div style="min-width:0;">'
+        f'<h4 class="cl-card-title" style="margin:0;">{esc(vacancy.title)}</h4>'
+        f'<div class="cl-vacancy-meta" style="margin-top:0.15rem;">{esc(vacancy.company_name)} &middot; {esc(city_label)} '
+        f"&middot; {salary_text}{posted_part}</div>"
+        "</div></div>"
+        f"<div>{score_pill} {provider_badge} {remote_badge}{emp_badge}{exp_badge}{freshness_badge}</div></div>"
+        f"{internship_meta_html}"
+        f"{f'<div style=\"margin-bottom:0.35rem;\">{elig_badge}</div>' if elig_badge else ''}"
         f'<div class="cl-kpi-note">{snippet}</div>'
         f"{overlap_html}"
-        f'<div style="margin-top:0.5rem;">{link_html}</div>'
+        f'<div style="margin-top:0.5rem;">{apply_html}{source_html}'
+        f'<span class="cl-disclaimer">{verified_note}</span></div>'
         "</article>"
     )
 
@@ -450,21 +607,204 @@ def render_kpi_grid(cards: Sequence[KpiCardSpec]) -> None:
 
 
 def build_careerlens_logo_svg(size: int = 44) -> str:
-    """Return CareerLens AI crescent-and-star purple logo matching login branding."""
+    """Return reference-accurate CareerLens AI ribbon-C and growth-arrow SVG logo."""
+    px = int(size)
     return (
-        f'<svg width="{int(size)}" height="{int(size)}" viewBox="0 0 48 48" '
+        f'<svg width="{px}" height="{px}" viewBox="0 0 120 120" fill="none" '
         'role="img" aria-label="CareerLens AI logo" xmlns="http://www.w3.org/2000/svg">'
-        '<defs><linearGradient id="cl-logo-grad" x1="6" y1="6" x2="42" y2="42" '
-        'gradientUnits="userSpaceOnUse">'
-        '<stop stop-color="#9B6BFF"/><stop offset="0.55" stop-color="#6F42F6"/>'
-        '<stop offset="1" stop-color="#4C2DE0"/></linearGradient></defs>'
-        '<path d="M34.6 31.8C32 36.2 27.1 39.2 21.5 39.2C13.2 39.2 6.5 32.5 6.5 24.2'
-        "C6.5 15.9 13.2 9.2 21.5 9.2C24.8 9.2 27.9 10.3 30.4 12.1C26.7 11.4 22.8 12.3 "
-        "19.7 14.9C15.1 18.8 14.5 25.8 18.4 30.4C22.2 34.9 29.2 35.6 33.8 31.7"
-        'C34.1 31.7 34.4 31.7 34.6 31.8Z" fill="url(#cl-logo-grad)"/>'
-        '<path d="M35.5 7.5L37.4 13.1L43 15L37.4 16.9L35.5 22.5L33.6 16.9L28 15L33.6 13.1'
-        'L35.5 7.5Z" fill="url(#cl-logo-grad)"/>'
+        "<defs>"
+        '<linearGradient id="clMarkBase" x1="36" y1="86" x2="95" y2="82" gradientUnits="userSpaceOnUse">'
+        '<stop offset="0%" stop-color="#4B20C4"/><stop offset="0.45" stop-color="#7636F2"/>'
+        '<stop offset="100%" stop-color="#A16EFF"/></linearGradient>'
+        '<linearGradient id="clMarkFold" x1="20" y1="18" x2="66" y2="96" gradientUnits="userSpaceOnUse">'
+        '<stop offset="0%" stop-color="#A362FF"/><stop offset="0.55" stop-color="#7130F0"/>'
+        '<stop offset="100%" stop-color="#3C13AA"/></linearGradient>'
+        '<linearGradient id="clMarkArrow" x1="72" y1="43" x2="103" y2="62" gradientUnits="userSpaceOnUse">'
+        '<stop offset="0%" stop-color="#6A2CE8"/><stop offset="100%" stop-color="#4819B8"/>'
+        "</linearGradient>"
+        '<clipPath id="clMarkClip">'
+        '<path d="M90.8 32.8C83.5 23.1 72 17 59 17C36.9 17 19 34.9 19 57C19 79.1 36.9 97 59 97'
+        "C71.5 97 82.8 91.2 90.2 82.1C91.7 80.2 91.4 77.5 89.6 75.9L83.2 70.3"
+        "C81.5 68.8 78.9 69.1 77.4 70.8C72.9 75.8 66.3 79 59 79C46.8 79 37 69.2 37 57"
+        "C37 44.8 46.8 35 59 35C66.6 35 73.3 38.4 77.7 43.7C79.3 45.6 82.1 45.8 84 44.1"
+        'L90.2 38.6C92.1 37 92.3 34.7 90.8 32.8Z"/></clipPath></defs>'
+        '<g clip-path="url(#clMarkClip)">'
+        '<rect x="16" y="14" width="80" height="86" fill="url(#clMarkBase)"/>'
+        '<path d="M16 14H94V50H46C34 50 32 66 44 80C52 89 62 94.5 76 99H16V14Z" fill="url(#clMarkFold)"/>'
+        "</g>"
+        '<path d="M76.5 47.4L99.4 41.4C102.4 40.6 105.1 43.3 104.2 46.3L97.3 68.9'
+        "C96.3 71.9 92.3 72.5 90.7 69.7L85.7 61C85 59.8 84 58.8 82.8 58.1L75.7 54.1"
+        'C72.9 52.5 73.5 48.2 76.5 47.4Z" fill="url(#clMarkArrow)"/>'
         "</svg>"
+    )
+
+
+def build_inline_loader_html(label: str, *, compact: bool = False) -> str:
+    """Return a lightweight CareerLens-branded inline indeterminate loader pill."""
+    compact_cls = " cl-inline-loader--compact" if compact else ""
+    safe_label = esc(label)
+    return (
+        f'<div class="cl-inline-loader{compact_cls}" role="status" aria-live="polite">'
+        '<span class="cl-inline-loader-mark" aria-hidden="true">'
+        f"{build_careerlens_logo_svg(20 if compact else 24)}"
+        "</span>"
+        '<div class="cl-inline-loader-body">'
+        f'<span class="cl-inline-loader-text">{safe_label}</span>'
+        '<div class="cl-inline-loader-track"><div class="cl-inline-loader-bar"></div></div>'
+        "</div>"
+        "</div>"
+    )
+
+
+def build_wifi_loader_html(*, element_id: str | None = "wifi-loader") -> str:
+    """Return the exact Uiverse.io WiFi loader HTML markup.
+
+    From Uiverse.io by mobinkakei -
+    https://uiverse.io/mobinkakei/pink-deer-76
+    MIT License, Copyright (c) mobinkakei (Mobeen)
+    """
+    id_attr = f' id="{esc(element_id)}"' if element_id else ""
+    return (
+        f'<div{id_attr} class="cl-wifi-loader">'
+        '<svg class="circle-outer" viewBox="0 0 86 86" aria-hidden="true">'
+        '<circle class="back" cx="43" cy="43" r="40"></circle>'
+        '<circle class="front" cx="43" cy="43" r="40"></circle>'
+        '<circle class="new" cx="43" cy="43" r="40"></circle>'
+        "</svg>"
+        '<svg class="circle-middle" viewBox="0 0 60 60" aria-hidden="true">'
+        '<circle class="back" cx="30" cy="30" r="27"></circle>'
+        '<circle class="front" cx="30" cy="30" r="27"></circle>'
+        "</svg>"
+        '<svg class="circle-inner" viewBox="0 0 34 34" aria-hidden="true">'
+        '<circle class="back" cx="17" cy="17" r="14"></circle>'
+        '<circle class="front" cx="17" cy="17" r="14"></circle>'
+        "</svg>"
+        '<div class="text" data-text="Searching"></div>'
+        "</div>"
+    )
+
+
+def build_wifi_loader_overlay_html(
+    *,
+    overlay_id: str | None = None,
+    server_managed: bool = False,
+    fade_once: bool = False,
+    hidden: bool = False,
+    loader_id: str | None = "wifi-loader",
+) -> str:
+    """Wrap the WiFi loader in a viewport-centered translucent full-screen overlay."""
+    classes = ["cl-wifi-overlay"]
+    if server_managed:
+        classes.append("cl-wifi-server-overlay")
+    if fade_once:
+        classes.append("cl-wifi-boot-once")
+    id_attr = f' id="{esc(overlay_id)}"' if overlay_id else ""
+    hidden_attr = " hidden" if hidden else ""
+    aria_hidden = ' aria-hidden="true"' if fade_once or hidden else ""
+    return (
+        f'<div{id_attr} class="{" ".join(classes)}" role="status" '
+        f'aria-live="polite" aria-label="Searching"{aria_hidden}{hidden_attr}>'
+        f"{build_wifi_loader_html(element_id=loader_id)}"
+        "</div>"
+    )
+
+
+@contextmanager
+def wifi_loading_overlay() -> Iterator[None]:
+    """Render the centered WiFi overlay during async work and always clear on exit/error."""
+    holder = st.empty()
+    holder.markdown(
+        build_wifi_loader_overlay_html(server_managed=True, loader_id=None),
+        unsafe_allow_html=True,
+    )
+    try:
+        yield
+    finally:
+        holder.empty()
+
+
+def render_dashboard_boot_splash() -> None:
+    """Render a one-time non-blocking WiFi loader crossfade for pre-authenticated entry."""
+    st.markdown(
+        build_wifi_loader_overlay_html(fade_once=True, loader_id=None),
+        unsafe_allow_html=True,
+    )
+
+
+def build_post_login_brand_reveal_html() -> str:
+    """Render Jitter-timed white abstract logo zoom + 'CareerLens AI' reveal on brand gradient."""
+    arc_d = (
+        "M86 20 H118 Q125 20 125 27 "
+        "A98 98 0 0 1 27 125 "
+        "Q20 125 20 118 V86 "
+        "Q20 79 27 79 "
+        "A52 52 0 0 0 79 27 "
+        "Q79 20 86 20 Z"
+    )
+    svg_logo = (
+        '<svg class="cl-pl-logo-svg" viewBox="0 0 200 200" fill="none" '
+        'xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+        f'<path d="{arc_d}" fill="#FFFFFF"/>'
+        f'<path d="{arc_d}" fill="#FFFFFF" transform="rotate(180 100 100)"/>'
+        "</svg>"
+    )
+    return (
+        '<div id="cl-post-login-brand-reveal" class="cl-post-login-reveal" '
+        'role="status" aria-live="polite" aria-label="CareerLens AI workspace opening">'
+        '<div class="cl-pl-bg-orb cl-pl-bg-orb-a" aria-hidden="true"></div>'
+        '<div class="cl-pl-bg-orb cl-pl-bg-orb-b" aria-hidden="true"></div>'
+        '<div class="cl-pl-stage">'
+        f'<div class="cl-pl-logo-wrap">{svg_logo}</div>'
+        '<div class="cl-pl-wordmark">CareerLens AI</div>'
+        "</div>"
+        "</div>"
+    )
+
+
+def render_post_login_brand_reveal() -> None:
+    """Mount full-viewport post-login brand reveal onto parent body transitioning to dashboard."""
+    reveal_json = json.dumps(build_post_login_brand_reveal_html()).replace("</", "<\\/")
+    components.html(
+        f"""
+        <script>
+        (function () {{
+          try {{
+            var pdoc = window.parent && window.parent.document;
+            if (!pdoc || !pdoc.body) return;
+            var prev = pdoc.getElementById("cl-post-login-brand-reveal");
+            if (prev) prev.remove();
+            var wifiOv = pdoc.getElementById("cl-global-wifi-overlay");
+            if (wifiOv) wifiOv.hidden = true;
+            pdoc.documentElement.removeAttribute("data-cl-loading");
+
+            var wrap = pdoc.createElement("div");
+            wrap.innerHTML = {reveal_json};
+            var el = wrap.firstElementChild;
+            if (!el) return;
+            pdoc.body.appendChild(el);
+
+            var cleanDone = false;
+            function cleanup() {{
+              if (cleanDone) return;
+              cleanDone = true;
+              if (el && el.parentNode) el.remove();
+            }}
+            el.addEventListener("animationend", function (ev) {{
+              if (ev.target === el) cleanup();
+            }});
+            var reduced = false;
+            try {{
+              reduced = Boolean(
+                window.parent.matchMedia &&
+                window.parent.matchMedia("(prefers-reduced-motion: reduce)").matches
+              );
+            }} catch (_m) {{}}
+            window.parent.setTimeout(cleanup, reduced ? 1050 : 3050);
+          }} catch (_err) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
     )
 
 

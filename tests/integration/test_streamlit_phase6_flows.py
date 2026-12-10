@@ -189,14 +189,16 @@ render_recommendations_page()
     assert len(at_rec.exception) == 0
     assert "Python Backend Developer" in _text(at_rec)
 
-    # 3. Job Hunter view: candidate skill overlap & live vs cached provenance labels
+    # 3. Job Hunter view: candidate skill overlap & cached repeat search
     prov_settings = load_settings(
         project_root=tmp_path,
         environ={"ADZUNA_APP_ID": "p6_id", "ADZUNA_APP_KEY": "p6_key"},
     )
+    adzuna_calls = {"count": 0}
 
     def _adzuna_handler(request: httpx.Request) -> httpx.Response:
         del request
+        adzuna_calls["count"] += 1
         return httpx.Response(
             200,
             json={
@@ -245,14 +247,21 @@ render_jobs_page()
     )
     at_jobs.session_state["careerlens_user_id"] = user.id
     at_jobs.run()
-    at_jobs.selectbox(key="cl_job_provider").set_value("adzuna")
-    [b for b in at_jobs.button if b.label == "Search Indian IT Jobs"][0].click().run()
+    assert len(at_jobs.exception) == 0
+    [b for b in at_jobs.button if b.label == "Search Jobs"][0].click().run()
     assert len(at_jobs.exception) == 0
     jobs_txt = _text(at_jobs)
-    assert "LIVE API RESPONSE" in jobs_txt
+    first_count = adzuna_calls["count"]
+    assert first_count >= 1
+    assert "Pune Cloud Tech" in jobs_txt
+    assert "Docker Developer" in jobs_txt
+    assert "Updated " in jobs_txt
+    assert "Last Checked:" in jobs_txt
+    assert "Required skills:" in jobs_txt
     assert "Your matched skills:" in jobs_txt
     assert "Python" in jobs_txt
 
-    # Repeat same search -> switches provenance clearly to CACHED REAL SNAPSHOT
-    [b for b in at_jobs.button if b.label == "Search Indian IT Jobs"][0].click().run()
-    assert "CACHED REAL SNAPSHOT" in _text(at_jobs)
+    # Repeat same search -> served from local cache without additional HTTP requests
+    [b for b in at_jobs.button if b.label == "Search Jobs"][0].click().run()
+    assert adzuna_calls["count"] == first_count
+    assert "Last Checked:" in _text(at_jobs)

@@ -150,6 +150,7 @@ def dispatch_auth_submission(
         state.pop(_AUTH_STATUS_KEY, None)
         state.pop(_MFA_CHALLENGE_KEY, None)
         state.pop(_AUTH_MODE_KEY, None)
+        state["_cl_post_login_reveal"] = True
         if session is None:
             sign_in_session(user, portal=target_portal)
             welcome_msg = (
@@ -231,6 +232,7 @@ def dispatch_auth_submission(
 
         state.pop(_AUTH_STATUS_KEY, None)
         state.pop(_AUTH_MODE_KEY, None)
+        state["_cl_post_login_reveal"] = True
         if session is None:
             sign_in_session(new_user, portal="user")
             set_flash_message(f"Welcome back, {new_user.full_name}. Your workspace is ready.")

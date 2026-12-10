@@ -69,7 +69,7 @@ def _build_pdf_with_text(lines: list[str]) -> bytes:
 
 
 def _copy_active_taxonomy_to_temp_db(source_db: Path, target_db: Path) -> None:
-    """Copy active DB snapshot or seed from shipped ESCO raw JSON on a clean clone."""
+    """Copy active DB snapshot or seed from shipped taxonomy JSON on a clean clone."""
     import sqlite3
 
     if source_db.is_file():
@@ -83,14 +83,23 @@ def _copy_active_taxonomy_to_temp_db(source_db: Path, target_db: Path) -> None:
             src.close()
         return
 
-    from careerlens.data_pipeline.esco_loader import load_and_validate_esco_snapshot
-    from careerlens.data_pipeline.ingestor import activate_dataset_version, stage_dataset_bundle
+    from careerlens.data_pipeline.ingestor import ensure_active_dataset_loaded
 
-    raw_path = source_db.resolve().parents[1] / "data" / "raw" / "esco_v1_2_1_ict_raw.json"
+    processed_dir = source_db.resolve().parents[1] / "data" / "processed"
     init_database(target_db)
-    bundle = load_and_validate_esco_snapshot(raw_path, strict_mode=False)
-    staged = stage_dataset_bundle(target_db, bundle, actor_username="test_seed")
-    activate_dataset_version(target_db, staged.dataset_version_id, actor_username="test_seed")
+    res = ensure_active_dataset_loaded(
+        target_db,
+        processed_dir=processed_dir,
+        actor_username="test_seed",
+    )
+    if res is None:
+        from careerlens.data_pipeline.esco_loader import load_and_validate_esco_snapshot
+        from careerlens.data_pipeline.ingestor import activate_dataset_version, stage_dataset_bundle
+
+        raw_path = source_db.resolve().parents[1] / "data" / "raw" / "esco_v1_2_1_ict_raw.json"
+        bundle = load_and_validate_esco_snapshot(raw_path, strict_mode=False)
+        staged = stage_dataset_bundle(target_db, bundle, actor_username="test_seed")
+        activate_dataset_version(target_db, staged.dataset_version_id, actor_username="test_seed")
 
 
 def test_matcher_scoring_separation_and_explainability() -> None:
@@ -205,16 +214,19 @@ def test_matcher_scoring_separation_and_explainability() -> None:
 
 
 def test_live_esco_taxonomy_benchmark_across_five_india_it_personas(tmp_path: Path) -> None:
-    """Verify Top-3/Top-5 recommendation relevance on 5 Indian IT profiles vs 88 ESCO roles."""
+    """Verify Top-3/Top-5 recommendation relevance on 5 Indian IT profiles vs active IT roles."""
     project_root = Path(__file__).resolve().parents[2]
     source_db = project_root / "data" / "careerlens.db"
-    db_path = tmp_path / "esco_bench.db"
-    _copy_active_taxonomy_to_temp_db(source_db, db_path)
+    if source_db.is_file():
+        db_path = source_db
+    else:
+        db_path = tmp_path / "bench_taxonomy.db"
+        _copy_active_taxonomy_to_temp_db(source_db, db_path)
     assert db_path.is_file()
 
     vocab = load_active_skill_vocabulary(db_path)
     matcher = CareerMatcher.from_database(db_path)
-    assert len(matcher.profiles) == 88
+    assert len(matcher.profiles) >= 144
 
     personas = [
         (

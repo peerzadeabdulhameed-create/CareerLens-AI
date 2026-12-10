@@ -271,15 +271,30 @@ def test_ai_coach_consent_fallback_mocked_gemini_and_tracking_isolation(tmp_path
     assert r_none.status == "unconfigured"
     assert "not ai-generated output" in r_none.reply_text.lower()
 
-    # 2. Key set but consent OFF -> refuses to send external request
+    # 2. Key set & workspace sharing OFF -> general Gemini chat works without sending workspace data
+    seen_bodies: list[str] = []
+
+    def _gem_general(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(request.content.decode("utf-8", errors="ignore"))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Start with Python fundamentals and clean SQL."}]}}]
+            },
+        )
+
     cfg_key = load_settings(project_root=tmp_path, environ={"GEMINI_API_KEY": "secret-gem-1234"})
     r_noconsent = generate_coach_reply(
         settings=cfg_key,
         question="What next?",
         consent_external_ai=False,
-        workspace_context={},
+        workspace_context={"top_role": "PRIVATE_ROLE_X", "extracted_skills": ["PRIVATE_SK_Y"]},
+        transport=httpx.MockTransport(_gem_general),
     )
-    assert r_noconsent.status == "consent_required"
+    assert r_noconsent.status == "live_ai"
+    assert r_noconsent.used_context_summary == {}
+    assert "PRIVATE_ROLE_X" not in seen_bodies[0]
+    assert "PRIVATE_SK_Y" not in seen_bodies[0]
 
     # 3. Consent ON + Mocked Gemini HTTP 200 & Error fallback (never leaks API key)
     def _gem_ok(request: httpx.Request) -> httpx.Response:

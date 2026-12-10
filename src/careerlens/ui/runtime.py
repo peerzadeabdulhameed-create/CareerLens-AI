@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -9,9 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from careerlens.config import AppSettings, load_settings
 from careerlens.constants import DEFAULT_SESSION_TIMEOUT_MINUTES
+from careerlens.data_pipeline.ingestor import ensure_active_dataset_loaded
 from careerlens.db.connection import get_connection
 from careerlens.db.repositories import (
     get_active_dataset_metadata,
@@ -32,7 +35,11 @@ from careerlens.security.auth import (
     require_role,
 )
 from careerlens.security.logging_utils import setup_logging
-from careerlens.ui.components import build_careerlens_logo_svg, esc
+from careerlens.ui.components import (
+    build_careerlens_logo_svg,
+    build_wifi_loader_overlay_html,
+    esc,
+)
 
 SESSION_USER_ID_KEY = "careerlens_user_id"
 SESSION_PORTAL_KEY = "careerlens_session_portal"
@@ -59,7 +66,7 @@ def _bootstrap_public_dataset_if_empty(settings: AppSettings) -> None:
     processed_path = settings.processed_data_dir / "india_it_taxonomy_v1.json"
     bundle = load_and_validate_esco_snapshot(
         raw_path,
-        processed_out_path=processed_path,
+        processed_out_path=None if processed_path.is_file() else processed_path,
         strict_mode=False,
     )
     staged = stage_dataset_bundle(settings.db_path, bundle, actor_username="system_bootstrap")
@@ -77,12 +84,19 @@ def _init_runtime_for_target(
     uploads_override: str,
     backups_override: str,
 ) -> AppSettings:
-    """Load settings, ensure directories/schema/dataset exist, and attach redacted logging."""
+    """Load settings, ensure directories/schema/dataset exist, and attach redacted file logging."""
     del db_override, env_override, uploads_override, backups_override
     settings = load_settings()
     settings.ensure_runtime_directories()
     init_database(settings.db_path)
-    _bootstrap_public_dataset_if_empty(settings)
+    if settings.env != "testing":
+        loaded = ensure_active_dataset_loaded(
+            settings.db_path,
+            processed_dir=settings.processed_data_dir,
+            backups_dir=settings.backups_dir,
+        )
+        if loaded is None:
+            _bootstrap_public_dataset_if_empty(settings)
     setup_logging(settings)
     return settings
 
@@ -458,3 +472,595 @@ def render_workspace_topbar(settings: AppSettings, user: AuthenticatedUser | Non
                     use_container_width=True,
                 ):
                     st.switch_page(pages["settings"])
+
+
+def clear_authenticated_motion_chrome() -> None:
+    """Ensure post-login FAB, WiFi overlay, and flags are absent on login/onboarding."""
+    components.html(
+        """
+        <script>
+        (function () {
+          try {
+            var pdoc = window.parent && window.parent.document;
+            if (!pdoc) return;
+            pdoc.documentElement.removeAttribute("data-cl-authed");
+            pdoc.documentElement.removeAttribute("data-cl-loading");
+            pdoc.documentElement.removeAttribute("data-cl-coach-busy");
+            var fab = pdoc.getElementById("cl-fab-root");
+            if (fab) fab.remove();
+            var wifi = pdoc.getElementById("cl-global-wifi-overlay");
+            if (wifi) wifi.remove();
+            var plReveal = pdoc.getElementById("cl-post-login-brand-reveal");
+            if (plReveal) plReveal.remove();
+            var liveTyping = pdoc.getElementById("cl-coach-live-typing");
+            if (liveTyping) liveTyping.remove();
+            if (pdoc._clWifiTimer) {
+              window.parent.clearTimeout(pdoc._clWifiTimer);
+              pdoc._clWifiTimer = null;
+            }
+            if (pdoc._clWifiWatchdog) {
+              window.parent.clearTimeout(pdoc._clWifiWatchdog);
+              pdoc._clWifiWatchdog = null;
+            }
+            if (pdoc._clCoachTimer) {
+              window.parent.clearTimeout(pdoc._clCoachTimer);
+              pdoc._clCoachTimer = null;
+            }
+            if (pdoc._clCoachWatchdog) {
+              window.parent.clearTimeout(pdoc._clCoachWatchdog);
+              pdoc._clCoachWatchdog = null;
+            }
+            if (pdoc._clFabObserver) {
+              pdoc._clFabObserver.disconnect();
+              pdoc._clFabObserver = null;
+            }
+          } catch (_err) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def mount_authenticated_motion_and_fab(user: AuthenticatedUser) -> None:
+    """Attach post-login Floating Menu and centered WiFi loader lifecycle controller."""
+    wifi_overlay_json = json.dumps(
+        build_wifi_loader_overlay_html(
+            overlay_id="cl-global-wifi-overlay",
+            hidden=True,
+            loader_id="wifi-loader",
+        )
+    ).replace("</", "<\\/")
+    if user.role == "admin":
+        actions = [
+            {"label": "Admin Dashboard", "path": "admin-dashboard", "icon": "shield"},
+            {"label": "Approval Queue", "path": "admin-approvals", "icon": "check"},
+            {"label": "Job Feeds & Cache", "path": "admin-job-feeds", "icon": "briefcase"},
+            {"label": "AI & System Monitor", "path": "admin-monitoring", "icon": "pulse"},
+        ]
+    else:
+        actions = [
+            {"label": "Jobs", "path": "job-search", "icon": "briefcase"},
+            {"label": "Internships", "path": "internship-finder", "icon": "grad"},
+            {"label": "Resume & Skills", "path": "resume-skills", "icon": "doc"},
+            {"label": "AI Career Coach", "path": "ai-coach", "icon": "spark"},
+            {"label": "Career Analytics", "path": "analytics", "icon": "chart"},
+        ]
+    actions_json = json.dumps(actions).replace("</", "<\\/")
+    svg_open = (
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round">'
+    )
+    icons_js = json.dumps(
+        {
+            "briefcase": (
+                svg_open
+                + '<rect x="2" y="7" width="20" height="14" rx="2"/>'
+                + '<path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/></svg>'
+            ),
+            "grad": (
+                svg_open
+                + '<path d="M22 10v6M2 10l10-5 10 5-10 5z"/>'
+                + '<path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>'
+            ),
+            "doc": (
+                svg_open
+                + '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>'
+                + '<polyline points="14 2 14 8 20 8"/></svg>'
+            ),
+            "spark": (
+                svg_open
+                + '<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9'
+                + 'a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3'
+                + 'L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>'
+            ),
+            "chart": (
+                svg_open
+                + '<line x1="18" y1="20" x2="18" y2="10"/>'
+                + '<line x1="12" y1="20" x2="12" y2="4"/>'
+                + '<line x1="6" y1="20" x2="6" y2="14"/></svg>'
+            ),
+            "shield": (
+                svg_open + '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>'
+            ),
+            "check": svg_open + '<polyline points="20 6 9 17 4 12"/></svg>',
+            "pulse": (
+                svg_open + '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>'
+            ),
+        }
+    ).replace("</", "<\\/")
+    plus_svg = (
+        '<svg class="cl-fab-plus" width="22" height="22" viewBox="0 0 24 24" '
+        'fill="none" stroke="currentColor" stroke-width="2.4" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<line x1="12" y1="5" x2="12" y2="19"/>'
+        '<line x1="5" y1="12" x2="19" y2="12"/></svg>'
+    )
+    components.html(
+        f"""
+        <script>
+        (function () {{
+          try {{
+            var pdoc = window.parent && window.parent.document;
+            if (!pdoc || !pdoc.body) return;
+            pdoc.documentElement.setAttribute("data-cl-authed", "true");
+
+            var ACTIONS = {actions_json};
+            var ICONS = {icons_js};
+            var WIFI_OVERLAY_HTML = {wifi_overlay_json};
+
+            function ensureWifiOverlay() {{
+              var existingWifi = pdoc.getElementById("cl-global-wifi-overlay");
+              if (existingWifi) return existingWifi;
+              var wrap = pdoc.createElement("div");
+              wrap.innerHTML = WIFI_OVERLAY_HTML;
+              var el = wrap.firstElementChild;
+              if (el) pdoc.body.appendChild(el);
+              return el;
+            }}
+
+            function isStreamlitBusy() {{
+              var appEl = pdoc.querySelector('[data-testid="stApp"]');
+              var rawState = appEl ? appEl.getAttribute("data-test-script-state") : "";
+              var scriptState = String(rawState || "");
+              if (scriptState === "running") return true;
+              if (pdoc.querySelector(".cl-wifi-server-overlay")) return true;
+              if (pdoc.querySelector('[data-testid="stStatusWidget"]')) return true;
+              return false;
+            }}
+
+            function hideWifiLoader() {{
+              var overlay = pdoc.getElementById("cl-global-wifi-overlay");
+              if (overlay) overlay.hidden = true;
+              pdoc.documentElement.removeAttribute("data-cl-loading");
+              pdoc._clWifiState = {{ active: false, startedAt: 0, sawRunning: false }};
+              if (pdoc._clWifiTimer) {{
+                window.parent.clearTimeout(pdoc._clWifiTimer);
+                pdoc._clWifiTimer = null;
+              }}
+              if (pdoc._clWifiWatchdog) {{
+                window.parent.clearTimeout(pdoc._clWifiWatchdog);
+                pdoc._clWifiWatchdog = null;
+              }}
+            }}
+
+            function syncWifiState() {{
+              var state = pdoc._clWifiState;
+              if (!state || !state.active) return;
+              if (isStreamlitBusy()) {{
+                state.sawRunning = true;
+                if (pdoc._clWifiTimer) {{
+                  window.parent.clearTimeout(pdoc._clWifiTimer);
+                  pdoc._clWifiTimer = null;
+                }}
+                return;
+              }}
+              var elapsed = Date.now() - Number(state.startedAt || 0);
+              var waitMs = state.sawRunning ? 95 : Math.max(120, 620 - elapsed);
+              if (!pdoc._clWifiTimer) {{
+                pdoc._clWifiTimer = window.parent.setTimeout(function () {{
+                  pdoc._clWifiTimer = null;
+                  var cur = pdoc._clWifiState;
+                  if (cur && cur.active && !isStreamlitBusy()) {{
+                    hideWifiLoader();
+                  }}
+                }}, waitMs);
+              }}
+            }}
+
+            function isCoachContext(target) {{
+              var loc = String(window.parent.location.pathname || "");
+              if (loc.indexOf("ai-coach") !== -1) return true;
+              if (pdoc.querySelector(".cl-coach-page-marker")) return true;
+              if (target && typeof target.closest === "function") {{
+                if (
+                  target.closest(
+                    ".cl-coach-main-anchor, .cl-coach-ctx-anchor, "
+                    + ".st-key-cl_coach_scroll_box, .st-key-cl_coach_composer_dock"
+                  )
+                ) {{
+                  return true;
+                }}
+              }}
+              return false;
+            }}
+
+            function isCoachChatActionButton(btn) {{
+              if (!btn || typeof btn.closest !== "function") return false;
+              if (!btn.closest(".st-key-cl_coach_scroll_box")) return false;
+              if (btn.closest('[class*="st-key-cl_coach_copy_"]')) return false;
+              if (btn.closest('[data-testid="stExpander"]')) return false;
+              return true;
+            }}
+
+            function hideCoachTyping() {{
+              var liveEl = pdoc.getElementById("cl-coach-live-typing");
+              if (liveEl) liveEl.remove();
+              pdoc.documentElement.removeAttribute("data-cl-coach-busy");
+              pdoc._clCoachState = {{ active: false, startedAt: 0, sawRunning: false }};
+              if (pdoc._clCoachTimer) {{
+                window.parent.clearTimeout(pdoc._clCoachTimer);
+                pdoc._clCoachTimer = null;
+              }}
+              if (pdoc._clCoachWatchdog) {{
+                window.parent.clearTimeout(pdoc._clCoachWatchdog);
+                pdoc._clCoachWatchdog = null;
+              }}
+            }}
+
+            function syncCoachTypingState() {{
+              var cstate = pdoc._clCoachState;
+              if (!cstate || !cstate.active) return;
+              if (!isCoachContext(null)) {{
+                hideCoachTyping();
+                return;
+              }}
+              var liveEl = pdoc.getElementById("cl-coach-live-typing");
+              var serverTyping = pdoc.querySelector(
+                ".st-key-cl_coach_scroll_box .cl-coach-typing-card[data-cl-server-typing='1']"
+              );
+              if (serverTyping && liveEl) {{
+                liveEl.hidden = true;
+              }}
+              if (isStreamlitBusy() || serverTyping) {{
+                cstate.sawRunning = true;
+                if (pdoc._clCoachTimer) {{
+                  window.parent.clearTimeout(pdoc._clCoachTimer);
+                  pdoc._clCoachTimer = null;
+                }}
+                return;
+              }}
+              var elapsed = Date.now() - Number(cstate.startedAt || 0);
+              var waitMs = cstate.sawRunning ? 95 : Math.max(140, 480 - elapsed);
+              if (!pdoc._clCoachTimer) {{
+                pdoc._clCoachTimer = window.parent.setTimeout(function () {{
+                  pdoc._clCoachTimer = null;
+                  var cur = pdoc._clCoachState;
+                  var stillServer = pdoc.querySelector(
+                    ".st-key-cl_coach_scroll_box .cl-coach-typing-card[data-cl-server-typing='1']"
+                  );
+                  if (cur && cur.active && !isStreamlitBusy() && !stillServer) {{
+                    hideCoachTyping();
+                  }}
+                }}, waitMs);
+              }}
+            }}
+
+            function showCoachTyping() {{
+              hideWifiLoader();
+              pdoc.documentElement.setAttribute("data-cl-coach-busy", "true");
+              pdoc._clCoachState = {{
+                active: true,
+                startedAt: Date.now(),
+                sawRunning: isStreamlitBusy()
+              }};
+              if (pdoc._clCoachWatchdog) {{
+                window.parent.clearTimeout(pdoc._clCoachWatchdog);
+              }}
+              pdoc._clCoachWatchdog = window.parent.setTimeout(function () {{
+                hideCoachTyping();
+              }}, 30000);
+
+              var serverTyping = pdoc.querySelector(
+                ".st-key-cl_coach_scroll_box .cl-coach-typing-card[data-cl-server-typing='1']"
+              );
+              if (!serverTyping) {{
+                var scrollBox = pdoc.querySelector(".st-key-cl_coach_scroll_box");
+                var dock = pdoc.querySelector(".st-key-cl_coach_composer_dock");
+                var liveEl = pdoc.getElementById("cl-coach-live-typing");
+                if (!liveEl) {{
+                  liveEl = pdoc.createElement("div");
+                  liveEl.id = "cl-coach-live-typing";
+                  liveEl.className = "cl-coach-typing-card cl-coach-typing-live";
+                  liveEl.setAttribute("role", "status");
+                  liveEl.setAttribute("aria-live", "polite");
+                  liveEl.innerHTML =
+                    '<span class="cl-coach-typing-badge">AI</span>' +
+                    '<span class="cl-coach-typing-label">CareerLens AI is thinking</span>' +
+                    '<span class="cl-typing-dots" aria-hidden="true">' +
+                    "<span></span><span></span><span></span></span>";
+                }}
+                liveEl.hidden = false;
+                if (dock && dock.parentElement && liveEl.parentElement !== dock.parentElement) {{
+                  dock.parentElement.insertBefore(liveEl, dock);
+                }} else if (
+                  scrollBox &&
+                  scrollBox.parentElement &&
+                  liveEl.parentElement !== scrollBox.parentElement
+                ) {{
+                  scrollBox.parentElement.insertBefore(liveEl, scrollBox.nextSibling);
+                }}
+                if (scrollBox) {{
+                  scrollBox.scrollTop = scrollBox.scrollHeight;
+                }}
+              }}
+              syncCoachTypingState();
+            }}
+
+            function showWifiLoader() {{
+              if (isCoachContext(null)) {{
+                hideWifiLoader();
+                return;
+              }}
+              var overlay = ensureWifiOverlay();
+              if (!overlay) return;
+              pdoc.documentElement.setAttribute("data-cl-loading", "true");
+              overlay.hidden = false;
+              pdoc._clWifiState = {{
+                active: true,
+                startedAt: Date.now(),
+                sawRunning: isStreamlitBusy()
+              }};
+              if (pdoc._clWifiWatchdog) {{
+                window.parent.clearTimeout(pdoc._clWifiWatchdog);
+              }}
+              pdoc._clWifiWatchdog = window.parent.setTimeout(function () {{
+                hideWifiLoader();
+              }}, 30000);
+              syncWifiState();
+            }}
+
+            function isInstantUiTarget(target) {{
+              if (!target || typeof target.closest !== "function") return true;
+              var instantSel = [
+                '[data-testid="stPopover"]',
+                '[data-testid="stPopoverBody"]',
+                '[data-testid="stExpander"] summary',
+                '[data-testid="stExpanderToggleIcon"]',
+                '[data-testid="stDownloadButton"]',
+                '[role="tab"]',
+                '[role="tablist"]',
+                '[data-baseweb="tab"]',
+                '[data-baseweb="select"]',
+                '[role="combobox"]',
+                '[role="listbox"]',
+                '[role="option"]',
+                '[role="menu"]',
+                '[role="menuitem"]',
+                '[data-testid="stSelectbox"]',
+                '[data-testid="stMultiSelect"]',
+                '[data-testid="stCheckbox"]',
+                '[data-testid="stRadio"]',
+                '#cl-fab-root',
+                '[data-testid="stSidebarCollapseButton"]',
+                '[data-testid="stExpandSidebarButton"]',
+                '[data-testid="stBaseButton-header"]',
+                '[data-testid="stBaseButton-headerNoPadding"]',
+                '.cl-no-loader',
+                'a[target="_blank"]'
+              ].join(",");
+              return Boolean(target.closest(instantSel));
+            }}
+
+            ensureWifiOverlay();
+
+            if (pdoc._clWifiDocClick) {{
+              pdoc.removeEventListener("click", pdoc._clWifiDocClick, true);
+            }}
+            pdoc._clWifiDocClick = function (ev) {{
+              if (pdoc.documentElement.getAttribute("data-cl-loading") === "true") {{
+                var activeOv = pdoc.getElementById("cl-global-wifi-overlay");
+                if (activeOv && !activeOv.hidden) {{
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  return;
+                }}
+              }}
+              var t = ev.target;
+              if (!t || typeof t.closest !== "function") return;
+              var btn = t.closest(
+                '[data-testid="stButton"] button, [data-testid="stFormSubmitButton"] button'
+              );
+              if (!btn) return;
+              if (btn.disabled || btn.getAttribute("aria-disabled") === "true") return;
+              if (btn.hasAttribute("aria-haspopup") || btn.hasAttribute("aria-expanded")) return;
+              if (isCoachContext(btn)) {{
+                if (isCoachChatActionButton(btn)) {{
+                  if (pdoc.documentElement.getAttribute("data-cl-coach-busy") === "true") {{
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    return;
+                  }}
+                  showCoachTyping();
+                }}
+                return;
+              }}
+              if (isInstantUiTarget(btn)) return;
+              showWifiLoader();
+            }};
+            pdoc.addEventListener("click", pdoc._clWifiDocClick, true);
+
+            var pwin = window.parent;
+            if (pwin._clWifiShowHandler) {{
+              pwin.removeEventListener("cl:wifi-loader-show", pwin._clWifiShowHandler);
+            }}
+            pwin._clWifiShowHandler = function () {{
+              if (isCoachContext(null)) return;
+              showWifiLoader();
+            }};
+            pwin.addEventListener("cl:wifi-loader-show", pwin._clWifiShowHandler);
+
+            if (pwin._clCoachTypingStartHandler) {{
+              pwin.removeEventListener(
+                "cl:coach-typing-start",
+                pwin._clCoachTypingStartHandler
+              );
+            }}
+            pwin._clCoachTypingStartHandler = function () {{
+              showCoachTyping();
+            }};
+            pwin.addEventListener("cl:coach-typing-start", pwin._clCoachTypingStartHandler);
+
+            if (pwin._clCoachTypingStopHandler) {{
+              pwin.removeEventListener(
+                "cl:coach-typing-stop",
+                pwin._clCoachTypingStopHandler
+              );
+            }}
+            pwin._clCoachTypingStopHandler = function () {{
+              hideCoachTyping();
+            }};
+            pwin.addEventListener("cl:coach-typing-stop", pwin._clCoachTypingStopHandler);
+
+            function syncFabPlacement() {{
+              syncWifiState();
+              syncCoachTypingState();
+              var root = pdoc.getElementById("cl-fab-root");
+              if (!root) return;
+              var unauthedSel = [
+                'iframe[title*="careerlens_auth"]',
+                'iframe[title*="careerlens_onboarding_stage"]'
+              ].join(",");
+              var hasSidebar = !!pdoc.querySelector('[data-testid="stSidebarNavLink"]');
+              if (pdoc.querySelector(unauthedSel) && !hasSidebar) {{
+                root.remove();
+                hideWifiLoader();
+                pdoc.documentElement.removeAttribute("data-cl-authed");
+                return;
+              }}
+              var loc = String(window.parent.location.pathname || "");
+              if (loc.indexOf("ai-coach") !== -1) {{
+                root.classList.add("is-coach-route");
+              }} else {{
+                root.classList.remove("is-coach-route");
+              }}
+            }}
+
+            function bindObserver() {{
+              if (typeof window.parent.MutationObserver !== "function") return;
+              if (pdoc._clFabObserver) {{
+                pdoc._clFabObserver.disconnect();
+              }}
+              pdoc._clFabObserver = new window.parent.MutationObserver(syncFabPlacement);
+              pdoc._clFabObserver.observe(pdoc.body, {{
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ["data-test-script-state"]
+              }});
+            }}
+
+            var existing = pdoc.getElementById("cl-fab-root");
+            if (existing) {{
+              existing.remove();
+            }}
+
+            var root = pdoc.createElement("div");
+            root.id = "cl-fab-root";
+            root.className = "cl-fab-root";
+
+            var menu = pdoc.createElement("div");
+            menu.className = "cl-fab-menu";
+            menu.setAttribute("role", "menu");
+            menu.hidden = true;
+
+            ACTIONS.forEach(function (act, idx) {{
+              var item = pdoc.createElement("button");
+              item.type = "button";
+              item.className = "cl-fab-item";
+              item.style.setProperty("--i", String(idx));
+              item.setAttribute("role", "menuitem");
+              item.setAttribute("data-route", act.path);
+              item.innerHTML =
+                '<span class="cl-fab-item-icon">' + (ICONS[act.icon] || ICONS.spark) + "</span>" +
+                '<span class="cl-fab-item-label">' + act.label + "</span>";
+              item.addEventListener("click", function () {{
+                closeMenu();
+                var links = pdoc.querySelectorAll('[data-testid="stSidebarNavLink"]');
+                for (var j = 0; j < links.length; j++) {{
+                  var href = String(links[j].getAttribute("href") || "");
+                  var lbl = links[j].textContent.trim();
+                  if (href.endsWith("/" + act.path) || href === act.path || lbl === act.label) {{
+                    links[j].click();
+                    return;
+                  }}
+                }}
+              }});
+              menu.appendChild(item);
+            }});
+
+            var trigger = pdoc.createElement("button");
+            trigger.id = "cl-fab-trigger";
+            trigger.type = "button";
+            trigger.className = "cl-fab-trigger";
+            trigger.setAttribute("aria-label", "Quick navigation menu");
+            trigger.setAttribute("aria-expanded", "false");
+            trigger.innerHTML = '{plus_svg}';
+
+            function openMenu() {{
+              menu.hidden = false;
+              root.classList.remove("is-closing");
+              void menu.offsetWidth;
+              root.classList.add("is-open");
+              trigger.setAttribute("aria-expanded", "true");
+            }}
+
+            function closeMenu() {{
+              if (!root.classList.contains("is-open")) return;
+              root.classList.remove("is-open");
+              root.classList.add("is-closing");
+              trigger.setAttribute("aria-expanded", "false");
+              window.parent.setTimeout(function () {{
+                if (!root.classList.contains("is-open")) {{
+                  menu.hidden = true;
+                  root.classList.remove("is-closing");
+                }}
+              }}, 210);
+            }}
+
+            trigger.addEventListener("click", function (ev) {{
+              ev.stopPropagation();
+              if (root.classList.contains("is-open")) closeMenu();
+              else openMenu();
+            }});
+
+            if (pdoc._clFabDocClick) {{
+              pdoc.removeEventListener("click", pdoc._clFabDocClick);
+            }}
+            pdoc._clFabDocClick = function (ev) {{
+              if (root.classList.contains("is-open") && !root.contains(ev.target)) {{
+                closeMenu();
+              }}
+            }};
+            pdoc.addEventListener("click", pdoc._clFabDocClick);
+
+            if (pdoc._clFabDocKey) {{
+              pdoc.removeEventListener("keydown", pdoc._clFabDocKey);
+            }}
+            pdoc._clFabDocKey = function (ev) {{
+              if (ev.key === "Escape") closeMenu();
+            }};
+            pdoc.addEventListener("keydown", pdoc._clFabDocKey);
+
+            root.appendChild(menu);
+            root.appendChild(trigger);
+            pdoc.body.appendChild(root);
+            syncFabPlacement();
+            bindObserver();
+          }} catch (_err) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+    )

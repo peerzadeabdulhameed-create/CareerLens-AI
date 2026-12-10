@@ -24,13 +24,14 @@ from careerlens.providers.remotive import RemotiveRemoteProvider
 
 
 def test_unconfigured_fallback_never_creates_fake_vacancies(tmp_path: Path) -> None:
-    """When no Indian API keys exist, manager returns transparent unconfigured status."""
+    """Auto mode runs public zero-key providers without API keys; empty manager falls back cleanly."""
     db_path = tmp_path / "jobs_offline.db"
     init_database(db_path)
     settings = load_settings(project_root=tmp_path, environ={})
-    manager = JobSearchManager(settings)
 
-    outcome = manager.search_jobs(
+    # When no providers are operational at all -> safe honest fallback, zero fake jobs
+    empty_manager = JobSearchManager(settings, providers={})
+    outcome = empty_manager.search_jobs(
         db_path,
         JobSearchQuery(keywords="Python", location="Bengaluru"),
         provider_mode="auto",
@@ -38,7 +39,50 @@ def test_unconfigured_fallback_never_creates_fake_vacancies(tmp_path: Path) -> N
     )
     assert outcome.status == "unconfigured_fallback"
     assert outcome.vacancies == ()
-    assert "not configured" in outcome.status_message.lower()
+    assert "temporarily unavailable" in outcome.status_message.lower()
+
+    # In default auto mode without Adzuna/Jooble keys, operational zero-key providers are selected
+    from careerlens.providers.jobsforce import JobsForceIndiaProvider
+
+    auto_mgr = JobSearchManager(
+        settings,
+        providers={
+            "jobsforce": JobsForceIndiaProvider(
+                settings,
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(
+                        200,
+                        json={
+                            "results": [
+                                {
+                                    "id": "jf-auto-1",
+                                    "title": "Python Backend Developer",
+                                    "summary": "FastAPI PostgreSQL role",
+                                    "category": "IT",
+                                    "city": "Bengaluru",
+                                    "company": "FinServe India",
+                                    "url": "https://jobsforceindia.com/jobs/jf-auto-1",
+                                    "apply_url": "https://jobsforceindia.com/jobs/jf-auto-1",
+                                }
+                            ]
+                        },
+                    )
+                ),
+            ),
+            "adzuna": AdzunaIndiaProvider(settings),
+            "jooble": JoobleIndiaProvider(settings),
+        },
+    )
+    auto_out = auto_mgr.search_jobs(
+        db_path,
+        JobSearchQuery(keywords="Python Backend", location="Bengaluru"),
+        provider_mode="auto",
+        include_remote_supplement=False,
+    )
+    assert auto_out.status == "live"
+    assert "jobsforce" in auto_out.providers_queried
+    assert len(auto_out.vacancies) == 1
+    assert "not configured" not in auto_out.status_message.lower()
 
 
 def test_caching_pagination_deduplication_and_salary_analytics(tmp_path: Path) -> None:

@@ -44,6 +44,7 @@ logs/*
 debug.log
 data/uploads/*
 !data/uploads/.gitkeep
+data/employer_logo_cache.json
 
 # Testing & Linters
 .pytest_cache/
@@ -57,3 +58,11 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Internal Development, Phase & Debug Documentation
+*_REPORT.md
+*_PROGRESS.md
+PHASE_*.md
+DEBUG*.md
+NOTES*.md
+docs/*.md

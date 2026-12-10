@@ -225,6 +225,9 @@ def test_coach_ui_reference_layout_parallax_chat_and_mobile(tmp_path: Path) -> N
             # Verify removed clutter stays gone & context panel shows real data
             main_text = page.locator('[data-testid="stMainBlockContainer"]').inner_text()
             assert "MODULE 4" not in main_text
+            assert "Privacy & AI Consent" not in main_text
+            assert "Enable Gemini AI responses" not in main_text
+            assert "Gemini Connected" not in main_text
             assert "Data Science" in main_text
             assert "78%" in main_text
             assert "Offline Summary Mode" in main_text
@@ -237,9 +240,10 @@ def test_coach_ui_reference_layout_parallax_chat_and_mobile(tmp_path: Path) -> N
             page.get_by_role("button", name="Copy").first.wait_for(timeout=10000)
             page.get_by_role("button", name="Regenerate").first.wait_for(timeout=10000)
 
-            # Send follow-up via rounded composer ("Ask me anything about your career...")
-            composer = page.get_by_placeholder("Ask me anything about your career...")
-            composer.wait_for(timeout=10000)
+            # Send follow-up via rounded composer inside component iframe
+            comp_frame = page.frame_locator('iframe[title*="careerlens_coach_composer"]')
+            composer = comp_frame.get_by_placeholder("Ask me anything about your career...")
+            composer.wait_for(timeout=15000)
             composer.fill("Mera resume kahan improve karun?")
             composer.press("Enter")
             page.get_by_text("Mera resume kahan improve karun?", exact=True).wait_for(

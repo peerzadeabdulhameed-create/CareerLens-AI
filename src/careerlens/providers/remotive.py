@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -17,9 +18,12 @@ from careerlens.providers.base import (
     ProviderTimeoutError,
     compute_payload_hash,
     compute_vacancy_dedup_hash,
+    extract_experience_and_education,
     is_valid_http_url,
+    normalize_employment_type,
     strip_html_snippet,
 )
+from careerlens.providers.internship_intelligence import enrich_vacancy_internship_fields
 
 REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs"
 
@@ -152,37 +156,62 @@ class RemotiveRemoteProvider:
             if not is_india_eligible_remote_location(loc_req):
                 continue
 
-            snippet = strip_html_snippet(item.get("description"))
-            if kw_lower and kw_lower not in f"{title} {snippet}".lower():
-                continue
+            snippet = strip_html_snippet(item.get("description"), max_len=800)
+            if kw_lower:
+                hay = f"{title} {snippet}".lower()
+                toks = [
+                    t
+                    for t in kw_lower.split()
+                    if len(t) >= 2 and t not in {"developer", "engineer", "in", "india"}
+                ] or [kw_lower]
+                if not any(re.search(rf"\b{re.escape(t)}\b", hay) for t in toks):
+                    continue
 
             company_name = (
                 " ".join(str(item.get("company_name") or "").split()) or "Undisclosed Employer"
             )
+            emp_type = normalize_employment_type(
+                contract_raw=str(item.get("job_type") or ""),
+                title=title,
+                description=snippet,
+            )
+            exp_tier, min_yrs, max_yrs, edu_req = extract_experience_and_education(
+                title, snippet, employment_type=emp_type
+            )
             eligible.append(
-                NormalizedVacancy(
-                    provider_name="remotive",
-                    external_job_id=ext_id,
-                    dedup_hash=compute_vacancy_dedup_hash(title, company_name, "Remote India"),
-                    title=title,
-                    company_name=company_name,
-                    location_raw=loc_req,
-                    city="Remote (India-Eligible)",
-                    state=None,
-                    country="India / Remote",
-                    is_remote=True,
-                    category_tag=cat_name or "software-development",
-                    description_snippet=snippet,
-                    salary_min=None,
-                    salary_max=None,
-                    salary_currency=None,
-                    salary_period=None,
-                    salary_is_predicted=None,
-                    salary_verified=False,
-                    contract_type=str(item.get("job_type") or "").strip() or None,
-                    posted_at=str(item.get("publication_date") or "").strip() or None,
-                    redirect_url=url,
-                    raw_payload_hash=compute_payload_hash(item),
+                enrich_vacancy_internship_fields(
+                    NormalizedVacancy(
+                        provider_name="remotive",
+                        external_job_id=ext_id,
+                        dedup_hash=compute_vacancy_dedup_hash(title, company_name, "Remote India"),
+                        title=title,
+                        company_name=company_name,
+                        location_raw=loc_req,
+                        city="Remote (India-Eligible)",
+                        state=None,
+                        country="India / Remote",
+                        is_remote=True,
+                        category_tag=cat_name or "software-development",
+                        description_snippet=snippet,
+                        salary_min=None,
+                        salary_max=None,
+                        salary_currency=None,
+                        salary_period=None,
+                        salary_is_predicted=None,
+                        salary_verified=False,
+                        contract_type=str(item.get("job_type") or "").strip() or None,
+                        posted_at=str(item.get("publication_date") or "").strip() or None,
+                        redirect_url=url,
+                        apply_url=url,
+                        raw_payload_hash=compute_payload_hash(item),
+                        work_mode="remote",
+                        employment_type=emp_type,
+                        experience_tier=exp_tier,
+                        experience_min_years=min_yrs,
+                        experience_max_years=max_yrs,
+                        education_req=edu_req,
+                        city_aliases=("Remote (India-Eligible)",),
+                    )
                 )
             )
 

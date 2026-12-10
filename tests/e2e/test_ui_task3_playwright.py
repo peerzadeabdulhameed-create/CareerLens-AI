@@ -187,12 +187,9 @@ def test_task3_full_navigation_admin_rbac_and_mobile_playwright(tmp_path: Path) 
             )
             assert page.get_by_role("link", name="Admin Dashboard").count() == 0
 
-            # 2. Browse Analytics (Plotly taxonomy chart), Explorer, Privacy & Docs
+            # 2. Browse Career Analytics (5 clean charts), Explorer, Privacy & Docs
             page.get_by_role("link", name="Career Analytics").click()
-            page.get_by_role("heading", name="Career Analytics & Interactive Graphs").wait_for(
-                timeout=15000
-            )
-            page.get_by_role("tab", name="Career Overview").click()
+            page.get_by_role("heading", name="Career Analytics").wait_for(timeout=15000)
             page.locator(".js-plotly-plot >> visible=true").first.wait_for(timeout=15000)
 
             page.get_by_role("link", name="Data Explorer").click()

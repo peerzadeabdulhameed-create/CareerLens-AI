@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Welcome to CareerLens AI</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main id="ob-stage" class="ob-stage" role="region" aria-label="CareerLens AI Onboarding">
+      <!-- Subtle animated lavender/purple ambient background -->
+      <div class="ob-bg" aria-hidden="true">
+        <div class="ob-orb ob-orb-1"></div>
+        <div class="ob-orb ob-orb-2"></div>
+        <div class="ob-orb ob-orb-3"></div>
+      </div>
+
+      <!-- Top bar brand wordmark matching CareerLens identity -->
+      <header class="ob-topbar">
+        <div class="ob-brand">
+          <svg class="ob-brand-mark" width="28" height="28" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="obLogoFill" x1="20" y1="18" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFFFFF"/>
+                <stop offset="100%" stop-color="#E9D5FF"/>
+              </linearGradient>
+            </defs>
+            <path d="M90.8 32.8C83.5 23.1 72 17 59 17C36.9 17 19 34.9 19 57C19 79.1 36.9 97 59 97C71.5 97 82.8 91.2 90.2 82.1C91.7 80.2 91.4 77.5 89.6 75.9L83.2 70.3C81.5 68.8 78.9 69.1 77.4 70.8C72.9 75.8 66.3 79 59 79C46.8 79 37 69.2 37 57C37 44.8 46.8 35 59 35C66.6 35 73.3 38.4 77.7 43.7C79.3 45.6 82.1 45.8 84 44.1L90.2 38.6C92.1 37 92.3 34.7 90.8 32.8Z" fill="url(#obLogoFill)"/>
+            <path d="M76.5 47.4L99.4 41.4C102.4 40.6 105.1 43.3 104.2 46.3L97.3 68.9C96.3 71.9 92.3 72.5 90.7 69.7L85.7 61C85 59.8 84 58.8 82.8 58.1L75.7 54.1C72.9 52.5 73.5 48.2 76.5 47.4Z" fill="#FFFFFF"/>
+          </svg>
+          <span class="ob-brand-name">CareerLens</span>
+        </div>
+        <button id="ob-skip-btn" type="button" class="ob-skip-btn" aria-label="Skip setup to dashboard">
+          Skip setup
+        </button>
+      </header>
+
+      <!-- Centered Stage Viewport for Steps 1 -> 4 -->
+      <section class="ob-center" aria-live="polite">
+        <!-- STEP 1: Welcome to CareerLens -->
+        <div id="ob-step-1" class="ob-step is-active" data-step="1">
+          <div class="ob-eyebrow ob-reveal-1">Discover &middot; Plan &middot; Grow</div>
+          <h1 class="ob-headline ob-reveal-2">
+            <span class="ob-line">Welcome to</span>
+            <span class="ob-line">CareerLens</span>
+          </h1>
+          <p class="ob-subtext ob-reveal-3">Let&rsquo;s personalize your workspace in a few seconds.</p>
+        </div>
+
+        <!-- STEP 2: What's your name? -->
+        <div id="ob-step-2" class="ob-step" data-step="2" hidden>
+          <h1 class="ob-headline ob-question-title ob-reveal-1">
+            What&rsquo;s your<br />name?
+          </h1>
+          <form id="ob-name-form" class="ob-input-stack" novalidate>
+            <input
+              id="ob-name-input"
+              class="ob-input ob-reveal-2"
+              type="text"
+              maxlength="120"
+              autocomplete="name"
+              placeholder="Enter your name"
+              aria-label="What's your name?"
+              required
+            />
+            <div id="ob-name-err" class="ob-inline-err" hidden>Please enter your name to continue.</div>
+            <button id="ob-name-continue" class="ob-continue-btn ob-reveal-3" type="submit">
+              <span>Continue</span>
+              <svg class="ob-btn-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
+              </svg>
+            </button>
+          </form>
+        </div>
+
+        <!-- STEP 3: What describes you best? -->
+        <div id="ob-step-3" class="ob-step" data-step="3" hidden>
+          <h1 class="ob-headline ob-question-title ob-reveal-1">
+            What describes<br />you best?
+          </h1>
+          <div id="ob-role-grid" class="ob-options-grid" role="radiogroup" aria-label="What describes you best?">
+            <button type="button" class="ob-option-card" data-value="College Student" style="--i:0;" role="radio" aria-checked="false">
+              <span class="ob-opt-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
+              </span>
+              <span class="ob-opt-label">College Student</span>
+            </button>
+            <button type="button" class="ob-option-card" data-value="School Student" style="--i:1;" role="radio" aria-checked="false">
+              <span class="ob-opt-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+              </span>
+              <span class="ob-opt-label">School Student</span>
+            </button>
+            <button type="button" class="ob-option-card" data-value="Working Professional" style="--i:2;" role="radio" aria-checked="false">
+              <span class="ob-opt-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/></svg>
+              </span>
+              <span class="ob-opt-label">Working Professional</span>
+            </button>
+            <button type="button" class="ob-option-card ob-option-centered" data-value="Other" style="--i:3;" role="radio" aria-checked="false">
+              <span class="ob-opt-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8"/><path d="M8 12h8"/></svg>
+              </span>
+              <span class="ob-opt-label">Other</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- STEP 4: Smooth transition state into Dashboard -->
+        <div id="ob-step-4" class="ob-step" data-step="4" hidden>
+          <div class="ob-done-ring ob-reveal-1" aria-hidden="true">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </div>
+          <h2 id="ob-done-heading" class="ob-headline ob-question-title ob-reveal-2">You&rsquo;re all set</h2>
+          <p id="ob-done-sub" class="ob-subtext ob-reveal-3">Opening your CareerLens dashboard...</p>
+        </div>
+      </section>
+
+      <!-- Bottom Sweeping Horizon Curve + Animated Floating Step Markers -->
+      <footer class="ob-horizon" aria-label="Onboarding progress">
+        <svg class="ob-arc-svg" viewBox="0 0 1200 120" preserveAspectRatio="none" aria-hidden="true">
+          <path
+            class="ob-arc-track"
+            d="M -60 112 Q 600 8 1260 112"
+            fill="none"
+          />
+          <path
+            id="ob-arc-progress"
+            class="ob-arc-progress"
+            d="M -60 112 Q 600 8 1260 112"
+            fill="none"
+          />
+        </svg>
+
+        <!-- Progress nodes orbiting smoothly along bottom curve -->
+        <div class="ob-nodes" id="ob-nodes">
+          <button
+            type="button"
+            class="ob-node is-active"
+            data-target="1"
+            aria-label="Step 1: Welcome"
+            title="Welcome"
+          >
+            <span class="ob-node-halo"></span>
+            <span class="ob-node-core">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="ob-node is-upcoming"
+            data-target="2"
+            aria-label="Step 2: What is your name"
+            title="Your Name"
+          >
+            <span class="ob-node-halo"></span>
+            <span class="ob-node-core">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5.5 21a6.5 6.5 0 0 1 13 0"/></svg>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="ob-node is-upcoming"
+            data-target="3"
+            aria-label="Step 3: What describes you best"
+            title="About You"
+          >
+            <span class="ob-node-halo"></span>
+            <span class="ob-node-core">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            </span>
+          </button>
+        </div>
+      </footer>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

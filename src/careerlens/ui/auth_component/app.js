@@ -73,18 +73,31 @@
     updateFrameHeight();
   }
 
+  let submitWatchdogTimer = 0;
+
   function setLoading(mode, loading) {
     const btn = BUTTONS[mode];
     if (!btn) return;
     btn.disabled = Boolean(loading);
-    const spinner = btn.querySelector(".btn-spinner");
-    const arrow = btn.querySelector(".btn-arrow");
-    if (spinner) spinner.hidden = !loading;
-    if (arrow) arrow.hidden = Boolean(loading);
+    if (loading) {
+      showWifiOverlay();
+      if (submitWatchdogTimer) window.clearTimeout(submitWatchdogTimer);
+      submitWatchdogTimer = window.setTimeout(clearAllLoaders, 15000);
+    }
   }
 
   function clearAllLoaders() {
-    Object.keys(BUTTONS).forEach((k) => setLoading(k, false));
+    if (submitWatchdogTimer) {
+      window.clearTimeout(submitWatchdogTimer);
+      submitWatchdogTimer = 0;
+    }
+    Object.keys(BUTTONS).forEach((k) => {
+      const btn = BUTTONS[k];
+      if (btn) btn.disabled = false;
+    });
+    if (splashDismissed && SPLASH) {
+      dismissBootSplash();
+    }
   }
 
   function switchMode(nextMode, clearBanner) {
@@ -399,7 +412,72 @@
     });
   }
 
-  /* ---------------- BOOT ---------------- */
+  /* ---------------- UIVERSE PINK DEER LOADER LIFECYCLE ---------------- */
+
+  const SPLASH = document.getElementById("cl-boot-splash");
+  let splashDismissed = false;
+  let streamlitRenderReceived = false;
+  let splashHideTimer = 0;
+
+  function showWifiOverlay() {
+    if (!SPLASH) return;
+    if (splashHideTimer) {
+      window.clearTimeout(splashHideTimer);
+      splashHideTimer = 0;
+    }
+    document.documentElement.classList.remove("cl-splash-skip");
+    SPLASH.classList.remove("is-leaving");
+    SPLASH.hidden = false;
+  }
+
+  function dismissBootSplash() {
+    splashDismissed = true;
+    if (!SPLASH || SPLASH.hidden) return;
+    if (splashHideTimer) {
+      window.clearTimeout(splashHideTimer);
+    }
+    SPLASH.classList.add("is-leaving");
+    splashHideTimer = window.setTimeout(() => {
+      SPLASH.hidden = true;
+      SPLASH.classList.remove("is-leaving");
+      document.documentElement.classList.add("cl-splash-skip");
+      splashHideTimer = 0;
+      updateFrameHeight();
+    }, 260);
+  }
+
+  function setupBootSplash() {
+    if (!SPLASH) {
+      splashDismissed = true;
+      return;
+    }
+
+    const reducedMotion =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const minShowcaseMs = reducedMotion ? 120 : 650;
+    const failsafeMaxMs = 1500;
+    const splashStart = performance.now();
+
+    function maybeFinishSplash() {
+      if (splashDismissed) return;
+      const elapsed = performance.now() - splashStart;
+      if (streamlitRenderReceived && elapsed >= minShowcaseMs) {
+        dismissBootSplash();
+      }
+    }
+
+    window.addEventListener("message", (event) => {
+      const data = event && event.data;
+      if (data && data.type === "streamlit:render") {
+        streamlitRenderReceived = true;
+        const remaining = Math.max(0, minShowcaseMs - (performance.now() - splashStart));
+        window.setTimeout(maybeFinishSplash, remaining);
+      }
+    });
+
+    window.setTimeout(maybeFinishSplash, minShowcaseMs + 25);
+    window.setTimeout(dismissBootSplash, failsafeMaxMs);
+  }
 
   if (typeof window.ResizeObserver === "function") {
     const ro = new window.ResizeObserver(() => updateFrameHeight());
@@ -407,6 +485,7 @@
   }
   window.addEventListener("resize", updateFrameHeight);
 
+  setupBootSplash();
   setupParallax();
   sendStreamlitMessage("streamlit:componentReady", { apiVersion: 1 });
   updateFrameHeight();

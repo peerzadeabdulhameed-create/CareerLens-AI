@@ -52,6 +52,7 @@ from careerlens.ui.components import (
     esc,
     render_hero,
     render_kpi_grid,
+    wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
@@ -431,7 +432,7 @@ def render_recommendations_page() -> None:
     ) or ""
 
     if blend_profile or selected_resume_id is None:
-        with st.spinner("Computing career alignment across India IT roles..."):
+        with wifi_loading_overlay():
             vocab = get_skill_vocabulary_cached(db_str, version_key)
             matcher = get_career_matcher_cached(db_str, version_key)
             merged_ext = merge_self_assessed_skills(
