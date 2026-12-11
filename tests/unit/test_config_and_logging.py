@@ -8,7 +8,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from careerlens.config import AppSettings, load_settings
+from careerlens.config import (
+    AppSettings,
+    compute_runtime_secrets_fingerprint,
+    load_settings,
+)
 from careerlens.constants import (
     ALLOWED_ISCO_PREFIXES,
     ALLOWED_RESUME_EXTENSIONS,
@@ -234,3 +238,34 @@ def test_setup_logging_redacts_messages_and_tracebacks_without_duplicate_handler
     assert "secret_key_7766" not in log_content
     assert "tok_abc_123" not in log_content
     assert REDACTED in log_content
+
+
+def test_st_secrets_gemini_loading_and_fingerprint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Top-level st.secrets['GEMINI_API_KEY'] loads cleanly and fingerprint tracks updates."""
+    from unittest.mock import patch
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+
+    with patch("careerlens.config._read_st_secrets", return_value={}):
+        fp_empty = compute_runtime_secrets_fingerprint(tmp_path)
+
+    with patch(
+        "careerlens.config._read_st_secrets",
+        return_value={
+            "GEMINI_API_KEY": "secret-cloud-gemini-key-123",
+            "GEMINI_MODEL": "gemini-2.5-flash",
+        },
+    ):
+        fp_set = compute_runtime_secrets_fingerprint(tmp_path)
+        settings = load_settings(project_root=tmp_path)
+
+    assert fp_empty != fp_set
+    assert "secret-cloud-gemini-key-123" not in fp_set
+    assert settings.has_gemini_credentials is True
+    assert settings.gemini_api_key is not None
+    assert settings.gemini_api_key.get_secret_value() == "secret-cloud-gemini-key-123"
+    assert settings.gemini_model == "gemini-2.5-flash"

@@ -2149,6 +2149,18 @@ def mark_notification_read(
         return cur.rowcount > 0
 
 
+def _derive_conversation_title(message_text: str) -> str:
+    """Derive a concise, readable conversation title from the first user message."""
+    lines = [" ".join(ln.split()) for ln in (message_text or "").splitlines()]
+    first_line = next((ln for ln in lines if ln), "")
+    if not first_line:
+        return "Career Coaching Session"
+    if len(first_line) <= 55:
+        return first_line
+    clipped = first_line[:52].rsplit(" ", 1)[0].strip() or first_line[:52].strip()
+    return f"{clipped}..."
+
+
 def append_ai_coach_message(
     db_path: Path,
     *,
@@ -2185,8 +2197,7 @@ def append_ai_coach_message(
             if existing_row and str(existing_row["conversation_title"] or "").strip():
                 title_val = str(existing_row["conversation_title"])
             else:
-                first_line = clean_msg.splitlines()[0] if clean_msg else "Career Coaching Session"
-                title_val = (first_line[:52] + "...") if len(first_line) > 55 else first_line
+                title_val = _derive_conversation_title(clean_msg)
         cur = conn.execute(
             """
             INSERT INTO ai_coach_messages (

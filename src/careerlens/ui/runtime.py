@@ -12,7 +12,11 @@ from typing import Any
 import streamlit as st
 import streamlit.components.v1 as components
 
-from careerlens.config import AppSettings, load_settings
+from careerlens.config import (
+    AppSettings,
+    compute_runtime_secrets_fingerprint,
+    load_settings,
+)
 from careerlens.constants import DEFAULT_SESSION_TIMEOUT_MINUTES
 from careerlens.data_pipeline.ingestor import ensure_active_dataset_loaded
 from careerlens.db.connection import get_connection
@@ -83,9 +87,10 @@ def _init_runtime_for_target(
     env_override: str,
     uploads_override: str,
     backups_override: str,
+    secrets_fingerprint: str = "",
 ) -> AppSettings:
     """Load settings, ensure directories/schema/dataset exist, and attach redacted file logging."""
-    del db_override, env_override, uploads_override, backups_override
+    del db_override, env_override, uploads_override, backups_override, secrets_fingerprint
     settings = load_settings()
     settings.ensure_runtime_directories()
     init_database(settings.db_path)
@@ -107,11 +112,13 @@ def get_runtime_settings() -> AppSettings:
     env_override = os.environ.get("CAREERLENS_ENV", "")
     uploads_override = os.environ.get("CAREERLENS_UPLOADS_DIR", "")
     backups_override = os.environ.get("CAREERLENS_BACKUPS_DIR", "")
+    secrets_fp = compute_runtime_secrets_fingerprint()
     return _init_runtime_for_target(
         db_override,
         env_override,
         uploads_override,
         backups_override,
+        secrets_fp,
     )
 
 
@@ -232,6 +239,20 @@ def sign_out_session(
         "cl_auth_view_mode",
         "cl_auth_status",
         "cl_mfa_challenge_id",
+        "cl_coach_conv_id",
+        "cl_coach_conv_owner",
+        "cl_coach_conv_picker",
+        "cl_coach_is_fresh_new_chat",
+        "cl_coach_last_unavailable",
+        "cl_coach_last_error_code",
+        "cl_coach_last_error_hint",
+        "cl_coach_last_error",
+        "cl_coach_failed_prompt",
+        "cl_coach_failed_conv_id",
+        "cl_coach_copied_id",
+        "cl_coach_last_composer_nonce",
+        "cl_coach_submitted_nonce",
+        "cl_coach_selected_resume_id",
     ):
         st.session_state.pop(key, None)
 

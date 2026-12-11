@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,15 +35,59 @@ def _read_secrets_toml(secrets_path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _coerce_mapping(obj: Any) -> dict[str, Any]:
+    if hasattr(obj, "to_dict"):
+        obj = obj.to_dict()
+    if isinstance(obj, Mapping):
+        return {
+            str(k): (_coerce_mapping(v) if isinstance(v, Mapping) else v)
+            for k, v in obj.items()
+        }
+    return {}
+
+
 def _read_st_secrets() -> dict[str, Any]:
     """Read live Streamlit Cloud st.secrets safely without requiring a local file."""
     try:
         import streamlit as st
 
         raw = st.secrets
-        return raw.to_dict() if hasattr(raw, "to_dict") else dict(raw)
+        return _coerce_mapping(raw)
     except Exception:
         return {}
+
+
+def compute_runtime_secrets_fingerprint(project_root: Path | None = None) -> str:
+    """Return a non-secret SHA-256 digest reflecting current credential availability/changes."""
+    root = (project_root or _default_project_root()).resolve()
+    env_map = _read_dotenv_file(root / ".env")
+    toml_map = _read_secrets_toml(root / ".streamlit" / "secrets.toml")
+    cloud_secrets = _read_st_secrets()
+    watched_keys = (
+        ("ADZUNA_APP_ID", "adzuna", "app_id"),
+        ("ADZUNA_APP_KEY", "adzuna", "app_key"),
+        ("JOOBLE_API_KEY", "jooble", "api_key"),
+        ("GEMINI_API_KEY", "gemini", "api_key"),
+        ("GEMINI_MODEL", "gemini", "model"),
+        ("CAREERLENS_GEMINI_MODEL", "gemini", "model"),
+        ("CODE_SANDBOX_URL", "sandbox", "url"),
+        ("PISTON_API_URL", "sandbox", "url"),
+    )
+    h = hashlib.sha256()
+    for env_key, section, toml_key in watched_keys:
+        val = os.environ.get(env_key) or env_map.get(env_key) or ""
+        if not str(val).strip():
+            for src in (toml_map, cloud_secrets):
+                candidate = src.get(env_key)
+                if not isinstance(candidate, str) or not candidate.strip():
+                    sec = src.get(section) or src.get(section.upper())
+                    if isinstance(sec, Mapping):
+                        candidate = sec.get(toml_key) or sec.get(env_key)
+                if isinstance(candidate, str) and candidate.strip():
+                    val = candidate
+                    break
+        h.update(f"{env_key}={str(val).strip()}\n".encode())
+    return h.hexdigest()[:16]
 
 
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
@@ -225,14 +271,17 @@ def load_settings(
         if env_key in env_map and env_map[env_key].strip():
             return env_map[env_key]
         for source in (toml_map, cloud_secrets):
-            if env_key in source and isinstance(source[env_key], str) and source[env_key].strip():
-                return str(source[env_key])
+            for k in (env_key, env_key.lower()):
+                if k in source and isinstance(source[k], str) and source[k].strip():
+                    return str(source[k])
             if section and toml_key:
-                sec_obj = source.get(section)
-                if isinstance(sec_obj, dict):
-                    val = sec_obj.get(toml_key)
-                    if isinstance(val, str) and val.strip():
-                        return val
+                for sec_name in (section, section.upper(), section.lower()):
+                    sec_obj = source.get(sec_name)
+                    if isinstance(sec_obj, Mapping):
+                        for tk in (toml_key, env_key, toml_key.upper()):
+                            val = sec_obj.get(tk)
+                            if isinstance(val, str) and val.strip():
+                                return val
         return None
 
     return AppSettings(

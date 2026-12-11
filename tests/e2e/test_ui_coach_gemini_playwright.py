@@ -250,6 +250,54 @@ def test_coach_ui_reference_layout_parallax_chat_and_mobile(tmp_path: Path) -> N
                 timeout=15000
             )
 
+            # Click + New Chat -> verify completely fresh empty conversation opens & stays open
+            page.get_by_role("button", name="+ New Chat").click()
+            page.get_by_text("New Conversation Started").wait_for(timeout=15000)
+            assert page.get_by_text("Mera resume kahan improve karun?", exact=True).count() == 0
+
+            # Send a message in the new conversation -> verify separate history & auto-title
+            comp_frame_new = page.frame_locator('iframe[title*="careerlens_coach_composer"]')
+            composer_new = comp_frame_new.get_by_placeholder("Ask me anything about your career...")
+            composer_new.wait_for(timeout=15000)
+            composer_new.fill("How do I prepare for backend interviews?")
+            composer_new.press("Enter")
+            page.get_by_text("How do I prepare for backend interviews?", exact=True).wait_for(
+                timeout=15000
+            )
+            assert page.get_by_text("Mera resume kahan improve karun?", exact=True).count() == 0
+
+            # Switch back to the older conversation via Conversation History dropdown
+            conv_select = page.locator('[data-testid="stSelectbox"] input').first
+            conv_select.click()
+            page.get_by_role("option", name="Which career is right for me?").first.click()
+            page.get_by_text("Mera resume kahan improve karun?", exact=True).wait_for(
+                timeout=15000
+            )
+            assert (
+                page.get_by_text("How do I prepare for backend interviews?", exact=True).count()
+                == 0
+            )
+
+            # Reload app (fresh session), sign back in, and verify persisted conversations
+            page.goto(base_url, wait_until="networkidle")
+            auth_reload = page.frame_locator('iframe[title*="careerlens_auth"]')
+            auth_reload.locator("#cl-boot-splash").wait_for(state="hidden", timeout=15000)
+            auth_reload.locator("#login-identifier").wait_for(timeout=15000)
+            auth_reload.locator("#login-identifier").fill("aditi.coach")
+            auth_reload.locator("#login-password").fill("CoachPass2026")
+            auth_reload.locator("#btn-sign-in").click()
+            page.get_by_role("heading", name="Welcome back").wait_for(timeout=15000)
+            page.get_by_role("link", name="AI Career Coach").click()
+            page.get_by_text("How do I prepare for backend interviews?", exact=True).wait_for(
+                timeout=15000
+            )
+            conv_select_after = page.locator('[data-testid="stSelectbox"] input').first
+            conv_select_after.click()
+            page.get_by_role("option", name="Which career is right for me?").first.click()
+            page.get_by_text("Mera resume kahan improve karun?", exact=True).wait_for(
+                timeout=15000
+            )
+
             # Mobile 375x812 responsiveness check
             page.set_viewport_size({"width": 375, "height": 812})
             page.wait_for_timeout(400)

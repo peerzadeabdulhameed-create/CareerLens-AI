@@ -475,3 +475,134 @@ def test_coach_context_controls_and_composer_asset_existence(tmp_path: Path) -> 
     assert (comp_dir / "index.html").is_file()
     assert (comp_dir / "styles.css").is_file()
     assert (comp_dir / "app.js").is_file()
+
+
+def test_coach_new_chat_isolation_autotitle_and_switching_apptest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clicking + New Chat opens an empty thread, isolates messages, auto-titles & switches."""
+    db_path = tmp_path / "coach_new_chat.db"
+    monkeypatch.setenv("CAREERLENS_DB_PATH", str(db_path))
+    monkeypatch.setenv("CAREERLENS_ENV", "testing")
+    init_database(db_path)
+
+    user = register_user(
+        db_path,
+        username="newchat.user",
+        email="newchat@example.in",
+        full_name="Meera Nair",
+        password="NewChatPass2026",
+    )
+
+    append_ai_coach_message(
+        db_path,
+        actor=user,
+        target_user_id=user.id,
+        role="user",
+        provider_name="user",
+        message_text="First conversation question about Python backend roles",
+        conversation_id="conv-first",
+    )
+    append_ai_coach_message(
+        db_path,
+        actor=user,
+        target_user_id=user.id,
+        role="assistant",
+        provider_name="Local Workspace Summary",
+        message_text="First conversation reply for Python backend.",
+        conversation_id="conv-first",
+    )
+
+    at = AppTest.from_file(str(PROJECT_ROOT / "views" / "coach_view.py"), default_timeout=15)
+    at.session_state["careerlens_user_id"] = user.id
+    at.run()
+    assert not at.exception
+    assert at.session_state["cl_coach_conv_id"] == "conv-first"
+    assert any("First conversation reply" in md.value for md in at.markdown)
+
+    # Click + New Chat and confirm an extra rerun does NOT snap back to conv-first
+    [b for b in at.button if b.label == "+ New Chat"][0].click().run()
+    assert not at.exception
+    new_conv_id = str(at.session_state["cl_coach_conv_id"])
+    assert new_conv_id != "conv-first"
+    assert at.session_state["cl_coach_conv_picker"] == new_conv_id
+    assert any("New Conversation Started" in md.value for md in at.markdown)
+    assert not any("First conversation reply" in md.value for md in at.markdown)
+
+    at.run()
+    assert not at.exception
+    assert at.session_state["cl_coach_conv_id"] == new_conv_id
+    assert any("New Conversation Started" in md.value for md in at.markdown)
+
+    # Send a message in the new conversation -> creates separate auto-titled thread
+    [b for b in at.button if b.label == "How can I improve my resume?"][0].click().run()
+    assert not at.exception
+    convs = list_ai_coach_conversations(db_path, actor=user, target_user_id=user.id)
+    assert len(convs) == 2
+    by_id = {c["conversation_id"]: c for c in convs}
+    assert by_id["conv-first"]["message_count"] == 2
+    assert by_id[new_conv_id]["title"] == "How can I improve my resume?"
+    assert by_id[new_conv_id]["message_count"] == 2
+
+    # Switch back to conv-first via Conversation History selectbox
+    at.selectbox(key="cl_coach_conv_picker").set_value("conv-first").run()
+    assert not at.exception
+    assert at.session_state["cl_coach_conv_id"] == "conv-first"
+    assert any("First conversation reply" in md.value for md in at.markdown)
+
+    # Switch back to new_conv_id
+    at.selectbox(key="cl_coach_conv_picker").set_value(new_conv_id).run()
+    assert not at.exception
+    assert at.session_state["cl_coach_conv_id"] == new_conv_id
+    assert not any("First conversation reply" in md.value for md in at.markdown)
+
+
+def test_coach_live_gemini_respects_consent_off_vs_on(tmp_path: Path) -> None:
+    """With API key configured, Gemini runs without leaking workspace PII when consent is False."""
+    captured_payloads: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(":streamGenerateContent") or request.url.path.endswith(
+            ":generateContent"
+        ):
+            captured_payloads.append(request.content.decode("utf-8", errors="ignore"))
+            sse_line = (
+                b'data: {"candidates":[{"content":{"parts":'
+                b'[{"text":"Focus on FastAPI and SQL."}]}}]}\n\n'
+            )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse_line,
+            )
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    cfg = load_settings(
+        project_root=tmp_path,
+        environ={"GEMINI_API_KEY": "mock-gemini-key-999", "GEMINI_MODEL": "gemini-2.5-flash"},
+    )
+    transport = httpx.MockTransport(_handler)
+
+    chunks_no_consent, out_no = stream_coach_reply(
+        settings=cfg,
+        question="What backend skills matter in India?",
+        consent_external_ai=False,
+        workspace_context={"extracted_skills": ["SecretResumeSkillXYZ"], "top_role": "Backend"},
+        transport=transport,
+    )
+    txt_no = "".join(chunks_no_consent)
+    assert out_no["status"] == "live_ai"
+    assert "FastAPI" in txt_no
+    assert "SecretResumeSkillXYZ" not in captured_payloads[-1]
+
+    chunks_with_consent, out_yes = stream_coach_reply(
+        settings=cfg,
+        question="What backend skills matter in India?",
+        consent_external_ai=True,
+        workspace_context={"extracted_skills": ["FastAPI", "PostgreSQL"], "top_role": "Backend"},
+        transport=transport,
+    )
+    _ = "".join(chunks_with_consent)
+    assert out_yes["status"] == "live_ai"
+    assert "PostgreSQL" in captured_payloads[-1]

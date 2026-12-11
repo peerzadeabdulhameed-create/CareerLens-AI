@@ -391,6 +391,7 @@ def render_coach_page() -> None:
     prefs = get_privacy_preferences(settings.db_path, actor=user, target_user_id=user.id)
     share_workspace_ai = bool(prefs.get("consent_external_ai", False))
     last_unavail = bool(st.session_state.get("cl_coach_last_unavailable", False))
+    last_err_hint = str(st.session_state.get("cl_coach_last_error_hint") or "").strip()
     if not settings.has_gemini_credentials:
         offline_notice: str | None = "Offline Summary Mode"
     elif last_unavail:
@@ -565,13 +566,34 @@ def render_coach_page() -> None:
             unsafe_allow_html=True,
         )
 
+        def _clear_transient_thread_state() -> None:
+            for tkey in (
+                "cl_coach_copied_id",
+                "cl_coach_last_error",
+                "cl_coach_failed_prompt",
+                "cl_coach_failed_conv_id",
+                "cl_coach_last_error_code",
+                "cl_coach_last_error_hint",
+            ):
+                st.session_state.pop(tkey, None)
+
+        if st.session_state.get("cl_coach_conv_owner") != user.id:
+            st.session_state["cl_coach_conv_owner"] = user.id
+            st.session_state.pop("cl_coach_conv_id", None)
+            st.session_state.pop("cl_coach_conv_picker", None)
+            st.session_state.pop("cl_coach_is_fresh_new_chat", None)
+            st.session_state.pop("cl_coach_last_unavailable", None)
+            _clear_transient_thread_state()
+
         conversations = list_ai_coach_conversations(
             settings.db_path, actor=user, target_user_id=user.id
         )
         if "cl_coach_conv_id" not in st.session_state:
-            st.session_state["cl_coach_conv_id"] = (
+            initial_conv_id = (
                 conversations[0]["conversation_id"] if conversations else "default"
             )
+            st.session_state["cl_coach_conv_id"] = initial_conv_id
+            st.session_state["cl_coach_conv_picker"] = initial_conv_id
         active_conv_id = str(st.session_state["cl_coach_conv_id"])
 
         history = list_ai_coach_messages(
@@ -605,9 +627,10 @@ def render_coach_page() -> None:
                     unsafe_allow_html=True,
                 )
             elif offline_notice:
+                hint_suffix = f" — {last_err_hint}" if last_err_hint else ""
                 st.markdown(
                     '<div class="cl-offline-notice">'
-                    f"<span>{esc(offline_notice)}</span>"
+                    f"<span>{esc(offline_notice + hint_suffix)}</span>"
                     "</div>",
                     unsafe_allow_html=True,
                 )
@@ -617,7 +640,10 @@ def render_coach_page() -> None:
                 if st.button("+ New Chat", key="cl_coach_new_chat", use_container_width=True):
                     new_id = f"chat-{uuid.uuid4().hex[:10]}"
                     st.session_state["cl_coach_conv_id"] = new_id
-                    st.session_state.pop("cl_coach_copied_id", None)
+                    st.session_state["cl_coach_conv_picker"] = new_id
+                    st.session_state["cl_coach_is_fresh_new_chat"] = True
+                    _clear_transient_thread_state()
+                    st.session_state.pop("cl_coach_last_unavailable", None)
                     st.rerun()
 
             with tb2:
@@ -632,7 +658,9 @@ def render_coach_page() -> None:
                         )
                         for c in conversations
                     }
-                    conv_labels.setdefault(active_conv_id, "New Conversation")
+                    conv_labels.setdefault(active_conv_id, "New Conversation (Unsaved)")
+                    if st.session_state.get("cl_coach_conv_picker") not in conv_ids:
+                        st.session_state["cl_coach_conv_picker"] = active_conv_id
                     chosen_conv = st.selectbox(
                         "Conversation History",
                         options=conv_ids,
@@ -643,6 +671,8 @@ def render_coach_page() -> None:
                     )
                     if chosen_conv != active_conv_id:
                         st.session_state["cl_coach_conv_id"] = chosen_conv
+                        st.session_state["cl_coach_is_fresh_new_chat"] = False
+                        _clear_transient_thread_state()
                         st.rerun()
                 else:
                     st.caption("Current session ready · History persists automatically")
@@ -656,7 +686,7 @@ def render_coach_page() -> None:
                         new_name = st.text_input(
                             "Rename Conversation",
                             value=str(active_meta["title"]),
-                            key="cl_coach_rename_input",
+                            key=f"cl_coach_rename_input_{active_conv_id}",
                         )
                         if st.button(
                             "Save Name",
@@ -689,9 +719,13 @@ def render_coach_page() -> None:
                             remaining = list_ai_coach_conversations(
                                 settings.db_path, actor=user, target_user_id=user.id
                             )
-                            st.session_state["cl_coach_conv_id"] = (
+                            next_conv_id = (
                                 remaining[0]["conversation_id"] if remaining else "default"
                             )
+                            st.session_state["cl_coach_conv_id"] = next_conv_id
+                            st.session_state["cl_coach_conv_picker"] = next_conv_id
+                            st.session_state["cl_coach_is_fresh_new_chat"] = not bool(remaining)
+                            _clear_transient_thread_state()
                             st.rerun()
                     else:
                         st.caption("Send a message first to save, rename, or delete this thread.")
@@ -740,15 +774,29 @@ def render_coach_page() -> None:
                     if char_uri
                     else ""
                 )
+                is_fresh_chat = bool(
+                    st.session_state.get("cl_coach_is_fresh_new_chat") or conversations
+                )
+                empty_title = (
+                    "New Conversation Started" if is_fresh_chat else "Ready when you are"
+                )
+                empty_desc = (
+                    f"This is a fresh, empty thread — your previous {len(conversations)} "
+                    "conversation(s) remain saved in the History selector above. Pick a "
+                    "quick card or ask in English, Hindi, or Hinglish below to auto-title "
+                    "and save this chat."
+                    if conversations
+                    else "Pick one of the four quick cards above or ask in English, Hindi, "
+                    "or Hinglish below to start personalized career coaching."
+                )
                 st.markdown(
                     '<div class="cl-empty-box" style="margin-top:0.65rem;">'
                     + empty_img
                     + "<div>"
                     '<div class="cl-card-title" style="margin-bottom:0.2rem;">'
-                    "Ready when you are</div>"
+                    f"{esc(empty_title)}</div>"
                     '<div class="cl-kpi-note">'
-                    "Pick one of the four quick cards above or ask in English, Hindi, "
-                    "or Hinglish below to start personalized career coaching."
+                    f"{esc(empty_desc)}"
                     "</div></div></div>",
                     unsafe_allow_html=True,
                 )
@@ -1121,6 +1169,7 @@ def render_coach_page() -> None:
             active_prompt = picked_question or raw_typed
 
         if active_prompt:
+            st.session_state["cl_coach_is_fresh_new_chat"] = False
             st.session_state.pop("cl_coach_last_error", None)
             st.session_state.pop("cl_coach_failed_prompt", None)
             st.session_state.pop("cl_coach_failed_conv_id", None)
@@ -1212,9 +1261,20 @@ def render_coach_page() -> None:
                     streamed_out = st.write_stream(
                         _stream_with_typing_handoff(chunk_iter, typing_holder)
                     )
-                    st.session_state["cl_coach_last_unavailable"] = (
+                    is_prov_unavail = (
                         outcome.get("status") != "live_ai" and settings.has_gemini_credentials
                     )
+                    st.session_state["cl_coach_last_unavailable"] = is_prov_unavail
+                    if is_prov_unavail:
+                        st.session_state["cl_coach_last_error_code"] = str(
+                            outcome.get("error_code") or ""
+                        )
+                        st.session_state["cl_coach_last_error_hint"] = str(
+                            outcome.get("error_message") or ""
+                        )
+                    else:
+                        st.session_state.pop("cl_coach_last_error_code", None)
+                        st.session_state.pop("cl_coach_last_error_hint", None)
                     final_text = str(outcome.get("full_text") or streamed_out or "").strip()
                     append_ai_coach_message(
                         settings.db_path,

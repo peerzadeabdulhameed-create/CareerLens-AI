@@ -272,6 +272,9 @@ def _build_local_fallback_reply(question: str, context: dict[str, Any]) -> str:
 
 
 _LIVE_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-3.5-flash",
@@ -301,8 +304,9 @@ def _build_genai_client(
     timeout_seconds: float,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[genai.Client, httpx.Client]:
+    effective_timeout = max(float(timeout_seconds), 25.0) if transport is None else timeout_seconds
     http_client = httpx.Client(
-        timeout=timeout_seconds,
+        timeout=effective_timeout,
         transport=transport,
         trust_env=False,
     )
@@ -1041,6 +1045,7 @@ def stream_coach_reply(
         "visual_payload": default_visual,
         "full_text": "",
         "error_code": None,
+        "error_message": None,
         "latency_ms": None,
         "model_used": _normalize_model_id(settings.gemini_model),
     }
@@ -1087,6 +1092,7 @@ def stream_coach_reply(
     def _stream_iter() -> Iterator[str]:
         last_err_code = "provider_error"
         last_http_status: int | None = None
+        last_err_msg = "Google Gemini request could not be completed."
         last_latency_ms: int | None = None
         last_model = primary_model
         had_partial_pieces = False
@@ -1158,7 +1164,7 @@ def stream_coach_reply(
                     return
                 except Exception as exc:
                     last_latency_ms = int((time.monotonic() - t0) * 1000)
-                    last_err_code, last_http_status, _ = _classify_gemini_exception(
+                    last_err_code, last_http_status, last_err_msg = _classify_gemini_exception(
                         exc, secrets=secrets
                     )
                     if transport is None and last_http_status in {400, 404, 429, 503}:
@@ -1194,6 +1200,7 @@ def stream_coach_reply(
                         "provider_label": f"Gemini ({last_err_code}) — Local Summary Fallback",
                         "full_text": fb_text,
                         "error_code": last_err_code,
+                        "error_message": last_err_msg,
                         "latency_ms": last_latency_ms,
                         "model_used": last_model,
                     }
@@ -1289,7 +1296,7 @@ def stream_coach_reply(
                 return
             except Exception as exc:
                 last_latency_ms = int((time.monotonic() - t0) * 1000)
-                last_err_code, last_http_status, _ = _classify_gemini_exception(
+                last_err_code, last_http_status, last_err_msg = _classify_gemini_exception(
                     exc, secrets=secrets
                 )
                 if (
@@ -1325,6 +1332,7 @@ def stream_coach_reply(
                 "provider_label": f"Gemini ({last_err_code}) — Local Summary Fallback",
                 "full_text": fb_text,
                 "error_code": last_err_code,
+                "error_message": last_err_msg,
                 "latency_ms": last_latency_ms,
                 "model_used": last_model,
             }
