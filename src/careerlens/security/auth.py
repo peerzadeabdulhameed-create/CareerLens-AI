@@ -204,6 +204,36 @@ def _normalize_email(email: str) -> str:
     return info.normalized.lower()
 
 
+def _normalize_login_identifier(identifier: str) -> str:
+    """Normalize login/reset identifier symmetrically with username and email registration."""
+    cleaned = identifier.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("@") and "@" not in cleaned[1:]:
+        return cleaned[1:].strip().lower()
+    if "@" in cleaned:
+        try:
+            info = validate_email(cleaned, check_deliverability=False)
+            return info.normalized.lower()
+        except EmailNotValidError:
+            return cleaned.lower()
+    return cleaned.lower()
+
+
+def count_registered_users(db_path: Path) -> int:
+    """Return total user row count without reading any account identities or hashes."""
+    if not db_path.is_file():
+        return 0
+    conn = get_connection(db_path, read_only=True)
+    try:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM users;").fetchone()
+        return int(row["cnt"]) if row is not None else 0
+    except sqlite3.Error:
+        return 0
+    finally:
+        conn.close()
+
+
 def _normalize_full_name(full_name: str) -> str:
     cleaned = " ".join(full_name.strip().split())
     if len(cleaned) < 2 or len(cleaned) > 80:
@@ -432,7 +462,7 @@ def authenticate_user(
     totp_code: str | None = None,
 ) -> AuthenticatedUser:
     """Validate credentials, portal isolation, approval status, MFA, lockout, and audit trail."""
-    cleaned_id = identifier.strip().lower()
+    cleaned_id = _normalize_login_identifier(identifier)
     if not cleaned_id or not password:
         raise AuthenticationError("Invalid credentials.")
 
@@ -445,7 +475,7 @@ def authenticate_user(
         row = conn.execute(
             """
             SELECT * FROM users
-            WHERE username = ? OR email = ?
+            WHERE LOWER(username) = ? OR LOWER(email) = ?
             LIMIT 1;
             """,
             (cleaned_id, cleaned_id),
@@ -994,7 +1024,7 @@ def redeem_password_reset_token(
     new_password: str,
 ) -> AuthenticatedUser:
     """Verify single-use recovery token and set a strong new Argon2id password."""
-    cleaned_id = identifier.strip().lower()
+    cleaned_id = _normalize_login_identifier(identifier)
     cleaned_tok = raw_token.strip()
     if not cleaned_id or not cleaned_tok:
         raise AuthenticationError("Identifier and recovery token are required.")
@@ -1010,7 +1040,7 @@ def redeem_password_reset_token(
 
     with transaction(db_path) as conn:
         row = conn.execute(
-            "SELECT * FROM users WHERE username = ? OR email = ? LIMIT 1;",
+            "SELECT * FROM users WHERE LOWER(username) = ? OR LOWER(email) = ? LIMIT 1;",
             (cleaned_id, cleaned_id),
         ).fetchone()
         if row is None:

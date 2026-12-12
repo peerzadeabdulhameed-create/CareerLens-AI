@@ -72,6 +72,7 @@ def compute_runtime_secrets_fingerprint(project_root: Path | None = None) -> str
         ("CAREERLENS_GEMINI_MODEL", "gemini", "model"),
         ("CODE_SANDBOX_URL", "sandbox", "url"),
         ("PISTON_API_URL", "sandbox", "url"),
+        ("CAREERLENS_DB_PATH", "storage", "db_path"),
     )
     h = hashlib.sha256()
     for env_key, section, toml_key in watched_keys:
@@ -288,7 +289,7 @@ def load_settings(
         project_root=root,
         env=_pick("CAREERLENS_ENV") or "development",
         log_level=_pick("CAREERLENS_LOG_LEVEL") or "INFO",
-        db_path=Path(_pick("CAREERLENS_DB_PATH") or "data/careerlens.db"),
+        db_path=Path(_pick("CAREERLENS_DB_PATH", "storage", "db_path") or "data/careerlens.db"),
         uploads_dir=Path(_pick("CAREERLENS_UPLOADS_DIR") or "data/uploads"),
         backups_dir=Path(_pick("CAREERLENS_BACKUPS_DIR") or "backups"),
         adzuna_app_id=_clean_secret(_pick("ADZUNA_APP_ID", "adzuna", "app_id")),

@@ -349,3 +349,90 @@ render_account_page()
 
     reauthed = authenticate_user(db_path, identifier="ananya.dev", password="UpdatedPass2026")
     assert reauthed.id == owner.id
+
+
+def test_auth_restart_persistence_normalization_and_empty_db_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify rerun/restart login persistence, @/email normalization, and empty-DB messaging."""
+    from views.auth_view import dispatch_auth_submission
+
+    # 1. Empty fresh database surfaces non-enumerating Invalid credentials + Cloud guidance
+    empty_db = tmp_path / "empty_ephemeral.db"
+    init_database(empty_db)
+    empty_res = dispatch_auth_submission(
+        empty_db,
+        {"action": "login", "identifier": "missing.user", "password": "SomePass2026"},
+        session={},
+    )
+    assert empty_res.authenticated is False
+    assert "Invalid credentials." in empty_res.status_message
+    assert "No user accounts exist" in empty_res.status_message
+
+    # 2. Persistent DB survives schema re-init and fresh AppTest session restart
+    db_path = tmp_path / "restart_persist.db"
+    init_database(db_path)
+    reg_res = dispatch_auth_submission(
+        db_path,
+        {
+            "action": "register",
+            "full_name": "Siddharth Roy",
+            "username": "Sid.Roy",
+            "email": "Sid.Roy@Example.IN",
+            "password": "StrongSidPass1",
+            "confirm_password": "StrongSidPass1",
+            "terms_accepted": True,
+        },
+        session={},
+    )
+    assert reg_res.authenticated is True and reg_res.user is not None
+
+    monkeypatch.setenv("CAREERLENS_DB_PATH", str(db_path))
+    monkeypatch.setenv("CAREERLENS_ENV", "testing")
+
+    # Rerun while signed in
+    at_first = AppTest.from_file(APP_FILE, default_timeout=15)
+    at_first.session_state["careerlens_user_id"] = reg_res.user.id
+    at_first.session_state["careerlens_session_portal"] = "user"
+    at_first.run()
+    at_first.run()
+    assert not at_first.exception
+    assert "Siddharth Roy" in "\n".join(m.value for m in at_first.sidebar.markdown)
+
+    # Simulated restart against the same DB
+    init_database(db_path)
+    for ident in ("sid.roy", "  @Sid.Roy ", "SID.ROY@EXAMPLE.IN"):
+        ok_res = dispatch_auth_submission(
+            db_path,
+            {"action": "login", "identifier": ident, "password": "StrongSidPass1"},
+            session={},
+        )
+        assert ok_res.authenticated is True
+        assert ok_res.user is not None
+        assert ok_res.user.id == reg_res.user.id
+
+    bad_res = dispatch_auth_submission(
+        db_path,
+        {"action": "login", "identifier": "sid.roy", "password": "WrongSidPass9"},
+        session={},
+    )
+    assert bad_res.authenticated is False
+    assert bad_res.status_message == "Invalid credentials."
+
+    at_restarted = AppTest.from_file(APP_FILE, default_timeout=15)
+    at_restarted.session_state["careerlens_user_id"] = reg_res.user.id
+    at_restarted.session_state["careerlens_session_portal"] = "user"
+    at_restarted.run()
+    assert not at_restarted.exception
+    assert "Welcome back" in _all_markdown_text(at_restarted)
+
+    # 3. Verify [storage] db_path secret config is honored by load_settings
+    sec_file = tmp_path / "secrets.toml"
+    custom_db = tmp_path / "cloud_custom.db"
+    sec_file.write_text(
+        f'[storage]\ndb_path = "{custom_db.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    loaded = load_settings(project_root=tmp_path, secrets_file=sec_file, environ={})
+    assert loaded.db_path == custom_db.resolve()

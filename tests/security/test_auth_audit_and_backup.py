@@ -20,6 +20,7 @@ from careerlens.security.auth import (
     DuplicateUserError,
     authenticate_user,
     change_password,
+    count_registered_users,
     get_user_by_id,
     hash_password,
     register_user,
@@ -321,3 +322,49 @@ def test_backup_cli_script_runs_end_to_end(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "Backup verified OK" in proc.stdout
+
+
+def test_login_identifier_normalization_restart_persistence_and_isolation(
+    tmp_path: Path,
+) -> None:
+    """Consistent username/@handle/email normalization survives idempotent re-init & blocks IDOR."""
+    db_path = tmp_path / "persist_norm.db"
+    init_database(db_path)
+    assert count_registered_users(db_path) == 0
+
+    user = register_user(
+        db_path,
+        username="Kavya.Rao",
+        email="  Kavya.Rao@Example.IN ",
+        full_name="Kavya Rao",
+        password="PersistPass2026",
+    )
+    other = register_user(
+        db_path,
+        username="other.student",
+        email="other.student@example.in",
+        full_name="Other Student",
+        password="OtherPass2026",
+    )
+    assert count_registered_users(db_path) == 2
+
+    # Idempotent init_database simulates restart against existing persistent DB
+    init_database(db_path)
+    assert count_registered_users(db_path) == 2
+
+    for valid_id in (
+        "kavya.rao",
+        "  KAVYA.RAO ",
+        "@Kavya.Rao",
+        "kavya.rao@example.in",
+        "KAVYA.RAO@EXAMPLE.IN",
+    ):
+        authed = authenticate_user(db_path, identifier=valid_id, password="PersistPass2026")
+        assert authed.id == user.id
+
+    with pytest.raises(AuthenticationError, match="Invalid credentials."):
+        authenticate_user(db_path, identifier="kavya.rao", password="WrongPassword2026")
+
+    # Cross-user access stays blocked
+    with pytest.raises(AuthorizationError):
+        require_owner_or_admin(user, other.id, db_path=db_path, resource="user:other")

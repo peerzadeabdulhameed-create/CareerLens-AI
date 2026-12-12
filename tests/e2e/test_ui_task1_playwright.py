@@ -213,6 +213,75 @@ def test_desktop_and_mobile_auth_dashboard_playwright(tmp_path: Path) -> None:
             auth_frame = page.frame_locator('iframe[title*="careerlens_auth"]')
             auth_frame.locator("#btn-sign-in").wait_for(timeout=15000)
 
+            # 5. Wrong password shows Invalid credentials; normalized email signs back in cleanly
+            auth_frame.locator("#login-identifier").fill("Priya@Example.IN")
+            auth_frame.locator("#login-password").fill("WrongBrowserPass1")
+            auth_frame.locator("#btn-sign-in").click()
+            auth_frame.locator("#status-banner").wait_for(state="visible", timeout=15000)
+            assert "Invalid credentials." in auth_frame.locator("#status-banner").inner_text()
+
+            auth_frame.locator("#login-identifier").fill("  Priya@Example.IN ")
+            auth_frame.locator("#login-password").fill("BrowserPass2026")
+            auth_frame.locator("#btn-sign-in").click()
+            page.get_by_role("heading", name="Welcome back").wait_for(timeout=15000)
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.locator('[data-testid="stSidebar"]').get_by_text("Priya Nair").wait_for(
+                timeout=10000
+            )
+
+            # 6. Simulate Streamlit server restart using same persistent DB & verify login again
+            page.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+            port = _find_free_port()
+            base_url = f"http://127.0.0.1:{port}"
+            proc = subprocess.Popen(  # noqa: S603 - fixed local Streamlit binary & args
+                [
+                    sys.executable,
+                    "-m",
+                    "streamlit",
+                    "run",
+                    str(PROJECT_ROOT / "app.py"),
+                    "--server.address",
+                    "127.0.0.1",
+                    "--server.port",
+                    str(port),
+                    "--server.headless",
+                    "true",
+                    "--browser.gatherUsageStats",
+                    "false",
+                ],
+                cwd=str(PROJECT_ROOT),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+            )
+            _wait_for_server_ready(f"{base_url}/_stcore/health")
+
+            fresh_page = context.new_page()
+            fresh_page.on(
+                "console",
+                lambda msg: console_errors.append(msg.text)
+                if msg.type == "error"
+                else None,
+            )
+            fresh_page.on("pageerror", lambda err: page_errors.append(str(err)))
+            fresh_page.goto(base_url, wait_until="networkidle")
+            re_auth = fresh_page.frame_locator('iframe[title*="careerlens_auth"]')
+            re_auth.locator("#login-identifier").wait_for(timeout=15000)
+            re_auth.locator("#login-identifier").fill("@Priya.Nair")
+            re_auth.locator("#login-password").fill("BrowserPass2026")
+            re_auth.locator("#btn-sign-in").click()
+            fresh_page.get_by_role("heading", name="Welcome back").wait_for(timeout=15000)
+            fresh_page.locator('[data-testid="stSidebar"]').get_by_text("Priya Nair").wait_for(
+                timeout=10000
+            )
+
             assert console_errors == [], f"Browser console errors: {console_errors}"
             assert page_errors == [], f"Uncaught page errors: {page_errors}"
 

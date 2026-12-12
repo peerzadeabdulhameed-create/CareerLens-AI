@@ -23,8 +23,10 @@ from careerlens.security.auth import (
     InvalidMfaCodeError,
     MfaRequiredError,
     PendingApprovalError,
+    PortalMismatchError,
     authenticate_user,
     change_password,
+    count_registered_users,
     redeem_password_reset_token,
     register_user,
 )
@@ -134,12 +136,24 @@ def dispatch_auth_submission(
             AccountSuspendedError,
             InvalidMfaCodeError,
             AccountLockedError,
+            PortalMismatchError,
             AuthenticationError,
         ) as exc:
+            msg = str(exc)
+            if (
+                type(exc) is AuthenticationError
+                and "Invalid credentials." in msg
+                and count_registered_users(db_path) == 0
+            ):
+                msg = (
+                    "Invalid credentials. No user accounts exist in this deployment's "
+                    "database yet (ephemeral Cloud storage resets after updates or restarts)—"
+                    "create an account to continue, or restore a verified backup."
+                )
             res = AuthDispatchResult(
                 mode="login",
                 status_kind="error",
-                status_message=str(exc),
+                status_message=msg,
                 mfa_required=bool(state.get(_MFA_CHALLENGE_KEY)),
                 should_rerun=True,
             )
