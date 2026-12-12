@@ -232,53 +232,105 @@ def test_coach_ui_reference_layout_parallax_chat_and_mobile(tmp_path: Path) -> N
             assert "78%" in main_text
             assert "Offline Summary Mode" in main_text
 
-            # Click one of the 4 suggested question cards -> submit & persist
+            def _send_via_composer(prompt_text: str) -> None:
+                comp_frame = page.frame_locator('iframe[title*="careerlens_coach_composer"]')
+                composer = comp_frame.get_by_placeholder("Ask me anything about your career...")
+                composer.wait_for(timeout=15000)
+                composer.fill(prompt_text)
+                composer.press("Enter")
+                page.get_by_text(prompt_text, exact=True).wait_for(timeout=15000)
+                if page.locator(".cl-empty-box").count() > 0:
+                    page.locator(".cl-empty-box").wait_for(state="detached", timeout=15000)
+                page.locator('[data-testid="stApp"][data-test-script-state="notRunning"]').wait_for(
+                    state="attached", timeout=15000
+                )
+                page.wait_for_timeout(250)
+
+            def _click_new_chat_and_verify_empty() -> None:
+                page.get_by_role("button", name="+ New Chat").click()
+                page.get_by_text("New Conversation Started").wait_for(timeout=15000)
+                page.locator('[data-testid="stApp"][data-test-script-state="notRunning"]').wait_for(
+                    state="attached", timeout=15000
+                )
+                assert page.locator(".cl-bubble-text").count() == 0
+
+            def _select_conversation(title_substr: str, expected_msg: str) -> None:
+                conv_select = page.locator('[data-testid="stSelectbox"] input').first
+                conv_select.click()
+                page.get_by_role("option").filter(has_text=title_substr).first.click()
+                page.get_by_text(expected_msg, exact=True).wait_for(timeout=15000)
+                page.locator('[data-testid="stApp"][data-test-script-state="notRunning"]').wait_for(
+                    state="attached", timeout=15000
+                )
+
+            # 1. Conversation A: suggested question card -> submit & persist
             page.get_by_role("button", name="Which career is right for me?").click()
             page.get_by_text("Local Workspace Summary (Not AI-Generated Output)").wait_for(
                 timeout=15000
             )
             page.get_by_role("button", name="Copy").first.wait_for(timeout=10000)
             page.get_by_role("button", name="Regenerate").first.wait_for(timeout=10000)
+            _send_via_composer("Mera resume kahan improve karun?")
 
-            # Send follow-up via rounded composer inside component iframe
-            comp_frame = page.frame_locator('iframe[title*="careerlens_coach_composer"]')
-            composer = comp_frame.get_by_placeholder("Ask me anything about your career...")
-            composer.wait_for(timeout=15000)
-            composer.fill("Mera resume kahan improve karun?")
-            composer.press("Enter")
-            page.get_by_text("Mera resume kahan improve karun?", exact=True).wait_for(
-                timeout=15000
-            )
-
-            # Click + New Chat -> verify completely fresh empty conversation opens & stays open
-            page.get_by_role("button", name="+ New Chat").click()
-            page.get_by_text("New Conversation Started").wait_for(timeout=15000)
+            # 2. Click + New Chat (1st time) -> verify conversation B is empty
+            _click_new_chat_and_verify_empty()
             assert page.get_by_text("Mera resume kahan improve karun?", exact=True).count() == 0
 
-            # Send a message in the new conversation -> verify separate history & auto-title
-            comp_frame_new = page.frame_locator('iframe[title*="careerlens_coach_composer"]')
-            composer_new = comp_frame_new.get_by_placeholder("Ask me anything about your career...")
-            composer_new.wait_for(timeout=15000)
-            composer_new.fill("How do I prepare for backend interviews?")
-            composer_new.press("Enter")
-            page.get_by_text("How do I prepare for backend interviews?", exact=True).wait_for(
-                timeout=15000
-            )
+            # 3. Send a message in B -> verify auto-titled dropdown updates cleanly
+            _send_via_composer("How do I prepare for backend interviews?")
             assert page.get_by_text("Mera resume kahan improve karun?", exact=True).count() == 0
-
-            # Switch back to the older conversation via Conversation History dropdown
-            conv_select = page.locator('[data-testid="stSelectbox"] input').first
-            conv_select.click()
-            page.get_by_role("option", name="Which career is right for me?").first.click()
-            page.get_by_text("Mera resume kahan improve karun?", exact=True).wait_for(
-                timeout=15000
+            assert "How do I prepare for backend" in (
+                page.locator('[data-testid="stSelectbox"] input').first.input_value()
             )
+
+            # 4. Click + New Chat (2nd time!) -> verify conversation C is genuinely empty
+            _click_new_chat_and_verify_empty()
+            assert page.get_by_text("Mera resume kahan improve karun?", exact=True).count() == 0
             assert (
                 page.get_by_text("How do I prepare for backend interviews?", exact=True).count()
                 == 0
             )
 
-            # Reload app (fresh session), sign back in, and verify persisted conversations
+            # 5. Send a message in C -> verify 3rd separate auto-titled conversation
+            _send_via_composer("Build my SQL and FastAPI portfolio roadmap")
+            assert "Build my SQL" in (
+                page.locator('[data-testid="stSelectbox"] input').first.input_value()
+            )
+
+            # 6-8. Switch cleanly between A, B, and C without mixing messages
+            _select_conversation(
+                "Which career is right for me?", "Mera resume kahan improve karun?"
+            )
+            assert (
+                page.get_by_text("How do I prepare for backend interviews?", exact=True).count()
+                == 0
+            )
+            assert (
+                page.get_by_text("Build my SQL and FastAPI portfolio roadmap", exact=True).count()
+                == 0
+            )
+
+            _select_conversation(
+                "How do I prepare for backend interviews?",
+                "How do I prepare for backend interviews?",
+            )
+            assert page.get_by_text("Mera resume kahan improve karun?", exact=True).count() == 0
+            assert (
+                page.get_by_text("Build my SQL and FastAPI portfolio roadmap", exact=True).count()
+                == 0
+            )
+
+            _select_conversation(
+                "Build my SQL and FastAPI portfolio roadmap",
+                "Build my SQL and FastAPI portfolio roadmap",
+            )
+            assert page.get_by_text("Mera resume kahan improve karun?", exact=True).count() == 0
+            assert (
+                page.get_by_text("How do I prepare for backend interviews?", exact=True).count()
+                == 0
+            )
+
+            # 9. Reload app (fresh session), sign back in, and verify all 3 persist
             page.goto(base_url, wait_until="networkidle")
             auth_reload = page.frame_locator('iframe[title*="careerlens_auth"]')
             auth_reload.locator("#cl-boot-splash").wait_for(state="hidden", timeout=15000)
@@ -288,19 +340,33 @@ def test_coach_ui_reference_layout_parallax_chat_and_mobile(tmp_path: Path) -> N
             auth_reload.locator("#btn-sign-in").click()
             page.get_by_role("heading", name="Welcome back").wait_for(timeout=15000)
             page.get_by_role("link", name="AI Career Coach").click()
-            page.get_by_text("How do I prepare for backend interviews?", exact=True).wait_for(
+            page.get_by_text("Build my SQL and FastAPI portfolio roadmap", exact=True).wait_for(
                 timeout=15000
             )
-            conv_select_after = page.locator('[data-testid="stSelectbox"] input').first
-            conv_select_after.click()
-            page.get_by_role("option", name="Which career is right for me?").first.click()
-            page.get_by_text("Mera resume kahan improve karun?", exact=True).wait_for(
-                timeout=15000
+            _select_conversation(
+                "How do I prepare for backend interviews?",
+                "How do I prepare for backend interviews?",
+            )
+            _select_conversation(
+                "Which career is right for me?", "Mera resume kahan improve karun?"
             )
 
-            # Mobile 375x812 responsiveness check
+            # 10. Mobile 375x812 responsiveness + repeated New Chat + switching verification
             page.set_viewport_size({"width": 375, "height": 812})
             page.wait_for_timeout(400)
+            assert (
+                page.evaluate("document.documentElement.scrollWidth > window.innerWidth") is False
+            )
+            _click_new_chat_and_verify_empty()
+            _send_via_composer("Mobile thread one python check")
+            _click_new_chat_and_verify_empty()
+            _send_via_composer("Mobile thread two sql check")
+            _select_conversation(
+                "Mobile thread one python check", "Mobile thread one python check"
+            )
+            _select_conversation(
+                "Mobile thread two sql check", "Mobile thread two sql check"
+            )
             assert (
                 page.evaluate("document.documentElement.scrollWidth > window.innerWidth") is False
             )

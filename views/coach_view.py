@@ -577,6 +577,36 @@ def render_coach_page() -> None:
             ):
                 st.session_state.pop(tkey, None)
 
+        def _start_new_coach_conversation(existing_ids: set[str] | None = None) -> None:
+            """Create a genuinely fresh unique conversation ID on every + New Chat click."""
+            cur_id = str(st.session_state.get("cl_coach_conv_id") or "")
+            taken = set(existing_ids or ())
+            if cur_id:
+                taken.add(cur_id)
+            new_id = f"chat-{uuid.uuid4().hex[:10]}"
+            while new_id in taken:
+                new_id = f"chat-{uuid.uuid4().hex[:10]}"
+            st.session_state["cl_coach_conv_id"] = new_id
+            st.session_state["cl_coach_conv_picker"] = None
+            st.session_state["cl_coach_is_fresh_new_chat"] = True
+            st.session_state["cl_coach_scroll_seq"] = 0
+            st.session_state["cl_coach_upload_drawer_open"] = False
+            st.session_state["cl_coach_resume_picker_open"] = False
+            st.session_state.pop("cl_coach_flash_msg", None)
+            st.session_state.pop("cl_coach_last_unavailable", None)
+            st.session_state.pop("cl_coach_thinking", None)
+            _clear_transient_thread_state()
+
+        def _on_conv_picker_change() -> None:
+            """Switch active conversation only on explicit user dropdown selection."""
+            picked = str(st.session_state.get("cl_coach_conv_picker") or "").strip()
+            if picked and picked != str(st.session_state.get("cl_coach_conv_id") or ""):
+                st.session_state["cl_coach_conv_id"] = picked
+                st.session_state["cl_coach_is_fresh_new_chat"] = False
+                st.session_state.pop("cl_coach_last_unavailable", None)
+                st.session_state.pop("cl_coach_thinking", None)
+                _clear_transient_thread_state()
+
         if st.session_state.get("cl_coach_conv_owner") != user.id:
             st.session_state["cl_coach_conv_owner"] = user.id
             st.session_state.pop("cl_coach_conv_id", None)
@@ -605,52 +635,51 @@ def render_coach_page() -> None:
 
         # 1) Fixed Compact Top Header & Multi-Conversation Bar
         with st.container(key="cl_coach_topbar"):
-            if history:
-                hdr_avatar = (
-                    f'<img class="cl-coach-mini-avatar" src="{char_uri}" alt="" />'
-                    if char_uri
-                    else '<span class="cl-coach-mini-dot">AI</span>'
-                )
-                offline_chip = (
-                    f'<span class="cl-badge cl-badge-cyan">{esc(offline_notice)}</span>'
-                    if offline_notice
-                    else ""
-                )
-                st.markdown(
-                    '<div class="cl-coach-compact-head">'
-                    f'<div class="cl-coach-compact-id">{hdr_avatar}'
-                    '<div><div class="cl-coach-compact-title">AI Career Coach</div>'
-                    '<div class="cl-coach-compact-sub">Your personal career assistant</div>'
-                    "</div></div>"
-                    f"{offline_chip}"
-                    "</div>",
-                    unsafe_allow_html=True,
-                )
-            elif offline_notice:
-                hint_suffix = f" — {last_err_hint}" if last_err_hint else ""
-                st.markdown(
-                    '<div class="cl-offline-notice">'
-                    f"<span>{esc(offline_notice + hint_suffix)}</span>"
-                    "</div>",
-                    unsafe_allow_html=True,
-                )
+            with st.container(key="cl_coach_status_head"):
+                if history:
+                    hdr_avatar = (
+                        f'<img class="cl-coach-mini-avatar" src="{char_uri}" alt="" />'
+                        if char_uri
+                        else '<span class="cl-coach-mini-dot">AI</span>'
+                    )
+                    offline_chip = (
+                        f'<span class="cl-badge cl-badge-cyan">{esc(offline_notice)}</span>'
+                        if offline_notice
+                        else ""
+                    )
+                    st.markdown(
+                        '<div class="cl-coach-compact-head">'
+                        f'<div class="cl-coach-compact-id">{hdr_avatar}'
+                        '<div><div class="cl-coach-compact-title">AI Career Coach</div>'
+                        '<div class="cl-coach-compact-sub">Your personal career assistant</div>'
+                        "</div></div>"
+                        f"{offline_chip}"
+                        "</div>",
+                        unsafe_allow_html=True,
+                    )
+                elif offline_notice:
+                    hint_suffix = f" — {last_err_hint}" if last_err_hint else ""
+                    st.markdown(
+                        '<div class="cl-offline-notice">'
+                        f"<span>{esc(offline_notice + hint_suffix)}</span>"
+                        "</div>",
+                        unsafe_allow_html=True,
+                    )
 
+            existing_conv_ids = {str(c["conversation_id"]) for c in conversations}
             tb1, tb2, tb3 = st.columns([0.24, 0.50, 0.26], gap="small")
             with tb1:
-                if st.button("+ New Chat", key="cl_coach_new_chat", use_container_width=True):
-                    new_id = f"chat-{uuid.uuid4().hex[:10]}"
-                    st.session_state["cl_coach_conv_id"] = new_id
-                    st.session_state["cl_coach_conv_picker"] = new_id
-                    st.session_state["cl_coach_is_fresh_new_chat"] = True
-                    _clear_transient_thread_state()
-                    st.session_state.pop("cl_coach_last_unavailable", None)
-                    st.rerun()
+                st.button(
+                    "+ New Chat",
+                    key="cl_coach_new_chat",
+                    on_click=_start_new_coach_conversation,
+                    kwargs={"existing_ids": existing_conv_ids},
+                    use_container_width=True,
+                )
 
             with tb2:
                 if conversations:
                     conv_ids = [c["conversation_id"] for c in conversations]
-                    if active_conv_id not in conv_ids:
-                        conv_ids = [active_conv_id, *conv_ids]
                     conv_labels = {
                         c["conversation_id"]: (
                             f"{c['title']} ({c['message_count']} msgs · "
@@ -658,22 +687,22 @@ def render_coach_page() -> None:
                         )
                         for c in conversations
                     }
-                    conv_labels.setdefault(active_conv_id, "New Conversation (Unsaved)")
-                    if st.session_state.get("cl_coach_conv_picker") not in conv_ids:
-                        st.session_state["cl_coach_conv_picker"] = active_conv_id
-                    chosen_conv = st.selectbox(
+                    expected_picker = active_conv_id if active_conv_id in conv_ids else None
+                    if st.session_state.get("cl_coach_conv_picker") != expected_picker:
+                        st.session_state["cl_coach_conv_picker"] = expected_picker
+                    picker_idx = (
+                        conv_ids.index(active_conv_id) if active_conv_id in conv_ids else None
+                    )
+                    st.selectbox(
                         "Conversation History",
                         options=conv_ids,
-                        index=conv_ids.index(active_conv_id),
+                        index=picker_idx,
+                        placeholder="New Conversation (Unsaved)",
                         format_func=lambda cid: conv_labels.get(cid, cid),
                         label_visibility="collapsed",
                         key="cl_coach_conv_picker",
+                        on_change=_on_conv_picker_change,
                     )
-                    if chosen_conv != active_conv_id:
-                        st.session_state["cl_coach_conv_id"] = chosen_conv
-                        st.session_state["cl_coach_is_fresh_new_chat"] = False
-                        _clear_transient_thread_state()
-                        st.rerun()
                 else:
                     st.caption("Current session ready · History persists automatically")
 
@@ -723,7 +752,6 @@ def render_coach_page() -> None:
                                 remaining[0]["conversation_id"] if remaining else "default"
                             )
                             st.session_state["cl_coach_conv_id"] = next_conv_id
-                            st.session_state["cl_coach_conv_picker"] = next_conv_id
                             st.session_state["cl_coach_is_fresh_new_chat"] = not bool(remaining)
                             _clear_transient_thread_state()
                             st.rerun()

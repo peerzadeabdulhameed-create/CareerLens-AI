@@ -521,41 +521,81 @@ def test_coach_new_chat_isolation_autotitle_and_switching_apptest(
     assert at.session_state["cl_coach_conv_id"] == "conv-first"
     assert any("First conversation reply" in md.value for md in at.markdown)
 
-    # Click + New Chat and confirm an extra rerun does NOT snap back to conv-first
+    # 1st + New Chat click -> empty conversation B, extra rerun does NOT snap back to conv-first
     [b for b in at.button if b.label == "+ New Chat"][0].click().run()
     assert not at.exception
-    new_conv_id = str(at.session_state["cl_coach_conv_id"])
-    assert new_conv_id != "conv-first"
-    assert at.session_state["cl_coach_conv_picker"] == new_conv_id
+    conv_b = str(at.session_state["cl_coach_conv_id"])
+    assert conv_b != "conv-first"
+    assert at.session_state.get("cl_coach_conv_picker") is None
     assert any("New Conversation Started" in md.value for md in at.markdown)
     assert not any("First conversation reply" in md.value for md in at.markdown)
 
     at.run()
     assert not at.exception
-    assert at.session_state["cl_coach_conv_id"] == new_conv_id
+    assert at.session_state["cl_coach_conv_id"] == conv_b
     assert any("New Conversation Started" in md.value for md in at.markdown)
 
-    # Send a message in the new conversation -> creates separate auto-titled thread
+    # Send a message in B -> creates separate auto-titled thread
     [b for b in at.button if b.label == "How can I improve my resume?"][0].click().run()
     assert not at.exception
+    assert at.session_state["cl_coach_conv_picker"] == conv_b
+
+    # 2nd + New Chat click -> genuinely new empty conversation C (distinct from A & B)
+    [b for b in at.button if b.label == "+ New Chat"][0].click().run()
+    assert not at.exception
+    conv_c = str(at.session_state["cl_coach_conv_id"])
+    assert conv_c not in {"conv-first", conv_b}
+    assert at.session_state.get("cl_coach_conv_picker") is None
+    assert any("New Conversation Started" in md.value for md in at.markdown)
+    assert not any("First conversation reply" in md.value for md in at.markdown)
+    assert not any("How can I improve my resume?" in md.value for md in at.markdown)
+
+    # Extra rerun keeps C empty without reverting to B or A
+    at.run()
+    assert not at.exception
+    assert at.session_state["cl_coach_conv_id"] == conv_c
+    assert any("New Conversation Started" in md.value for md in at.markdown)
+
+    # Send a message in C -> creates 3rd separate auto-titled thread
+    [b for b in at.button if b.label == "What skills should I learn next?"][0].click().run()
+    assert not at.exception
+    assert at.session_state["cl_coach_conv_picker"] == conv_c
+
     convs = list_ai_coach_conversations(db_path, actor=user, target_user_id=user.id)
-    assert len(convs) == 2
+    assert len(convs) == 3
     by_id = {c["conversation_id"]: c for c in convs}
     assert by_id["conv-first"]["message_count"] == 2
-    assert by_id[new_conv_id]["title"] == "How can I improve my resume?"
-    assert by_id[new_conv_id]["message_count"] == 2
+    assert by_id[conv_b]["title"] == "How can I improve my resume?"
+    assert by_id[conv_b]["message_count"] == 2
+    assert by_id[conv_c]["title"] == "What skills should I learn next?"
+    assert by_id[conv_c]["message_count"] == 2
 
-    # Switch back to conv-first via Conversation History selectbox
+    # Switch back to A, B, and C via Conversation History selectbox
     at.selectbox(key="cl_coach_conv_picker").set_value("conv-first").run()
     assert not at.exception
     assert at.session_state["cl_coach_conv_id"] == "conv-first"
     assert any("First conversation reply" in md.value for md in at.markdown)
+    assert not any("How can I improve my resume?" in md.value for md in at.markdown)
 
-    # Switch back to new_conv_id
-    at.selectbox(key="cl_coach_conv_picker").set_value(new_conv_id).run()
+    at.selectbox(key="cl_coach_conv_picker").set_value(conv_b).run()
     assert not at.exception
-    assert at.session_state["cl_coach_conv_id"] == new_conv_id
+    assert at.session_state["cl_coach_conv_id"] == conv_b
+    assert any("How can I improve my resume?" in md.value for md in at.markdown)
     assert not any("First conversation reply" in md.value for md in at.markdown)
+    assert not any("What skills should I learn next?" in md.value for md in at.markdown)
+
+    at.selectbox(key="cl_coach_conv_picker").set_value(conv_c).run()
+    assert not at.exception
+    assert at.session_state["cl_coach_conv_id"] == conv_c
+    assert any("What skills should I learn next?" in md.value for md in at.markdown)
+    assert not any("How can I improve my resume?" in md.value for md in at.markdown)
+
+    # 3rd + New Chat click from C also opens fresh empty conversation D
+    [b for b in at.button if b.label == "+ New Chat"][0].click().run()
+    assert not at.exception
+    conv_d = str(at.session_state["cl_coach_conv_id"])
+    assert conv_d not in {"conv-first", conv_b, conv_c}
+    assert any("New Conversation Started" in md.value for md in at.markdown)
 
 
 def test_coach_live_gemini_respects_consent_off_vs_on(tmp_path: Path) -> None:
