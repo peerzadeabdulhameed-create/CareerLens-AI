@@ -41,6 +41,8 @@ from careerlens.ui.components import (
 )
 from careerlens.ui.runtime import (
     consume_flash_message,
+    db_target_cache_key,
+    get_db_target,
     get_runtime_settings,
     load_active_dataset_cached,
     load_taxonomy_counts_cached,
@@ -173,10 +175,11 @@ def _build_learning_progress_area_figure(
 
 
 def render_dashboard_page() -> None:
-    """Render reference-matched Phase 8 Career Intelligence Dashboard backed by SQLite."""
+    """Render reference-matched Phase 8 Career Intelligence Dashboard."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     user = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("user", "admin"),
         resource="ui:dashboard",
     )
@@ -187,34 +190,34 @@ def render_dashboard_page() -> None:
     if flash:
         st.success(flash)
 
-    db_str = str(settings.db_path)
+    db_str = db_target_cache_key(settings)
     load_active_dataset_cached(db_str)
     counts = load_taxonomy_counts_cached(db_str)
-    resumes = list_user_resumes(settings.db_path, actor=user, target_user_id=user.id)
-    career_profile = get_user_career_profile(settings.db_path, actor=user, target_user_id=user.id)
+    resumes = list_user_resumes(db_target, actor=user, target_user_id=user.id)
+    career_profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
     roadmap_items = list_learning_roadmap_items(
-        settings.db_path, actor=user, target_user_id=user.id
+        db_target, actor=user, target_user_id=user.id
     )
-    assessments = list_skill_assessments(settings.db_path, actor=user, target_user_id=user.id)
-    applications = list_job_applications(settings.db_path, actor=user, target_user_id=user.id)
+    assessments = list_skill_assessments(db_target, actor=user, target_user_id=user.id)
+    applications = list_job_applications(db_target, actor=user, target_user_id=user.id)
 
     latest_resume = resumes[0] if resumes else None
     extraction = (
-        get_resume_extraction(settings.db_path, actor=user, resume_id=int(latest_resume["id"]))
+        get_resume_extraction(db_target, actor=user, resume_id=int(latest_resume["id"]))
         if latest_resume
         else None
     )
     resume_text = (
-        get_resume_text(settings.db_path, actor=user, resume_id=int(latest_resume["id"]))
+        get_resume_text(db_target, actor=user, resume_id=int(latest_resume["id"]))
         if latest_resume
         else None
     ) or ""
     recommendations = (
-        list_user_recommendations(settings.db_path, actor=user, resume_id=int(latest_resume["id"]))
+        list_user_recommendations(db_target, actor=user, resume_id=int(latest_resume["id"]))
         if latest_resume
         else []
     )
-    cached_vacancies = list_cached_vacancies(settings.db_path, limit=25)
+    cached_vacancies = list_cached_vacancies(db_target, limit=25)
     top_rec = recommendations[0] if recommendations else None
 
     # 1. Strict Reference Welcome Banner ("Welcome back" ONLY — no name or waving hand emoji)
@@ -264,7 +267,7 @@ def render_dashboard_page() -> None:
     )
     if top_rec is not None:
         save_readiness_snapshot(
-            settings.db_path,
+            db_target,
             actor=user,
             target_user_id=user.id,
             resume_id=int(latest_resume["id"]) if latest_resume else None,
@@ -278,7 +281,7 @@ def render_dashboard_page() -> None:
             explanation={"text": readiness.explanation_text},
         )
     readiness_history = list_readiness_history(
-        settings.db_path, actor=user, target_user_id=user.id, limit=6
+        db_target, actor=user, target_user_id=user.id, limit=6
     )
 
     extracted_skills = (extraction.get("extracted_skills") or []) if extraction else []
@@ -377,7 +380,7 @@ def render_dashboard_page() -> None:
             )
 
     with c_bars:
-        coverage_items = _compute_skill_coverage_bars(settings.db_path, top_rec, extracted_skills)
+        coverage_items = _compute_skill_coverage_bars(db_target, top_rec, extracted_skills)
         st.markdown(
             '<div class="cl-card">'
             '<div class="cl-card-header"><h3 class="cl-card-title">Skill Coverage</h3>'

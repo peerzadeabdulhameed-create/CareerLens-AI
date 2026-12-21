@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
-import re
 from typing import Any
 
 import pandas as pd
@@ -70,8 +70,11 @@ from careerlens.ui.components import (
 )
 from careerlens.ui.runtime import (
     SESSION_LAST_JOB_OUTCOME,
+    db_target_cache_key,
+    get_db_target,
     get_runtime_settings,
     require_page_access,
+    resolve_cached_db_target,
 )
 
 
@@ -515,7 +518,7 @@ def _render_recommended_jobs_tab(
     reference_skills: Sequence[str],
 ) -> None:
     """Resume-driven personalized India IT vacancy discovery & hard-eligibility ranking."""
-    db_path = settings.db_path
+    db_path = get_db_target(settings)
     cand_base, meta = _build_candidate_match_context(db_path, user)
 
     if not meta["has_resume"]:
@@ -706,7 +709,7 @@ def _render_internships_fresher_tab(
     reference_skills: Sequence[str],
 ) -> None:
     """Dedicated Internship & Entry-Level (0-2 yrs) discovery view."""
-    db_path = settings.db_path
+    db_path = get_db_target(settings)
     cand, _ = _build_candidate_match_context(db_path, user)
 
     st.info(
@@ -785,7 +788,7 @@ def _render_top_companies_tab(
     reference_skills: Sequence[str],
 ) -> None:
     """Top Technology Companies discovery dashboard with live official feeds + portal transparency."""
-    db_path = settings.db_path
+    db_path = get_db_target(settings)
     prune_expired_vacancies(db_path)
 
     c_f1, c_f2, c_f3, c_btn = st.columns([1.4, 1.3, 1.3, 1.0], vertical_alignment="bottom")
@@ -1251,7 +1254,7 @@ def _render_application_tracker_fragment(
     user: AuthenticatedUser,
 ) -> None:
     """Manage user-saved jobs and track job application statuses cleanly."""
-    db_path = Path(db_path_str)
+    db_path = resolve_cached_db_target(db_path_str)
     flash_app = st.session_state.pop("careerlens_app_tracker_flash", None)
     if flash_app:
         st.success(str(flash_app))
@@ -1355,7 +1358,7 @@ def render_saved_jobs_page() -> None:
     """Render dedicated Saved Jobs & Application Pipeline Tracker view."""
     settings = get_runtime_settings()
     user = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("user", "admin"),
         resource="ui:saved-jobs",
     )
@@ -1370,14 +1373,14 @@ def render_saved_jobs_page() -> None:
         ),
         badge_text="Opportunities · Application Tracker",
     )
-    _render_application_tracker_fragment(str(settings.db_path), user)
+    _render_application_tracker_fragment(db_target_cache_key(settings), user)
 
 
 def render_jobs_page() -> None:
     """Render Module 7 simplified student-friendly India IT Job Hunter."""
     settings = get_runtime_settings()
     user = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("user", "admin"),
         resource="ui:jobs",
     )
@@ -1393,7 +1396,7 @@ def render_jobs_page() -> None:
         badge_text="Opportunities · Live India IT Jobs",
     )
 
-    cand_input, cand_meta = _build_candidate_match_context(settings.db_path, user)
+    cand_input, cand_meta = _build_candidate_match_context(get_db_target(settings), user)
     candidate_skills = cand_meta["skills"]
     profile = cand_meta["profile"]
     raw_role = cand_meta["top_roles"][0] if cand_meta["top_roles"] else ""
@@ -1403,7 +1406,7 @@ def render_jobs_page() -> None:
             "", confirmed_skills=candidate_skills
         )[0]
     ref_skills = [
-        str(s["preferred_label"]) for s in list_active_skills(settings.db_path, limit=1200)
+        str(s["preferred_label"]) for s in list_active_skills(get_db_target(settings), limit=1200)
     ]
 
     location_options = ["All India", *INDIAN_IT_HUBS, "Remote"]
@@ -1519,7 +1522,7 @@ def render_jobs_page() -> None:
             with wifi_loading_overlay():
                 manager = _get_job_search_manager(settings)
                 outcome = manager.search_jobs(
-                    settings.db_path,
+                    get_db_target(settings),
                     query,
                     provider_mode="auto",
                     include_remote_supplement=remote_requested or not eff_loc,
@@ -1545,7 +1548,7 @@ def render_jobs_page() -> None:
                         if len(merged_vacs) >= 12:
                             break
                         alt_out = manager.search_jobs(
-                            settings.db_path,
+                            get_db_target(settings),
                             query.model_copy(update={"keywords": alt_kw}),
                             provider_mode="auto",
                             include_remote_supplement=remote_requested,
@@ -1596,7 +1599,7 @@ def render_jobs_page() -> None:
                 emp_filter=emp_opt,
                 mode_filter=mode_opt,
                 cand_input=cand_input,
-                db_path=settings.db_path,
+                db_path=get_db_target(settings),
                 user=user,
                 key_prefix="live_browse",
             )
@@ -1626,7 +1629,7 @@ def render_jobs_page() -> None:
         )
 
     with tab_market:
-        _render_india_market_tab(db_path=settings.db_path, reference_skills=ref_skills)
+        _render_india_market_tab(db_path=get_db_target(settings), reference_skills=ref_skills)
 
     with tab_tracker:
-        _render_application_tracker_fragment(str(settings.db_path), user)
+        _render_application_tracker_fragment(db_target_cache_key(settings), user)

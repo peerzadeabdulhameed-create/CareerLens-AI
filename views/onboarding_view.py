@@ -11,7 +11,12 @@ import streamlit.components.v1 as components
 from careerlens.db.repositories import complete_user_onboarding, get_user_career_profile
 from careerlens.security.auth import AuthenticatedUser
 from careerlens.ui.components import inject_unauthenticated_viewport_css
-from careerlens.ui.runtime import get_runtime_settings, require_page_access, set_flash_message
+from careerlens.ui.runtime import (
+    get_db_target,
+    get_runtime_settings,
+    require_page_access,
+    set_flash_message,
+)
 
 _ONBOARDING_STAGE_DIR = (
     Path(__file__).resolve().parents[1] / "src" / "careerlens" / "ui" / "onboarding_stage"
@@ -62,8 +67,9 @@ def dispatch_onboarding_submission(
 def render_onboarding_page() -> None:
     """Render the full-viewport 4-step Jitter-style CareerLens onboarding experience."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     user = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("user", "admin"),
         resource="ui:onboarding",
     )
@@ -71,7 +77,7 @@ def render_onboarding_page() -> None:
         return
 
     inject_unauthenticated_viewport_css()
-    profile = get_user_career_profile(settings.db_path, actor=user, target_user_id=user.id)
+    profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
 
     event_val = _careerlens_onboarding_stage(
         initial_name=user.full_name,
@@ -83,7 +89,7 @@ def render_onboarding_page() -> None:
         nonce = str(event_val.get("nonce") or "")
         if nonce and nonce != st.session_state.get(_LAST_OB_NONCE_KEY):
             st.session_state[_LAST_OB_NONCE_KEY] = nonce
-            done = dispatch_onboarding_submission(settings.db_path, user, event_val)
+            done = dispatch_onboarding_submission(db_target, user, event_val)
             if done:
                 set_flash_message("Workspace personalized cleanly!")
                 st.rerun()

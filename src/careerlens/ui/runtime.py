@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,7 +18,14 @@ from careerlens.config import (
 )
 from careerlens.constants import DEFAULT_SESSION_TIMEOUT_MINUTES
 from careerlens.data_pipeline.ingestor import ensure_active_dataset_loaded
-from careerlens.db.connection import get_connection
+from careerlens.db.connection import (
+    DbContext,
+    DbTarget,
+    database_exists,
+    is_operational_error,
+    rls_context,
+    transaction,
+)
 from careerlens.db.repositories import (
     get_active_dataset_metadata,
     get_active_taxonomy_counts,
@@ -54,11 +60,34 @@ SESSION_SELECTED_RESUME_ID = "careerlens_selected_resume_id"
 SESSION_LAST_JOB_OUTCOME = "careerlens_last_job_outcome"
 
 
+def get_db_target(settings: AppSettings) -> DbTarget:
+    """Return the active database target (AppSettings for Postgres, Path for SQLite)."""
+    return settings if settings.has_postgres_config else settings.db_path
+
+
+def db_target_cache_key(settings: AppSettings) -> str:
+    """Return a secret-free cache key string identifying the active database target."""
+    if settings.has_postgres_config:
+        return f"postgres:{settings.redacted_database_target()}"
+    return str(settings.db_path)
+
+
+def resolve_cached_db_target(db_path_str: str) -> DbTarget:
+    """Rehydrate a DbTarget inside cached Streamlit helpers without putting secrets in keys."""
+    if str(db_path_str).startswith("postgres:"):
+        return load_settings()
+    return Path(db_path_str)
+
+
+_resolve_cached_db_target = resolve_cached_db_target
+
+
 def _bootstrap_public_dataset_if_empty(settings: AppSettings) -> None:
     """Seed public ESCO ICT + India IT taxonomy automatically on first clean Cloud startup."""
     if settings.env == "testing":
         return
-    if get_active_dataset_metadata(settings.db_path) is not None:
+    db_target = get_db_target(settings)
+    if get_active_dataset_metadata(db_target) is not None:
         return
     raw_path = settings.raw_data_dir / "esco_v1_2_1_ict_raw.json"
     if not raw_path.is_file():
@@ -73,9 +102,9 @@ def _bootstrap_public_dataset_if_empty(settings: AppSettings) -> None:
         processed_out_path=None if processed_path.is_file() else processed_path,
         strict_mode=False,
     )
-    staged = stage_dataset_bundle(settings.db_path, bundle, actor_username="system_bootstrap")
+    staged = stage_dataset_bundle(db_target, bundle, actor_username="system_bootstrap")
     activate_dataset_version(
-        settings.db_path,
+        db_target,
         staged.dataset_version_id,
         actor_username="system_bootstrap",
     )
@@ -93,10 +122,11 @@ def _init_runtime_for_target(
     del db_override, env_override, uploads_override, backups_override, secrets_fingerprint
     settings = load_settings()
     settings.ensure_runtime_directories()
-    init_database(settings.db_path)
+    db_target = get_db_target(settings)
+    init_database(db_target)
     if settings.env != "testing":
         loaded = ensure_active_dataset_loaded(
-            settings.db_path,
+            db_target,
             processed_dir=settings.processed_data_dir,
             backups_dir=settings.backups_dir,
         )
@@ -125,19 +155,19 @@ def get_runtime_settings() -> AppSettings:
 @st.cache_data(ttl=300, show_spinner=False)
 def load_active_dataset_cached(db_path_str: str) -> dict[str, Any] | None:
     """Return cached metadata for the currently active taxonomy dataset."""
-    return get_active_dataset_metadata(Path(db_path_str))
+    return get_active_dataset_metadata(_resolve_cached_db_target(db_path_str))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_taxonomy_counts_cached(db_path_str: str) -> dict[str, int]:
     """Return cached counts for IT categories, active occupations, and skills."""
-    return get_active_taxonomy_counts(Path(db_path_str))
+    return get_active_taxonomy_counts(_resolve_cached_db_target(db_path_str))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_it_categories_cached(db_path_str: str) -> list[dict[str, Any]]:
     """Return cached list of the 18 strict India IT categories."""
-    return list_it_categories(Path(db_path_str))
+    return list_it_categories(_resolve_cached_db_target(db_path_str))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -146,14 +176,17 @@ def load_occupations_by_category_cached(
     category_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return cached active IT occupations filtered by category name."""
-    return list_active_occupations(Path(db_path_str), category_name=category_name)
+    return list_active_occupations(
+        _resolve_cached_db_target(db_path_str),
+        category_name=category_name,
+    )
 
 
 @st.cache_resource(show_spinner=False)
 def get_career_matcher_cached(db_path_str: str, dataset_version_tag: str) -> CareerMatcher:
     """Return cached TF-IDF + skill matcher invalidated cleanly on active dataset changes."""
     del dataset_version_tag
-    return CareerMatcher.from_database(Path(db_path_str))
+    return CareerMatcher.from_database(_resolve_cached_db_target(db_path_str))
 
 
 @st.cache_resource(show_spinner=False)
@@ -163,7 +196,7 @@ def get_skill_vocabulary_cached(
 ) -> tuple[SkillMatchRule, ...]:
     """Return compiled active ESCO skill rules cached per active taxonomy version."""
     del dataset_version_tag
-    return load_active_skill_vocabulary(Path(db_path_str))
+    return load_active_skill_vocabulary(_resolve_cached_db_target(db_path_str))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -173,24 +206,24 @@ def load_skill_metadata_cached(
 ) -> dict[str, dict[str, Any]]:
     """Return cached active ESCO skill descriptions and types for roadmap generation."""
     del dataset_version_tag
-    return load_skill_metadata_map(Path(db_path_str))
+    return load_skill_metadata_map(_resolve_cached_db_target(db_path_str))
 
 
-def _get_session_timeout_minutes(db_path: Path) -> int:
-    if not db_path.is_file():
+def _get_session_timeout_minutes(db_path: DbTarget) -> int:
+    if not database_exists(db_path):
         return DEFAULT_SESSION_TIMEOUT_MINUTES
-    conn = get_connection(db_path, read_only=True)
     try:
-        row = conn.execute(
-            "SELECT setting_value FROM system_settings WHERE setting_key = ?;",
-            ("session_timeout_minutes",),
-        ).fetchone()
-        if row and str(row["setting_value"]).isdigit():
-            return max(5, min(1440, int(row["setting_value"])))
-    except (sqlite3.Error, ValueError):
-        return DEFAULT_SESSION_TIMEOUT_MINUTES
-    finally:
-        conn.close()
+        with transaction(db_path, read_only=True) as conn:
+            row = conn.execute(
+                "SELECT setting_value FROM system_settings WHERE setting_key = ?;",
+                ("session_timeout_minutes",),
+            ).fetchone()
+            if row and str(row["setting_value"]).isdigit():
+                return max(5, min(1440, int(row["setting_value"])))
+    except Exception as exc:
+        if is_operational_error(exc) or isinstance(exc, ValueError):
+            return DEFAULT_SESSION_TIMEOUT_MINUTES
+        raise
     return DEFAULT_SESSION_TIMEOUT_MINUTES
 
 
@@ -204,31 +237,35 @@ def sign_in_session(user: AuthenticatedUser, *, portal: str | None = None) -> No
 
 
 def sign_out_session(
-    db_path: Path | None = None,
+    db_path: DbTarget | None = None,
     user: AuthenticatedUser | None = None,
 ) -> None:
     """Clear current authenticated session state safely and optionally audit logout."""
-    if db_path is not None and user is not None and db_path.is_file():
+    if db_path is not None and user is not None and database_exists(db_path):
         portal_val = str(st.session_state.get(SESSION_PORTAL_KEY) or user.role)
         safe_portal = "admin" if portal_val == "admin" else "user"
-        record_auth_event(
-            db_path,
-            user_id=user.id,
-            identifier=user.username,
-            portal=safe_portal,
-            event_type="logout",
-            status="success",
-        )
-        record_audit_event(
-            db_path,
-            user_id=user.id,
-            actor_username=user.username,
-            action="logout",
-            resource_type="auth",
-            resource_id=str(user.id),
-            status="success",
-            details={"portal": safe_portal},
-        )
+        actor_ctx = DbContext(user_id=user.id, role=user.role)
+        with rls_context(actor_ctx):
+            record_auth_event(
+                db_path,
+                user_id=user.id,
+                identifier=user.username,
+                portal=safe_portal,
+                event_type="logout",
+                status="success",
+                context=actor_ctx,
+            )
+            record_audit_event(
+                db_path,
+                user_id=user.id,
+                actor_username=user.username,
+                action="logout",
+                resource_type="auth",
+                resource_id=str(user.id),
+                status="success",
+                details={"portal": safe_portal},
+                context=actor_ctx,
+            )
     for key in (
         SESSION_USER_ID_KEY,
         SESSION_PORTAL_KEY,
@@ -253,6 +290,12 @@ def sign_out_session(
         "cl_coach_last_composer_nonce",
         "cl_coach_submitted_nonce",
         "cl_coach_selected_resume_id",
+        "cl_otp_reset_email",
+        "cl_otp_reset_proof",
+        "cl_otp_reset_sent_at",
+        "cl_otp_reset_step",
+        "cl_otp_reset_mode",
+        "cl_resume_dl_cache",
     ):
         st.session_state.pop(key, None)
 
@@ -268,8 +311,8 @@ def consume_flash_message() -> str | None:
     return str(msg) if msg else None
 
 
-def get_current_user(db_path: Path) -> AuthenticatedUser | None:
-    """Resolve active authenticated user from SQLite, checking timeout & approval status."""
+def get_current_user(db_path: DbTarget) -> AuthenticatedUser | None:
+    """Resolve active authenticated user from database, checking timeout & approval status."""
     raw_id = st.session_state.get(SESSION_USER_ID_KEY)
     if not isinstance(raw_id, int) or raw_id <= 0:
         return None
@@ -282,16 +325,19 @@ def get_current_user(db_path: Path) -> AuthenticatedUser | None:
                 minutes=timeout_mins
             ):
                 user_tmp = get_user_by_id(db_path, raw_id)
-                if user_tmp is not None and db_path.is_file():
-                    record_auth_event(
-                        db_path,
-                        user_id=user_tmp.id,
-                        identifier=user_tmp.username,
-                        portal="admin" if user_tmp.role == "admin" else "user",
-                        event_type="session_expired",
-                        status="denied",
-                        reason="inactivity_timeout",
-                    )
+                if user_tmp is not None and database_exists(db_path):
+                    timeout_ctx = DbContext(user_id=user_tmp.id, role=user_tmp.role)
+                    with rls_context(timeout_ctx):
+                        record_auth_event(
+                            db_path,
+                            user_id=user_tmp.id,
+                            identifier=user_tmp.username,
+                            portal="admin" if user_tmp.role == "admin" else "user",
+                            event_type="session_expired",
+                            status="denied",
+                            reason="inactivity_timeout",
+                            context=timeout_ctx,
+                        )
                 sign_out_session()
                 set_flash_message("Your session expired due to inactivity. Please sign in again.")
                 return None
@@ -316,7 +362,7 @@ def get_current_user(db_path: Path) -> AuthenticatedUser | None:
 
 
 def require_page_access(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     allowed_roles: tuple[str, ...] = ("user", "admin"),
     resource: str = "ui_page",
@@ -388,19 +434,17 @@ def render_sidebar_footer(
             unsafe_allow_html=True,
         )
 
-        if user.role == "admin" and settings.db_path.is_file():
-            conn = get_connection(settings.db_path, read_only=True)
-            try:
+        db_target = get_db_target(settings)
+        if user.role == "admin" and database_exists(db_target):
+            with transaction(db_target, read_only=True, context=DbContext(role="admin")) as conn:
                 p_cnt = conn.execute(
                     "SELECT COUNT(*) FROM users WHERE approval_status = 'pending';"
                 ).fetchone()[0]
-            finally:
-                conn.close()
             if p_cnt > 0:
                 st.warning(f"{int(p_cnt)} pending user approval(s) in queue.")
 
         if st.button("Sign Out", key="cl_sidebar_sign_out", use_container_width=True):
-            sign_out_session(settings.db_path, user)
+            sign_out_session(db_target, user)
             st.session_state[SESSION_PORTAL_MODE_KEY] = "admin" if user.role == "admin" else "user"
             set_flash_message("You have signed out cleanly.")
             st.rerun()
@@ -452,18 +496,16 @@ def render_workspace_topbar(settings: AppSettings, user: AuthenticatedUser | Non
                 st.caption(f"Filter active: {q_val}")
 
     with c_bell:
+        db_target = get_db_target(settings)
         if user.role == "admin":
             p_cnt = 0
-            if settings.db_path.is_file():
-                conn = get_connection(settings.db_path, read_only=True)
-                try:
+            if database_exists(db_target):
+                with transaction(db_target, read_only=True, context=DbContext(role="admin")) as conn:
                     p_cnt = int(
                         conn.execute(
                             "SELECT COUNT(*) FROM users WHERE approval_status = 'pending';"
                         ).fetchone()[0]
                     )
-                finally:
-                    conn.close()
             with st.popover(f"🔔 {p_cnt}" if p_cnt > 0 else "🔔", use_container_width=True):
                 if p_cnt > 0:
                     st.warning(f"{p_cnt} pending registration(s) awaiting review.")
@@ -472,7 +514,7 @@ def render_workspace_topbar(settings: AppSettings, user: AuthenticatedUser | Non
         else:
             from careerlens.db.repositories import list_user_notifications
 
-            notifs = list_user_notifications(settings.db_path, actor=user, target_user_id=user.id)
+            notifs = list_user_notifications(db_target, actor=user, target_user_id=user.id)
             unread = [n for n in notifs if not n["is_read"]]
             with st.popover(f"🔔 {len(unread)}" if unread else "🔔", use_container_width=True):
                 if not notifs:

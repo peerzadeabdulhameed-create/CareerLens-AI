@@ -3,17 +3,36 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from careerlens.constants import IT_CATEGORY_NAMES
-from careerlens.db.connection import get_connection, transaction
+from careerlens.db.connection import (
+    DbContext,
+    DbTarget,
+    get_connection,
+    get_table_columns,
+    is_postgres_connection,
+    transaction,
+)
 from careerlens.security.audit import record_audit_event, utc_now_iso
 from careerlens.security.auth import (
     AuthenticatedUser,
     require_admin,
     require_owner_or_admin,
 )
+from careerlens.storage import (
+    ResumeStorageError,
+    build_resume_storage_for_bucket,
+    delete_resume_blobs_detailed,
+)
+
+_LOGGER = logging.getLogger(__name__)
+_ALLOWED_RESUME_MIME_BY_EXT: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+}
 
 _ALLOWED_REMOTE_PREFS: frozenset[str] = frozenset({"onsite", "hybrid", "remote", "any"})
 _ALLOWED_EXP_LEVELS: frozenset[str] = frozenset({"student", "fresher", "junior", "mid", "senior"})
@@ -30,18 +49,183 @@ _ALLOWED_INTERVIEW_TYPES: frozenset[str] = frozenset(
 )
 
 
-def _safe_unlink_upload(uploads_dir: Path | None, stored_filename: str) -> None:
-    """Safely remove an uploaded resume artifact only if located within uploads_dir."""
-    if uploads_dir is None or not stored_filename:
-        return
-    base = uploads_dir.resolve()
-    candidate = (base / stored_filename).resolve()
-    try:
-        candidate.relative_to(base)
-    except ValueError:
-        return
-    if candidate.is_file():
-        candidate.unlink()
+def _actor_ctx(actor: AuthenticatedUser) -> DbContext:
+    return DbContext(user_id=actor.id, role=actor.role)
+
+
+def _delete_storage_blobs_with_tracking(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    targets: list[tuple[str, str | None, str | None]],
+    uploads_dir: Path | None = None,
+    user_deleted: bool = False,
+) -> dict[str, Any]:
+    """Delete resume blobs via batch/single storage APIs and record failures for reconciliation."""
+    keys_by_bucket: dict[str | None, list[str]] = {}
+    meta_by_key: dict[str, tuple[str, str | None]] = {}
+    for stored_filename, storage_bucket, storage_object_key in targets:
+        key = str(storage_object_key or stored_filename or "").strip()
+        if not key:
+            continue
+        raw_bucket = (str(storage_bucket).strip() if storage_bucket is not None else "")
+        bucket_key: str | None = None if raw_bucket in ("", "unknown") else raw_bucket
+        keys_by_bucket.setdefault(bucket_key, []).append(key)
+        meta_by_key[key] = (str(stored_filename), bucket_key)
+
+    if not keys_by_bucket:
+        return {"deleted": [], "failed": {}}
+
+    eff_target = (
+        db_path
+        if (not isinstance(db_path, Path) and bool(getattr(db_path, "has_supabase_storage", False)))
+        else None
+    )
+    if eff_target is None and uploads_dir is None:
+        return {"deleted": [], "failed": {}}
+
+    all_deleted: list[str] = []
+    all_failed: dict[str, str] = {}
+    resolved_buckets: dict[str, str] = {}
+    for bucket_key, group_keys in keys_by_bucket.items():
+        bucket_used, deleted_keys, failed_map = delete_resume_blobs_detailed(
+            eff_target,
+            uploads_dir=uploads_dir,
+            stored_filenames=group_keys,
+            bucket_name=bucket_key,
+        )
+        all_deleted.extend(deleted_keys)
+        for obj_key, err_msg in failed_map.items():
+            all_failed[obj_key] = err_msg
+            resolved_buckets[obj_key] = bucket_key or bucket_used
+
+    if all_failed:
+        audit_uid = None if user_deleted else actor.id
+        audit_ctx = _actor_ctx(actor)
+        for obj_key, err_msg in all_failed.items():
+            stored_name, recorded_bucket = meta_by_key.get(obj_key, (obj_key, None))
+            eff_bucket = recorded_bucket or resolved_buckets.get(obj_key, "unknown")
+            _LOGGER.warning(
+                "Resume storage deletion failed (bucket=%s, key=%s): %s",
+                eff_bucket,
+                obj_key,
+                err_msg,
+            )
+            try:
+                record_audit_event(
+                    db_path,
+                    user_id=audit_uid,
+                    actor_username=actor.username,
+                    action="resume_blob_delete_failed",
+                    resource_type="resume_storage",
+                    resource_id=obj_key,
+                    status="failure",
+                    details={
+                        "storage_bucket": eff_bucket,
+                        "storage_object_key": obj_key,
+                        "stored_filename": stored_name,
+                        "error": err_msg,
+                    },
+                    context=audit_ctx,
+                )
+            except Exception as audit_exc:
+                _LOGGER.warning(
+                    "Unable to record orphan storage audit row for %s (%s)",
+                    obj_key,
+                    type(audit_exc).__name__,
+                )
+    return {"deleted": all_deleted, "failed": all_failed}
+
+
+def reconcile_orphaned_resume_blobs(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    uploads_dir: Path | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Retry unresolved resume_blob_delete_failed entries cleanly and audit reconciled objects."""
+    require_admin(actor, db_path=db_path, resource="storage_orphan_reconcile")
+    safe_limit = max(1, min(int(limit), 500))
+    with transaction(db_path, read_only=True, context=_actor_ctx(actor)) as conn:
+        unresolved_rows = conn.execute(
+            """
+            SELECT f.id, f.resource_id, f.details_json
+            FROM audit_logs f
+            WHERE f.action = 'resume_blob_delete_failed'
+              AND f.id IN (
+                  SELECT MAX(f2.id)
+                  FROM audit_logs f2
+                  WHERE f2.action = 'resume_blob_delete_failed'
+                    AND f2.resource_id IS NOT NULL
+                    AND f2.resource_id <> ''
+                  GROUP BY f2.resource_id
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM audit_logs r
+                  WHERE r.action = 'resume_blob_delete_reconciled'
+                    AND r.resource_id = f.resource_id
+                    AND r.id > f.id
+              )
+            ORDER BY f.id ASC
+            LIMIT ?;
+            """,
+            (safe_limit,),
+        ).fetchall()
+
+    keys_by_bucket: dict[str | None, list[str]] = {}
+    pending_count = 0
+    for row in unresolved_rows:
+        key = str(row["resource_id"] or "").strip()
+        if not key:
+            continue
+        details = json.loads(row["details_json"] or "{}")
+        raw_bucket = str(details.get("storage_bucket") or "").strip()
+        bucket_key: str | None = None if raw_bucket in ("", "unknown") else raw_bucket
+        keys_by_bucket.setdefault(bucket_key, []).append(key)
+        pending_count += 1
+
+    if pending_count == 0:
+        return {"pending": 0, "reconciled": [], "still_failed": {}}
+
+    eff_target = (
+        db_path
+        if (not isinstance(db_path, Path) and bool(getattr(db_path, "has_supabase_storage", False)))
+        else None
+    )
+    all_reconciled: list[str] = []
+    all_still_failed: dict[str, str] = {}
+    for bucket_key, group_keys in keys_by_bucket.items():
+        bucket_used, deleted_keys, failed_map = delete_resume_blobs_detailed(
+            eff_target,
+            uploads_dir=uploads_dir,
+            stored_filenames=group_keys,
+            bucket_name=bucket_key,
+        )
+        recorded_bucket = bucket_key or bucket_used
+        for k in deleted_keys:
+            all_reconciled.append(k)
+            record_audit_event(
+                db_path,
+                user_id=actor.id,
+                actor_username=actor.username,
+                action="resume_blob_delete_reconciled",
+                resource_type="resume_storage",
+                resource_id=k,
+                status="success",
+                details={"storage_bucket": recorded_bucket, "storage_object_key": k},
+                context=_actor_ctx(actor),
+            )
+        for k, err_msg in failed_map.items():
+            all_still_failed[k] = err_msg
+            _LOGGER.warning("Orphan resume blob reconciliation failed for %s: %s", k, err_msg)
+
+    return {
+        "pending": pending_count,
+        "reconciled": all_reconciled,
+        "still_failed": all_still_failed,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -49,7 +233,7 @@ def _safe_unlink_upload(uploads_dir: Path | None, stored_filename: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def list_it_categories(db_path: Path) -> list[dict[str, Any]]:
+def list_it_categories(db_path: DbTarget) -> list[dict[str, Any]]:
     """Return all 18 India IT categories in canonical display order."""
     conn = get_connection(db_path, read_only=True)
     try:
@@ -66,13 +250,13 @@ def list_it_categories(db_path: Path) -> list[dict[str, Any]]:
 
 
 def list_active_occupations(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     category_name: str | None = None,
     search_query: str | None = None,
 ) -> list[dict[str, Any]]:
     """List active India IT reference occupations with essential/optional skill counts."""
-    clauses = ["dv.validation_status = 'active'", "o.is_active = 1"]
+    clauses = ["dv.validation_status = 'active'", "o.is_active = TRUE"]
     params: list[Any] = []
 
     if category_name and category_name.strip() and category_name.strip() != "All":
@@ -90,10 +274,7 @@ def list_active_occupations(
     where_sql = " AND ".join(clauses)
     conn = get_connection(db_path, read_only=True)
     try:
-        occ_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(occupations);").fetchall()
-        }
+        occ_cols = get_table_columns(conn, "occupations")
         domain_expr = (
             "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
         )
@@ -157,14 +338,11 @@ def list_active_occupations(
         conn.close()
 
 
-def get_occupation_detail(db_path: Path, occupation_id: int) -> dict[str, Any] | None:
+def get_occupation_detail(db_path: DbTarget, occupation_id: int) -> dict[str, Any] | None:
     """Return full occupation details and separate essential/optional skills."""
     conn = get_connection(db_path, read_only=True)
     try:
-        occ_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(occupations);").fetchall()
-        }
+        occ_cols = get_table_columns(conn, "occupations")
         domain_expr = (
             "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
         )
@@ -188,8 +366,8 @@ def get_occupation_detail(db_path: Path, occupation_id: int) -> dict[str, Any] |
             FROM occupations o
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
             INNER JOIN it_categories c ON c.id = o.category_id
-            WHERE o.id = ? AND dv.validation_status = 'active' AND o.is_active = 1;
-            """,  # noqa: S608 - static PRAGMA-guarded column expressions
+            WHERE o.id = ? AND dv.validation_status = 'active' AND o.is_active = TRUE;
+            """,  # noqa: S608 - static schema-guarded column expressions
             (occupation_id,),
         ).fetchone()
         if occ_row is None:
@@ -285,7 +463,7 @@ def list_active_skills(
         conn.close()
 
 
-def get_active_dataset_metadata(db_path: Path) -> dict[str, Any] | None:
+def get_active_dataset_metadata(db_path: DbTarget) -> dict[str, Any] | None:
     """Return metadata for the currently active taxonomy dataset version, if any."""
     conn = get_connection(db_path, read_only=True)
     try:
@@ -304,7 +482,7 @@ def get_active_dataset_metadata(db_path: Path) -> dict[str, Any] | None:
         conn.close()
 
 
-def get_active_taxonomy_counts(db_path: Path) -> dict[str, int]:
+def get_active_taxonomy_counts(db_path: DbTarget) -> dict[str, int]:
     """Return reference counts for categories, active IT occupations, and skills."""
     conn = get_connection(db_path, read_only=True)
     try:
@@ -313,7 +491,7 @@ def get_active_taxonomy_counts(db_path: Path) -> dict[str, int]:
             """
             SELECT COUNT(*) FROM occupations o
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-            WHERE dv.validation_status = 'active' AND o.is_active = 1;
+            WHERE dv.validation_status = 'active' AND o.is_active = TRUE;
             """
         ).fetchone()[0]
         skills_count = conn.execute(
@@ -332,7 +510,7 @@ def get_active_taxonomy_counts(db_path: Path) -> dict[str, int]:
         conn.close()
 
 
-def get_taxonomy_quality_summary(db_path: Path) -> dict[str, Any]:
+def get_taxonomy_quality_summary(db_path: DbTarget) -> dict[str, Any]:
     """Compute reference taxonomy completeness, missing-field, and duplicate metrics."""
     conn = get_connection(db_path, read_only=True)
     try:
@@ -341,7 +519,7 @@ def get_taxonomy_quality_summary(db_path: Path) -> dict[str, Any]:
                 """
                 SELECT COUNT(*) FROM occupations o
                 INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-                WHERE dv.validation_status = 'active' AND o.is_active = 1;
+                WHERE dv.validation_status = 'active' AND o.is_active = TRUE;
                 """
             ).fetchone()[0]
         )
@@ -371,7 +549,7 @@ def get_taxonomy_quality_summary(db_path: Path) -> dict[str, Any]:
                 """
                 SELECT COUNT(*) FROM occupations o
                 INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-                WHERE dv.validation_status = 'active' AND o.is_active = 1
+                WHERE dv.validation_status = 'active' AND o.is_active = TRUE
                   AND COALESCE(TRIM(o.nco_2015_code), '') = '';
                 """
             ).fetchone()[0]
@@ -381,7 +559,7 @@ def get_taxonomy_quality_summary(db_path: Path) -> dict[str, Any]:
                 """
                 SELECT COUNT(*) FROM occupations o
                 INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-                WHERE dv.validation_status = 'active' AND o.is_active = 1
+                WHERE dv.validation_status = 'active' AND o.is_active = TRUE
                   AND COALESCE(TRIM(o.alt_labels_json), '[]') IN ('', '[]');
                 """
             ).fetchone()[0]
@@ -403,10 +581,10 @@ def get_taxonomy_quality_summary(db_path: Path) -> dict[str, Any]:
                     SELECT LOWER(TRIM(o.title)) AS t, COUNT(*) AS c
                     FROM occupations o
                     INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-                    WHERE dv.validation_status = 'active' AND o.is_active = 1
+                    WHERE dv.validation_status = 'active' AND o.is_active = TRUE
                     GROUP BY LOWER(TRIM(o.title))
-                    HAVING c > 1
-                );
+                    HAVING COUNT(*) > 1
+                ) AS dup_occ_sub;
                 """
             ).fetchone()[0]
         )
@@ -419,8 +597,8 @@ def get_taxonomy_quality_summary(db_path: Path) -> dict[str, Any]:
                     INNER JOIN dataset_versions dv ON dv.id = s.dataset_version_id
                     WHERE dv.validation_status = 'active'
                     GROUP BY LOWER(TRIM(s.preferred_label))
-                    HAVING c > 1
-                );
+                    HAVING COUNT(*) > 1
+                ) AS dup_skill_sub;
                 """
             ).fetchone()[0]
         )
@@ -455,12 +633,12 @@ def get_privacy_preferences(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"privacy:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             """
             SELECT user_id, consent_resume_storage, consent_analytics_aggregation,
-                   COALESCE(consent_external_ai, 0) AS consent_external_ai,
+                   COALESCE(consent_external_ai, FALSE) AS consent_external_ai,
                    retention_days, updated_at
             FROM user_privacy_preferences
             WHERE user_id = ?;
@@ -499,7 +677,7 @@ def update_privacy_preferences(
         raise ValueError("retention_days must be between 1 and 3650.")
 
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         if consent_external_ai is None:
             conn.execute(
                 """
@@ -511,8 +689,8 @@ def update_privacy_preferences(
                 WHERE user_id = ?;
                 """,
                 (
-                    1 if consent_resume_storage else 0,
-                    1 if consent_analytics_aggregation else 0,
+                    bool(consent_resume_storage),
+                    bool(consent_analytics_aggregation),
                     int(retention_days),
                     now_iso,
                     target_user_id,
@@ -530,9 +708,9 @@ def update_privacy_preferences(
                 WHERE user_id = ?;
                 """,
                 (
-                    1 if consent_resume_storage else 0,
-                    1 if consent_analytics_aggregation else 0,
-                    1 if consent_external_ai else 0,
+                    bool(consent_resume_storage),
+                    bool(consent_analytics_aggregation),
+                    bool(consent_external_ai),
                     int(retention_days),
                     now_iso,
                     target_user_id,
@@ -562,13 +740,13 @@ def list_user_resumes(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"resumes:user:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
-            SELECT id, user_id, original_filename, stored_filename, file_ext, mime_type,
-                   file_size_bytes, sha256_hash, word_count, extraction_status,
-                   extraction_warnings_json, uploaded_at
+            SELECT id, user_id, original_filename, stored_filename, storage_bucket,
+                   storage_object_key, file_ext, mime_type, file_size_bytes, sha256_hash,
+                   word_count, extraction_status, extraction_warnings_json, uploaded_at
             FROM resumes
             WHERE user_id = ?
             ORDER BY uploaded_at DESC, id DESC;
@@ -592,7 +770,7 @@ def get_resume_extraction(
     resume_id: int,
 ) -> dict[str, Any] | None:
     """Return extracted skills/experience/education for resume_id after ownership check."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         owner_row = conn.execute(
             "SELECT user_id FROM resumes WHERE id = ?;", (resume_id,)
@@ -610,7 +788,7 @@ def get_resume_extraction(
         resource=f"extraction:{resume_id}",
     )
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             """
@@ -642,7 +820,7 @@ def get_resume_text(
     resume_id: int,
 ) -> str | None:
     """Return stored extracted_text for resume_id after strict ownership enforcement."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             "SELECT user_id, extracted_text FROM resumes WHERE id = ?;",
@@ -665,7 +843,7 @@ def list_user_recommendations(
     resume_id: int,
 ) -> list[dict[str, Any]]:
     """Return career recommendations for resume_id after verifying resume ownership."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         owner_row = conn.execute(
             "SELECT user_id FROM resumes WHERE id = ?;", (resume_id,)
@@ -683,12 +861,9 @@ def list_user_recommendations(
         resource=f"recommendations:{resume_id}",
     )
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        occ_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(occupations);").fetchall()
-        }
+        occ_cols = get_table_columns(conn, "occupations")
         domain_expr = (
             "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
         )
@@ -736,17 +911,21 @@ def list_user_recommendations(
 
 
 def delete_user_resume(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     actor: AuthenticatedUser,
     resume_id: int,
     uploads_dir: Path | None = None,
 ) -> bool:
     """Delete one user resume (and cascaded extractions/recommendations) safely."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
-            "SELECT user_id, stored_filename FROM resumes WHERE id = ?;", (resume_id,)
+            """
+            SELECT user_id, stored_filename, storage_bucket, storage_object_key
+            FROM resumes WHERE id = ?;
+            """,
+            (resume_id,),
         ).fetchone()
     finally:
         conn.close()
@@ -756,9 +935,13 @@ def delete_user_resume(
 
     owner_id = int(row["user_id"])
     stored_filename = str(row["stored_filename"])
+    storage_bucket = str(row["storage_bucket"]) if row["storage_bucket"] is not None else None
+    storage_object_key = (
+        str(row["storage_object_key"]) if row["storage_object_key"] is not None else None
+    )
     require_owner_or_admin(actor, owner_id, db_path=db_path, resource=f"resume:{resume_id}")
 
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         tx_conn.execute("DELETE FROM resumes WHERE id = ?;", (resume_id,))
         record_audit_event(
             tx_conn,
@@ -768,11 +951,99 @@ def delete_user_resume(
             resource_type="resume",
             resource_id=str(resume_id),
             status="success",
-            details={"owner_user_id": owner_id},
+            details={
+                "owner_user_id": owner_id,
+                "storage_bucket": storage_bucket or "local",
+                "storage_object_key": storage_object_key or stored_filename,
+            },
         )
 
-    _safe_unlink_upload(uploads_dir, stored_filename)
+    _delete_storage_blobs_with_tracking(
+        db_path,
+        actor=actor,
+        targets=[(stored_filename, storage_bucket, storage_object_key)],
+        uploads_dir=uploads_dir,
+        user_deleted=False,
+    )
     return True
+
+
+def download_user_resume(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    resume_id: int,
+    uploads_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Backend-proxied resume download enforcing ownership, MIME verification, and audit trail."""
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
+    try:
+        row = conn.execute(
+            """
+            SELECT id, user_id, original_filename, stored_filename, storage_bucket,
+                   storage_object_key, file_ext, mime_type
+            FROM resumes
+            WHERE id = ?;
+            """,
+            (resume_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        raise FileNotFoundError(f"Resume {resume_id} not found.")
+
+    owner_id = int(row["user_id"])
+    require_owner_or_admin(
+        actor,
+        owner_id,
+        db_path=db_path,
+        resource=f"resume_download:{resume_id}",
+    )
+
+    file_ext = str(row["file_ext"]).lower()
+    expected_mime = _ALLOWED_RESUME_MIME_BY_EXT.get(file_ext)
+    mime_type = str(row["mime_type"]).lower()
+    if expected_mime is None or mime_type != expected_mime:
+        raise ResumeStorageError("Stored resume MIME type does not match permitted PDF/TXT formats.")
+
+    object_key = str(row["storage_object_key"] or row["stored_filename"] or "").strip()
+    if Path(object_key).suffix.lower() != file_ext:
+        raise ResumeStorageError(
+            "Stored resume object extension does not match permitted PDF/TXT format."
+        )
+
+    recorded_bucket = (
+        str(row["storage_bucket"]).strip() if row["storage_bucket"] is not None else ""
+    )
+    bucket_arg = None if recorded_bucket in ("", "unknown") else recorded_bucket
+    storage = build_resume_storage_for_bucket(
+        db_path if not isinstance(db_path, Path) else None,
+        bucket_name=bucket_arg,
+        uploads_dir=uploads_dir,
+    )
+    if storage is None:
+        raise ResumeStorageError("Resume storage backend is not configured.")
+
+    raw_bytes = storage.read_resume_bytes(object_key)
+    record_audit_event(
+        db_path,
+        user_id=actor.id,
+        actor_username=actor.username,
+        action="resume_download",
+        resource_type="resume",
+        resource_id=str(resume_id),
+        status="success",
+        details={"owner_user_id": owner_id, "mime_type": mime_type},
+        context=_actor_ctx(actor),
+    )
+    return {
+        "resume_id": int(row["id"]),
+        "filename": str(row["original_filename"]),
+        "mime_type": mime_type,
+        "file_ext": file_ext,
+        "content": raw_bytes,
+    }
 
 
 def export_user_data(
@@ -785,7 +1056,7 @@ def export_user_data(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"export:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         user_row = conn.execute(
             """
@@ -875,7 +1146,7 @@ def get_user_career_profile(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"career_profile:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             """
@@ -955,7 +1226,7 @@ def upsert_user_career_profile(
     note_clean = " ".join(career_goal_note.strip().split())[:400]
     now_iso = utc_now_iso()
 
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         conn.execute(
             """
             INSERT INTO user_career_profiles (
@@ -1031,7 +1302,7 @@ def complete_user_onboarding(
         raise ValueError("Unsupported onboarding selection.")
 
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         conn.execute(
             "UPDATE users SET full_name = ?, updated_at = ? WHERE id = ?;",
             (clean_name, now_iso, target_user_id),
@@ -1042,10 +1313,10 @@ def complete_user_onboarding(
                 user_id, target_category_name, preferred_city, remote_preference,
                 experience_level, weekly_study_hours, self_assessed_skills_json,
                 career_goal_note, onboarding_completed, onboarding_user_type, updated_at
-            ) VALUES (?, NULL, 'Bengaluru', 'hybrid', ?, 10, '[]', '', 1, ?, ?)
+            ) VALUES (?, NULL, 'Bengaluru', 'hybrid', ?, 10, '[]', '', TRUE, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 experience_level = excluded.experience_level,
-                onboarding_completed = 1,
+                onboarding_completed = TRUE,
                 onboarding_user_type = excluded.onboarding_user_type,
                 updated_at = excluded.updated_at;
             """,
@@ -1082,7 +1353,7 @@ def list_learning_roadmap_items(
         params.append(int(occupation_id))
     where_sql = " AND ".join(clauses)
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             f"""
@@ -1124,7 +1395,7 @@ def save_learning_roadmap_items(
         resource=f"roadmap_save:{target_user_id}:{occupation_id}",
     )
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         existing_rows = conn.execute(
             """
             SELECT skill_name, status, notes, created_at
@@ -1214,7 +1485,7 @@ def update_roadmap_item_progress(
     if status not in _ALLOWED_ROADMAP_STATUS:
         raise ValueError(f"Unsupported roadmap status: {status}")
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         owner_row = conn.execute(
             "SELECT user_id, occupation_id, notes FROM learning_roadmap_items WHERE id = ?;",
@@ -1235,7 +1506,7 @@ def update_roadmap_item_progress(
         else str(owner_row["notes"] or "")
     )
     now_iso = utc_now_iso()
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         tx_conn.execute(
             """
             UPDATE learning_roadmap_items
@@ -1278,7 +1549,7 @@ def delete_learning_roadmap(
         db_path=db_path,
         resource=f"roadmap_delete:{target_user_id}:{occupation_id}",
     )
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         cur = tx_conn.execute(
             "DELETE FROM learning_roadmap_items WHERE user_id = ? AND occupation_id = ?;",
             (target_user_id, int(occupation_id)),
@@ -1309,7 +1580,7 @@ def delete_user_account(
         actor, target_user_id, db_path=db_path, resource=f"account_delete:{target_user_id}"
     )
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         user_row = conn.execute(
             "SELECT username FROM users WHERE id = ?;", (target_user_id,)
@@ -1317,16 +1588,25 @@ def delete_user_account(
         if user_row is None:
             return False
         target_username = str(user_row["username"])
-        files = [
-            str(r["stored_filename"])
+        files: list[tuple[str, str | None, str | None]] = [
+            (
+                str(r["stored_filename"]),
+                str(r["storage_bucket"]) if r["storage_bucket"] is not None else None,
+                str(r["storage_object_key"]) if r["storage_object_key"] is not None else None,
+            )
             for r in conn.execute(
-                "SELECT stored_filename FROM resumes WHERE user_id = ?;", (target_user_id,)
+                """
+                SELECT stored_filename, storage_bucket, storage_object_key
+                FROM resumes
+                WHERE user_id = ?;
+                """,
+                (target_user_id,),
             ).fetchall()
         ]
     finally:
         conn.close()
 
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         tx_conn.execute("DELETE FROM users WHERE id = ?;", (target_user_id,))
         record_audit_event(
             tx_conn,
@@ -1336,11 +1616,20 @@ def delete_user_account(
             resource_type="user",
             resource_id=str(target_user_id),
             status="success",
-            details={"deleted_username": target_username, "files_removed": len(files)},
+            details={
+                "deleted_username": target_username,
+                "files_removed": len(files),
+                "storage_object_keys": [k or s for s, _b, k in files],
+            },
         )
 
-    for stored_name in files:
-        _safe_unlink_upload(uploads_dir, stored_name)
+    _delete_storage_blobs_with_tracking(
+        db_path,
+        actor=actor,
+        targets=files,
+        uploads_dir=uploads_dir,
+        user_deleted=(actor.id == target_user_id),
+    )
     return True
 
 
@@ -1352,7 +1641,7 @@ def update_resume_extracted_skills(
     confirmed_skills: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Persist user-confirmed or edited resume skills on the latest extraction row."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             """
@@ -1403,7 +1692,7 @@ def update_resume_extracted_skills(
             }
         )
 
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         tx_conn.execute(
             "UPDATE resume_extractions SET extracted_skills_json = ? WHERE id = ?;",
             (json.dumps(cleaned_payload, ensure_ascii=False), int(row["id"])),
@@ -1440,14 +1729,15 @@ def save_skill_assessment(
         actor, target_user_id, db_path=db_path, resource=f"assessment:{target_user_id}"
     )
     now_iso = utc_now_iso()
-    with transaction(db_path) as tx_conn:
-        cur = tx_conn.execute(
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
+        row = tx_conn.execute(
             """
             INSERT INTO skill_assessments (
                 user_id, category_name, responses_json, average_score,
                 strengths_json, improvement_areas_json, assessed_skills_json,
                 disclaimer_note, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id;
             """,
             (
                 target_user_id,
@@ -1460,8 +1750,9 @@ def save_skill_assessment(
                 disclaimer_note,
                 now_iso,
             ),
-        )
-        new_id = int(cur.lastrowid)
+        ).fetchone()
+        assert row is not None
+        new_id = int(row["id"])
         record_audit_event(
             tx_conn,
             user_id=actor.id,
@@ -1487,7 +1778,7 @@ def list_skill_assessments(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"assessment:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -1519,13 +1810,13 @@ def list_skill_assessments(
 # ---------------------------------------------------------------------------
 
 
-def get_admin_system_stats(db_path: Path, *, actor: AuthenticatedUser) -> dict[str, Any]:
+def get_admin_system_stats(db_path: DbTarget, *, actor: AuthenticatedUser) -> dict[str, Any]:
     """Return system-wide telemetry for Module 10 Administrator Dashboard."""
     require_admin(actor, db_path=db_path, resource="admin_stats")
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         total_users = conn.execute("SELECT COUNT(*) FROM users;").fetchone()[0]
-        active_users = conn.execute("SELECT COUNT(*) FROM users WHERE is_active = 1;").fetchone()[0]
+        active_users = conn.execute("SELECT COUNT(*) FROM users WHERE is_active = TRUE;").fetchone()[0]
         admin_users = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin';").fetchone()[0]
         resumes_count = conn.execute("SELECT COUNT(*) FROM resumes;").fetchone()[0]
         recs_count = conn.execute("SELECT COUNT(*) FROM career_recommendations;").fetchone()[0]
@@ -1533,7 +1824,7 @@ def get_admin_system_stats(db_path: Path, *, actor: AuthenticatedUser) -> dict[s
             """
             SELECT COUNT(*) FROM occupations o
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-            WHERE dv.validation_status = 'active' AND o.is_active = 1;
+            WHERE dv.validation_status = 'active' AND o.is_active = TRUE;
             """
         ).fetchone()[0]
         active_skills = conn.execute(
@@ -1544,11 +1835,11 @@ def get_admin_system_stats(db_path: Path, *, actor: AuthenticatedUser) -> dict[s
             """
         ).fetchone()[0]
         vacancies_count = conn.execute(
-            "SELECT COUNT(*) FROM job_vacancies WHERE is_active = 1;"
+            "SELECT COUNT(*) FROM job_vacancies WHERE is_active = TRUE;"
         ).fetchone()[0]
         api_calls = conn.execute("SELECT COUNT(*) FROM api_usage_log;").fetchone()[0]
         api_errors = conn.execute(
-            "SELECT COUNT(*) FROM api_usage_log WHERE success = 0;"
+            "SELECT COUNT(*) FROM api_usage_log WHERE success = FALSE;"
         ).fetchone()[0]
         denied_events = conn.execute(
             "SELECT COUNT(*) FROM audit_logs WHERE status = 'denied';"
@@ -1575,10 +1866,10 @@ def get_admin_system_stats(db_path: Path, *, actor: AuthenticatedUser) -> dict[s
         conn.close()
 
 
-def list_users_admin(db_path: Path, *, actor: AuthenticatedUser) -> list[dict[str, Any]]:
+def list_users_admin(db_path: DbTarget, *, actor: AuthenticatedUser) -> list[dict[str, Any]]:
     """List all users for admin management without exposing password hashes."""
     require_admin(actor, db_path=db_path, resource="admin_user_list")
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -1607,7 +1898,7 @@ def set_user_active_status(
         raise ValueError("Administrators cannot deactivate their own active account.")
 
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         target = conn.execute(
             "SELECT role, is_active, approval_status FROM users WHERE id = ?;",
             (target_user_id,),
@@ -1616,7 +1907,7 @@ def set_user_active_status(
             raise KeyError(f"User {target_user_id} not found.")
         if str(target["role"]) == "admin" and not is_active:
             active_admins = conn.execute(
-                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 "
+                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = TRUE "
                 "AND approval_status = 'approved';"
             ).fetchone()[0]
             if int(active_admins) <= 1 and bool(target["is_active"]):
@@ -1631,7 +1922,7 @@ def set_user_active_status(
                 approved_at = ?, updated_at = ?
             WHERE id = ?;
             """,
-            (1 if is_active else 0, new_status, actor.id, now_iso, now_iso, target_user_id),
+            (bool(is_active), new_status, actor.id, now_iso, now_iso, target_user_id),
         )
         conn.execute(
             """
@@ -1688,7 +1979,7 @@ def save_readiness_snapshot(
         actor, target_user_id, db_path=db_path, resource=f"readiness:{target_user_id}"
     )
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         conn.execute(
             """
             INSERT INTO readiness_history (
@@ -1725,7 +2016,7 @@ def list_readiness_history(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"readiness:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -1771,7 +2062,7 @@ def save_user_job(
         actor, target_user_id, db_path=db_path, resource=f"saved_job:{target_user_id}"
     )
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         conn.execute(
             """
             INSERT INTO saved_jobs (
@@ -1791,7 +2082,7 @@ def save_user_job(
                 title[:200],
                 company_name[:160],
                 location_raw[:160],
-                1 if is_remote else 0,
+                bool(is_remote),
                 category_tag,
                 redirect_url,
                 salary_text[:120],
@@ -1851,7 +2142,7 @@ def list_saved_jobs(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"saved_job:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             "SELECT * FROM saved_jobs WHERE user_id = ? ORDER BY id DESC;",
@@ -1869,7 +2160,7 @@ def remove_saved_job(
     saved_job_id: int,
 ) -> bool:
     """Delete one saved job enforcing strict ownership."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             "SELECT user_id FROM saved_jobs WHERE id = ?;", (int(saved_job_id),)
@@ -1881,7 +2172,7 @@ def remove_saved_job(
     require_owner_or_admin(
         actor, int(row["user_id"]), db_path=db_path, resource=f"saved_job:{saved_job_id}"
     )
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         cur = tx_conn.execute("DELETE FROM saved_jobs WHERE id = ?;", (int(saved_job_id),))
         return cur.rowcount > 0
 
@@ -1896,7 +2187,7 @@ def list_job_applications(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"application:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             "SELECT * FROM job_applications WHERE user_id = ? ORDER BY updated_at DESC, id DESC;",
@@ -1919,7 +2210,7 @@ def update_job_application_status(
     if status not in _ALLOWED_APPLICATION_STATUS:
         raise ValueError(f"Unsupported application status: {status}")
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             "SELECT user_id, applied_at FROM job_applications WHERE id = ?;",
@@ -1937,7 +2228,7 @@ def update_job_application_status(
     now_iso = utc_now_iso()
     applied_at = row["applied_at"] or (now_iso if status == "Applied" else None)
     notes_clean = " ".join(notes.strip().split())[:400]
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         tx_conn.execute(
             """
             UPDATE job_applications
@@ -1980,13 +2271,14 @@ def log_interview_practice(
         raise ValueError(f"Unsupported interview question_type: {question_type}")
     rating = max(1, min(int(confidence_rating), 5))
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
-        cur = conn.execute(
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
+        row = conn.execute(
             """
             INSERT INTO interview_practice_logs (
                 user_id, occupation_id, role_title, question_type, question_text,
                 completed, confidence_rating, user_notes, practiced_at
-            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, TRUE, ?, ?, ?)
+            RETURNING id;
             """,
             (
                 target_user_id,
@@ -1998,8 +2290,9 @@ def log_interview_practice(
                 " ".join(user_notes.strip().split())[:400],
                 now_iso,
             ),
-        )
-        log_id = int(cur.lastrowid)
+        ).fetchone()
+        assert row is not None
+        log_id = int(row["id"])
         record_audit_event(
             conn,
             user_id=actor.id,
@@ -2024,7 +2317,7 @@ def list_interview_practice_logs(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"interview:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -2053,7 +2346,7 @@ def sync_user_notifications(
     )
     now_iso = utc_now_iso()
     active_keys = [n["notif_key"] for n in notifications if n.get("notif_key")]
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         for n in notifications:
             sev = (
                 n.get("severity") if n.get("severity") in {"info", "warning", "success"} else "info"
@@ -2106,7 +2399,7 @@ def list_user_notifications(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"notifications:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -2129,7 +2422,7 @@ def mark_notification_read(
     is_read: bool = True,
 ) -> bool:
     """Toggle read state on one user notification (IDOR-guarded)."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             "SELECT user_id FROM user_notifications WHERE id = ?;", (int(notification_id),)
@@ -2141,10 +2434,10 @@ def mark_notification_read(
     require_owner_or_admin(
         actor, int(row["user_id"]), db_path=db_path, resource=f"notifications:{notification_id}"
     )
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         cur = tx_conn.execute(
             "UPDATE user_notifications SET is_read = ? WHERE id = ?;",
-            (1 if is_read else 0, int(notification_id)),
+            (bool(is_read), int(notification_id)),
         )
         return cur.rowcount > 0
 
@@ -2184,7 +2477,7 @@ def append_ai_coach_message(
     conv_id = (" ".join(conversation_id.strip().split())[:64]) or "default"
     clean_msg = message_text.strip()[:8000]
     title_val = " ".join((conversation_title or "").strip().split())[:90]
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         if not title_val:
             existing_row = conn.execute(
                 """
@@ -2198,13 +2491,14 @@ def append_ai_coach_message(
                 title_val = str(existing_row["conversation_title"])
             else:
                 title_val = _derive_conversation_title(clean_msg)
-        cur = conn.execute(
+        row = conn.execute(
             """
             INSERT INTO ai_coach_messages (
                 user_id, conversation_id, conversation_title,
                 role, provider_name, message_text, used_context_json,
                 visual_payload_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id;
             """,
             (
                 target_user_id,
@@ -2218,8 +2512,9 @@ def append_ai_coach_message(
                 now_iso,
                 now_iso,
             ),
-        )
-        mid = int(cur.lastrowid)
+        ).fetchone()
+        assert row is not None
+        mid = int(row["id"])
         conn.execute(
             """
             UPDATE ai_coach_messages
@@ -2249,7 +2544,7 @@ def list_ai_coach_messages(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"coach:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         if conversation_id is not None:
             conv_clean = (" ".join(conversation_id.strip().split())[:64]) or "default"
@@ -2299,21 +2594,26 @@ def list_ai_coach_conversations(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"coach:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
+        last_updated_expr = (
+            "MAX(COALESCE(updated_at, created_at))"
+            if is_postgres_connection(conn)
+            else "MAX(COALESCE(NULLIF(updated_at, ''), created_at))"
+        )
         rows = conn.execute(
-            """
+            f"""
             SELECT conversation_id,
                    MAX(conversation_title) AS title,
                    COUNT(*) AS message_count,
                    MIN(created_at) AS created_at,
-                   MAX(COALESCE(NULLIF(updated_at, ''), created_at)) AS last_updated_at
+                   {last_updated_expr} AS last_updated_at
             FROM ai_coach_messages
             WHERE user_id = ?
             GROUP BY conversation_id
             ORDER BY last_updated_at DESC, MAX(id) DESC
             LIMIT ?;
-            """,
+            """,  # noqa: S608 - static dialect expression
             (target_user_id, max(1, min(int(limit), 100))),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -2338,7 +2638,7 @@ def rename_ai_coach_conversation(
         raise ValueError("Conversation title cannot be empty.")
     conv_clean = (" ".join(conversation_id.strip().split())[:64]) or "default"
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         cur = conn.execute(
             """
             UPDATE ai_coach_messages
@@ -2358,7 +2658,7 @@ def update_ai_coach_message_visual_payload(
     visual_payload: dict[str, Any],
 ) -> bool:
     """Persist interactive visual state (e.g. checklist ticks or saved roadmap link)."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             "SELECT user_id FROM ai_coach_messages WHERE id = ?;",
@@ -2371,7 +2671,7 @@ def update_ai_coach_message_visual_payload(
     owner_id = int(row["user_id"])
     require_owner_or_admin(actor, owner_id, db_path=db_path, resource=f"coach:{owner_id}")
     encoded = json.dumps(visual_payload or {}, ensure_ascii=False)[:64000]
-    with transaction(db_path) as tx_conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as tx_conn:
         tx_conn.execute(
             "UPDATE ai_coach_messages SET visual_payload_json = ? WHERE id = ? AND user_id = ?;",
             (encoded, int(message_id), owner_id),
@@ -2392,7 +2692,7 @@ def delete_ai_coach_messages_after(
         actor, target_user_id, db_path=db_path, resource=f"coach:{target_user_id}"
     )
     conv_clean = (" ".join(conversation_id.strip().split())[:64]) or "default"
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         cur = conn.execute(
             """
             DELETE FROM ai_coach_messages
@@ -2414,7 +2714,7 @@ def clear_ai_coach_messages(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"coach:{target_user_id}"
     )
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         if conversation_id is not None:
             conv_clean = (" ".join(conversation_id.strip().split())[:64]) or "default"
             cur = conn.execute(
@@ -2440,7 +2740,7 @@ def list_user_activity(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"activity:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -2499,14 +2799,15 @@ def create_interview_session(
     limit_sec = max(30, min(int(question_limit_seconds), 1800))
     total_q = max(1, min(int(total_questions), 20))
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
-        cur = conn.execute(
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
+        row = conn.execute(
             """
             INSERT INTO interview_sessions (
                 user_id, occupation_id, role_title, experience_level, category,
                 status, question_limit_seconds, total_questions, answered_count,
                 elapsed_seconds, avg_score, final_report_json, started_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, 0, 0, 0.0, '{}', ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, 0, 0, 0.0, '{}', ?, ?)
+            RETURNING id;
             """,
             (
                 target_user_id,
@@ -2519,8 +2820,9 @@ def create_interview_session(
                 now_iso,
                 now_iso,
             ),
-        )
-        sid = int(cur.lastrowid)
+        ).fetchone()
+        assert row is not None
+        sid = int(row["id"])
         record_audit_event(
             conn,
             user_id=actor.id,
@@ -2544,7 +2846,7 @@ def get_interview_session(
     session_id: int,
 ) -> dict[str, Any] | None:
     """Fetch a single mock interview session with strict owner-or-admin authorization."""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         row = conn.execute(
             "SELECT * FROM interview_sessions WHERE id = ?;",
@@ -2574,7 +2876,7 @@ def list_interview_sessions(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"interview_session:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -2628,7 +2930,7 @@ def update_interview_session_state(
     completed_at = existing.get("completed_at")
     if next_status in {"completed", "ended"} and not completed_at:
         completed_at = now_iso
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
         conn.execute(
             """
             UPDATE interview_sessions
@@ -2679,8 +2981,8 @@ def record_interview_turn(
     if cat_clean not in _ALLOWED_INTERVIEW_TYPES:
         cat_clean = "technical"
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
-        cur = conn.execute(
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
+        turn_row = conn.execute(
             """
             INSERT INTO interview_turns (
                 session_id, user_id, turn_index, category, focus_topic, difficulty,
@@ -2688,7 +2990,8 @@ def record_interview_turn(
                 score, technical_accuracy, relevance_score, clarity_score,
                 strengths_json, missing_points_json, suggested_answer,
                 improvement_tips_json, evaluation_source, evaluation_note, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id;
             """,
             (
                 int(session_id),
@@ -2701,7 +3004,7 @@ def record_interview_turn(
                 answer_text[:4000],
                 mode_clean,
                 max(0, int(time_spent_seconds)),
-                1 if timed_out else 0,
+                bool(timed_out),
                 round(max(0.0, min(float(score), 100.0)), 1),
                 round(max(0.0, min(float(technical_accuracy), 100.0)), 1),
                 round(max(0.0, min(float(relevance_score), 100.0)), 1),
@@ -2714,8 +3017,9 @@ def record_interview_turn(
                 evaluation_note[:300],
                 now_iso,
             ),
-        )
-        turn_id = int(cur.lastrowid)
+        ).fetchone()
+        assert turn_row is not None
+        turn_id = int(turn_row["id"])
         agg = conn.execute(
             """
             SELECT COUNT(*) AS cnt, COALESCE(AVG(score), 0.0) AS avg_s,
@@ -2731,11 +3035,12 @@ def record_interview_turn(
         conn.execute(
             """
             UPDATE interview_sessions
-            SET answered_count = ?, avg_score = ?, elapsed_seconds = MAX(elapsed_seconds, ?),
+            SET answered_count = ?, avg_score = ?,
+                elapsed_seconds = CASE WHEN elapsed_seconds >= ? THEN elapsed_seconds ELSE ? END,
                 updated_at = ?
             WHERE id = ?;
             """,
-            (cnt, avg_s, total_sec, now_iso, int(session_id)),
+            (cnt, avg_s, total_sec, total_sec, now_iso, int(session_id)),
         )
     turns = list_interview_turns(db_path, actor=actor, session_id=session_id)
     return next(t for t in turns if int(t["id"]) == turn_id)
@@ -2751,7 +3056,7 @@ def list_interview_turns(
     sess = get_interview_session(db_path, actor=actor, session_id=session_id)
     if sess is None:
         return []
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -2798,14 +3103,15 @@ def log_coding_submission(
     if st_clean not in {"passed", "failed", "error", "unavailable"}:
         st_clean = "unavailable"
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
-        cur = conn.execute(
+    with transaction(db_path, context=_actor_ctx(actor)) as conn:
+        row = conn.execute(
             """
             INSERT INTO coding_submissions (
                 user_id, problem_id, language, difficulty, title, action_type,
                 submitted_code, execution_status, passed_tests, total_tests,
                 error_message, results_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id;
             """,
             (
                 target_user_id,
@@ -2822,8 +3128,9 @@ def log_coding_submission(
                 json.dumps(list(results or [])[:20], ensure_ascii=False),
                 now_iso,
             ),
-        )
-        sub_id = int(cur.lastrowid)
+        ).fetchone()
+        assert row is not None
+        sub_id = int(row["id"])
     subs = list_coding_submissions(db_path, actor=actor, target_user_id=target_user_id)
     return next(s for s in subs if int(s["id"]) == sub_id)
 
@@ -2839,7 +3146,7 @@ def list_coding_submissions(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"coding:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -2870,7 +3177,7 @@ def compute_interview_performance_summary(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"interview:{target_user_id}"
     )
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
         sess_rows = conn.execute(
             "SELECT * FROM interview_sessions WHERE user_id = ? ORDER BY id ASC;",

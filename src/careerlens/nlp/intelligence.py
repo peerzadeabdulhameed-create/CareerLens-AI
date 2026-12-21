@@ -11,7 +11,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from careerlens.config import AppSettings
-from careerlens.db.connection import get_connection
+from careerlens.db.connection import DbTarget, transaction
 from careerlens.db.repositories import get_occupation_detail
 from careerlens.nlp.ai_coach import CoachReply, generate_coach_reply
 from careerlens.nlp.matcher import OccupationRecommendation
@@ -336,7 +336,7 @@ def compute_career_readiness(
 
 
 def classify_missing_skill_priorities(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     missing_essential: Sequence[str],
     missing_optional: Sequence[str],
@@ -346,8 +346,7 @@ def classify_missing_skill_priorities(
 ) -> list[SkillPriorityItem]:
     """Classify missing skills into High/Medium/Low priority with market & role signals."""
     role_map: dict[str, list[str]] = {}
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True) as conn:
         rows = conn.execute(
             """
             SELECT LOWER(s.preferred_label) AS skill_low, o.title
@@ -355,13 +354,11 @@ def classify_missing_skill_priorities(
             INNER JOIN skills s ON s.id = osm.skill_id
             INNER JOIN occupations o ON o.id = osm.occupation_id
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-            WHERE dv.validation_status = 'active' AND o.is_active = 1;
+            WHERE dv.validation_status = 'active' AND o.is_active = TRUE;
             """
         ).fetchall()
         for r in rows:
             role_map.setdefault(str(r["skill_low"]), []).append(str(r["title"]))
-    finally:
-        conn.close()
 
     vac_corpus = " ".join(f"{v.title} {v.description_snippet}".lower() for v in vacancies)
     items: list[SkillPriorityItem] = []

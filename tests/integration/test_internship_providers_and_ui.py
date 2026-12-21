@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
+from views.coach_view import _gather_matching_vacancies_for_coach
 
 from careerlens.config import load_settings
 from careerlens.db.schema import init_database
@@ -19,7 +20,6 @@ from careerlens.providers.manager import (
     list_flagged_internships_for_admin,
 )
 from careerlens.security.auth import register_user
-from views.coach_view import _gather_matching_vacancies_for_coach
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 

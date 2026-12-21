@@ -7,12 +7,11 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from careerlens.db.connection import get_connection
+from careerlens.db.connection import DbTarget, transaction
 
 EXTRACTOR_VERSION = "careerlens-extractor-v1.0"
 
@@ -719,10 +718,9 @@ def build_skill_vocabulary_from_records(
     return tuple(rules)
 
 
-def load_active_skill_vocabulary(db_path: Path) -> tuple[SkillMatchRule, ...]:
-    """Load skills actively linked to active IT occupations in SQLite."""
-    conn = get_connection(db_path, read_only=True)
-    try:
+def load_active_skill_vocabulary(db_path: DbTarget) -> tuple[SkillMatchRule, ...]:
+    """Load skills actively linked to active IT occupations."""
+    with transaction(db_path, read_only=True) as conn:
         rows = conn.execute(
             """
             SELECT DISTINCT
@@ -734,7 +732,7 @@ def load_active_skill_vocabulary(db_path: Path) -> tuple[SkillMatchRule, ...]:
             INNER JOIN dataset_versions dv ON dv.id = s.dataset_version_id
             INNER JOIN occupation_skill_map osm ON osm.skill_id = s.id
             INNER JOIN occupations o ON o.id = osm.occupation_id
-            WHERE dv.validation_status = 'active' AND o.is_active = 1
+            WHERE dv.validation_status = 'active' AND o.is_active = TRUE
             ORDER BY s.preferred_label ASC;
             """
         ).fetchall()
@@ -747,8 +745,6 @@ def load_active_skill_vocabulary(db_path: Path) -> tuple[SkillMatchRule, ...]:
             }
             for row in rows
         ]
-    finally:
-        conn.close()
 
     return build_skill_vocabulary_from_records(records)
 

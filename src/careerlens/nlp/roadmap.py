@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from careerlens.db.connection import get_connection
+from careerlens.db.connection import DbTarget, database_exists, transaction
 from careerlens.nlp.matcher import OccupationRecommendation
 
 # Verified official documentation URLs (never fabricated course fees or certificates)
@@ -94,13 +93,12 @@ _OFFICIAL_DOC_LINKS: tuple[tuple[str, tuple[str, str]], ...] = (
 def lookup_official_learning_resource(
     skill_name: str,
     *,
-    db_path: Path | None = None,
+    db_path: DbTarget | None = None,
 ) -> tuple[str, str] | None:
     """Return a verified official documentation (label, URL) from DB or built-in map."""
     low = " ".join(skill_name.lower().split())
-    if db_path is not None and db_path.is_file():
-        conn = get_connection(db_path, read_only=True)
-        try:
+    if db_path is not None and database_exists(db_path):
+        with transaction(db_path, read_only=True) as conn:
             rows = conn.execute(
                 "SELECT skill_keyword, resource_label, resource_url "
                 "FROM learning_resources ORDER BY LENGTH(skill_keyword) DESC;"
@@ -109,8 +107,6 @@ def lookup_official_learning_resource(
                 kw = str(r["skill_keyword"] or "").strip().lower()
                 if kw and kw in low:
                     return str(r["resource_label"]), str(r["resource_url"])
-        finally:
-            conn.close()
     for kw, target in _OFFICIAL_DOC_LINKS:
         if kw in low:
             return target
@@ -148,10 +144,9 @@ class RoadmapPlanSummary(BaseModel):
     estimated_weeks: int
 
 
-def load_skill_metadata_map(db_path: Path) -> dict[str, dict[str, Any]]:
+def load_skill_metadata_map(db_path: DbTarget) -> dict[str, dict[str, Any]]:
     """Load canonical ESCO skill metadata indexed by lowercase preferred_label."""
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True) as conn:
         rows = conn.execute(
             """
             SELECT s.skill_code, s.preferred_label, s.skill_type, s.reuse_level, s.description
@@ -161,8 +156,6 @@ def load_skill_metadata_map(db_path: Path) -> dict[str, dict[str, Any]]:
             """
         ).fetchall()
         return {str(r["preferred_label"]).casefold(): dict(r) for r in rows}
-    finally:
-        conn.close()
 
 
 def _estimate_hours(priority_tier: str, skill_type: str, experience_level: str) -> int:

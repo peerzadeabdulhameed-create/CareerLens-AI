@@ -60,7 +60,9 @@ from careerlens.ui.components import (  # noqa: E402
 )
 from careerlens.ui.runtime import (  # noqa: E402
     clear_authenticated_motion_chrome,
+    db_target_cache_key,
     get_current_user,
+    get_db_target,
     get_runtime_settings,
     load_active_dataset_cached,
     mount_authenticated_motion_and_fab,
@@ -73,10 +75,11 @@ from careerlens.ui.runtime import (  # noqa: E402
 def main() -> None:
     """Initialize runtime environment, enforce navigation RBAC, and dispatch active page."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     inject_global_styles(settings.project_root / "assets" / "styles.css")
 
-    user = get_current_user(settings.db_path)
-    dataset = load_active_dataset_cached(str(settings.db_path))
+    user = get_current_user(db_target)
+    dataset = load_active_dataset_cached(db_target_cache_key(settings))
 
     showing_onboarding = False
     if user is None:
@@ -94,7 +97,7 @@ def main() -> None:
         (settings.env != "testing" or st.session_state.get("_cl_force_onboarding"))
         and not st.session_state.get("_cl_onboarding_skipped")
         and not get_user_career_profile(
-            settings.db_path, actor=user, target_user_id=user.id
+            db_target, actor=user, target_user_id=user.id
         ).get("onboarding_completed")
     ):
         showing_onboarding = True

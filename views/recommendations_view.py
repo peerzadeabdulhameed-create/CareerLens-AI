@@ -56,11 +56,14 @@ from careerlens.ui.components import (
 )
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
+    db_target_cache_key,
     get_career_matcher_cached,
+    get_db_target,
     get_runtime_settings,
     get_skill_vocabulary_cached,
     load_active_dataset_cached,
     require_page_access,
+    resolve_cached_db_target,
 )
 
 
@@ -136,8 +139,6 @@ def _render_ranked_matches_fragment(
     profile: dict[str, Any] | None = None,
 ) -> None:
     """Interactive Module 5 ranked recommendation browser inside st.fragment."""
-    from pathlib import Path
-
     categories = sorted({str(r["category_name"]) for r in recommendations})
     col_cat, col_k = st.columns([3, 1])
     with col_cat:
@@ -165,7 +166,7 @@ def _render_ranked_matches_fragment(
                 key=f"cl_rec_goal_btn_{rec['occupation_id']}_{idx}",
             ):
                 upsert_user_career_profile(
-                    Path(db_path_str),
+                    resolve_cached_db_target(db_path_str),
                     actor=user,
                     target_user_id=user.id,
                     target_category_name=str(rec["category_name"]),
@@ -224,9 +225,7 @@ def _render_skill_gap_fragment(
     recommendations: list[dict[str, Any]],
 ) -> None:
     """Module 6 side-by-side target occupation skill gap comparison."""
-    from pathlib import Path
-
-    db_path = Path(db_path_str)
+    db_path = resolve_cached_db_target(db_path_str)
     all_occupations = list_active_occupations(db_path)
     if not all_occupations:
         st.info("No active IT occupations found in reference database.")
@@ -360,8 +359,9 @@ def _render_skill_gap_fragment(
 def render_recommendations_page() -> None:
     """Render Module 5 (Career Recommendations) and Module 6 (Skill Gap Analysis)."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     user = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("user", "admin"),
         resource="ui:recommendations",
     )
@@ -378,13 +378,13 @@ def render_recommendations_page() -> None:
         badge_text="Modules 5 & 6 · Transparent Hybrid Scoring",
     )
 
-    db_str = str(settings.db_path)
+    db_str = db_target_cache_key(settings)
     dataset = load_active_dataset_cached(db_str)
     version_key = f"{dataset['version_tag']}_{dataset.get('activated_at')}" if dataset else "none"
-    profile = get_user_career_profile(settings.db_path, actor=user, target_user_id=user.id)
+    profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
     assessed_skills = list(profile.get("self_assessed_skills") or ())
 
-    resumes = list_user_resumes(settings.db_path, actor=user, target_user_id=user.id)
+    resumes = list_user_resumes(db_target, actor=user, target_user_id=user.id)
     analyzed_resumes = [r for r in resumes if r["extraction_status"] == "success"]
     if not analyzed_resumes and not assessed_skills:
         st.info(
@@ -421,12 +421,12 @@ def render_recommendations_page() -> None:
         )
 
     extraction_dict = (
-        get_resume_extraction(settings.db_path, actor=user, resume_id=selected_resume_id)
+        get_resume_extraction(db_target, actor=user, resume_id=selected_resume_id)
         if selected_resume_id is not None
         else None
     )
     resume_text = (
-        get_resume_text(settings.db_path, actor=user, resume_id=selected_resume_id)
+        get_resume_text(db_target, actor=user, resume_id=selected_resume_id)
         if selected_resume_id is not None
         else None
     ) or ""
@@ -484,7 +484,7 @@ def render_recommendations_page() -> None:
             effective_resume_text = effective_text
     else:
         recommendations = list_user_recommendations(
-            settings.db_path,
+            db_target,
             actor=user,
             resume_id=int(selected_resume_id),
         )
@@ -498,7 +498,7 @@ def render_recommendations_page() -> None:
     )
 
     roadmap_items = list_learning_roadmap_items(
-        settings.db_path, actor=user, target_user_id=user.id
+        db_target, actor=user, target_user_id=user.id
     )
     if roadmap_items:
         done_n = sum(1 for item in roadmap_items if item["status"] == "completed")
@@ -544,9 +544,9 @@ def render_recommendations_page() -> None:
             st.info("Generate recommendations first to inspect prioritized missing skills.")
         else:
             top_rec = recommendations[0]
-            cached_vacs = list_cached_vacancies(settings.db_path, limit=40)
+            cached_vacs = list_cached_vacancies(db_target, limit=40)
             prio_items = classify_missing_skill_priorities(
-                settings.db_path,
+                db_target,
                 missing_essential=top_rec.get("missing_essential_skills") or [],
                 missing_optional=top_rec.get("missing_optional_skills") or [],
                 vacancies=cached_vacs,
@@ -586,7 +586,7 @@ def render_recommendations_page() -> None:
                 ):
                     occ_id = int(top_rec["occupation_id"])
                     existing = list_learning_roadmap_items(
-                        settings.db_path,
+                        db_target,
                         actor=user,
                         target_user_id=user.id,
                         occupation_id=occ_id,
@@ -618,7 +618,7 @@ def render_recommendations_page() -> None:
                             }
                         )
                     save_learning_roadmap_items(
-                        settings.db_path,
+                        db_target,
                         actor=user,
                         target_user_id=user.id,
                         occupation_id=occ_id,
@@ -630,7 +630,7 @@ def render_recommendations_page() -> None:
     with tab_cmp:
         import pandas as pd
 
-        all_occs = list_active_occupations(settings.db_path)
+        all_occs = list_active_occupations(db_target)
         if len(all_occs) < 2:
             st.info("At least two active IT occupations are needed for comparison.")
         else:
@@ -653,11 +653,11 @@ def render_recommendations_page() -> None:
                     str(s.get("canonical_label") or s.get("display_name"))
                     for s in (effective_ext_dict.get("extracted_skills") or [])
                 ]
-                sal_summary = get_vacancy_analytics_summary(settings.db_path).get(
+                sal_summary = get_vacancy_analytics_summary(db_target).get(
                     "verified_salary_stats"
                 )
                 cmp_rows = build_career_comparison_table(
-                    settings.db_path,
+                    db_target,
                     occupation_ids=chosen_cmp,
                     user_skills=user_skills,
                     verified_salary_stats=sal_summary,

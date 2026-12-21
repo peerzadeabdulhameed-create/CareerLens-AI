@@ -14,12 +14,18 @@
     login: document.getElementById("form-login"),
     register: document.getElementById("form-register"),
     recover: document.getElementById("form-recover"),
+    otpRequest: document.getElementById("form-otp-request"),
+    otpVerify: document.getElementById("form-otp-verify"),
+    otpReset: document.getElementById("form-otp-reset"),
   };
 
   const BUTTONS = {
     login: document.getElementById("btn-sign-in"),
     register: document.getElementById("btn-create-account"),
     recover: document.getElementById("btn-reset-password"),
+    otpRequest: document.getElementById("btn-send-otp"),
+    otpVerify: document.getElementById("btn-verify-otp"),
+    otpReset: document.getElementById("btn-otp-update-pw"),
   };
 
   const MFA_GROUP = document.getElementById("mfa-group");
@@ -27,8 +33,22 @@
   const REG_PW_BOX = document.getElementById("reg-pw-strength");
   const REG_PW_BAR = document.getElementById("reg-pw-bar");
   const REG_PW_LABEL = document.getElementById("reg-pw-label");
+  const REC_PW_INPUT = document.getElementById("rec-otp-new-pw");
+  const REC_PW_BOX = document.getElementById("rec-pw-strength");
+  const REC_PW_BAR = document.getElementById("rec-pw-bar");
+  const REC_PW_LABEL = document.getElementById("rec-pw-label");
+  const OTP_STEPPER = document.getElementById("otp-stepper");
+  const REC_SUBTITLE = document.getElementById("recover-subtitle");
+  const OTP_EMAIL_DISPLAY = document.getElementById("otp-email-display");
+  const RESEND_OTP_BTN = document.getElementById("btn-resend-otp");
+  const CHANGE_EMAIL_BTN = document.getElementById("btn-otp-change-email");
+  const TOGGLE_RECOVERY_MODE_BTN = document.getElementById("toggle-recovery-mode-btn");
 
   let activeMode = "login";
+  let recoverMode = "otp";
+  let recoverStep = "email";
+  let resendCooldownRemaining = 0;
+  let resendCountdownTimer = 0;
   let lastRenderedNonce = "";
   let pendingNonce = "";
 
@@ -158,18 +178,22 @@
       } else if (targetId === "rec-password") {
         const recConfirm = document.getElementById("rec-confirm");
         if (recConfirm) recConfirm.type = reveal ? "text" : "password";
+      } else if (targetId === "rec-otp-new-pw") {
+        const recOtpConfirm = document.getElementById("rec-otp-confirm-pw");
+        if (recOtpConfirm) recOtpConfirm.type = reveal ? "text" : "password";
       }
     });
   });
 
-  if (REG_PW_INPUT) {
-    REG_PW_INPUT.addEventListener("input", () => {
-      const val = REG_PW_INPUT.value || "";
+  function bindStrengthIndicator(inputEl, boxEl, barEl, labelEl) {
+    if (!inputEl || !boxEl || !barEl || !labelEl) return;
+    inputEl.addEventListener("input", () => {
+      const val = inputEl.value || "";
       if (!val) {
-        REG_PW_BOX.hidden = true;
+        boxEl.hidden = true;
         return;
       }
-      REG_PW_BOX.hidden = false;
+      boxEl.hidden = false;
       let score = 0;
       if (val.length >= 8) score += 1;
       if (/[A-Z]/.test(val)) score += 1;
@@ -183,10 +207,124 @@
         { pct: "100%", color: "#10b981", label: "Strong password" },
       ];
       const spec = styles[Math.max(0, score - 1)];
-      REG_PW_BAR.style.width = spec.pct;
-      REG_PW_BAR.style.backgroundColor = spec.color;
-      REG_PW_LABEL.textContent = spec.label;
+      barEl.style.width = spec.pct;
+      barEl.style.backgroundColor = spec.color;
+      labelEl.textContent = spec.label;
     });
+  }
+
+  bindStrengthIndicator(REG_PW_INPUT, REG_PW_BOX, REG_PW_BAR, REG_PW_LABEL);
+  bindStrengthIndicator(REC_PW_INPUT, REC_PW_BOX, REC_PW_BAR, REC_PW_LABEL);
+
+  const OTP_COOLDOWN_STORAGE_KEY = "cl_otp_resend_until_ms";
+
+  function readPersistedCooldownSeconds() {
+    try {
+      const raw = window.sessionStorage.getItem(OTP_COOLDOWN_STORAGE_KEY);
+      if (!raw) return 0;
+      const untilMs = Number(raw);
+      if (!Number.isFinite(untilMs) || untilMs <= Date.now()) {
+        window.sessionStorage.removeItem(OTP_COOLDOWN_STORAGE_KEY);
+        return 0;
+      }
+      return Math.max(0, Math.ceil((untilMs - Date.now()) / 1000));
+    } catch (_err) {
+      return 0;
+    }
+  }
+
+  function writePersistedCooldownSeconds(seconds) {
+    try {
+      if (seconds > 0) {
+        const untilMs = Date.now() + Math.floor(seconds) * 1000;
+        const existing = Number(window.sessionStorage.getItem(OTP_COOLDOWN_STORAGE_KEY) || 0);
+        const nextUntil = Number.isFinite(existing) ? Math.max(existing, untilMs) : untilMs;
+        window.sessionStorage.setItem(OTP_COOLDOWN_STORAGE_KEY, String(nextUntil));
+      } else {
+        window.sessionStorage.removeItem(OTP_COOLDOWN_STORAGE_KEY);
+      }
+    } catch (_err) {
+      /* sessionStorage may be restricted in hardened sandboxes */
+    }
+  }
+
+  function renderResendButton() {
+    if (!RESEND_OTP_BTN) return;
+    if (resendCooldownRemaining > 0) {
+      RESEND_OTP_BTN.disabled = true;
+      RESEND_OTP_BTN.textContent = "Resend code in " + resendCooldownRemaining + "s";
+    } else {
+      RESEND_OTP_BTN.disabled = false;
+      RESEND_OTP_BTN.textContent = "Resend code";
+    }
+  }
+
+  function startResendCountdown(seconds) {
+    if (resendCountdownTimer) {
+      window.clearInterval(resendCountdownTimer);
+      resendCountdownTimer = 0;
+    }
+    resendCooldownRemaining = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (resendCooldownRemaining > 0) {
+      writePersistedCooldownSeconds(resendCooldownRemaining);
+    } else {
+      writePersistedCooldownSeconds(0);
+    }
+    renderResendButton();
+    if (resendCooldownRemaining <= 0) return;
+    resendCountdownTimer = window.setInterval(() => {
+      resendCooldownRemaining = readPersistedCooldownSeconds();
+      if (resendCooldownRemaining <= 0) {
+        resendCooldownRemaining = 0;
+        writePersistedCooldownSeconds(0);
+        renderResendButton();
+        if (resendCountdownTimer) {
+          window.clearInterval(resendCountdownTimer);
+          resendCountdownTimer = 0;
+        }
+        return;
+      }
+      renderResendButton();
+    }, 1000);
+  }
+
+  function syncRecoveryUi() {
+    const isTokenMode = recoverMode === "token";
+    if (OTP_STEPPER) OTP_STEPPER.hidden = isTokenMode;
+    if (FORMS.otpRequest) FORMS.otpRequest.hidden = isTokenMode || recoverStep !== "email";
+    if (FORMS.otpVerify) FORMS.otpVerify.hidden = isTokenMode || recoverStep !== "verify";
+    if (FORMS.otpReset) FORMS.otpReset.hidden = isTokenMode || recoverStep !== "reset";
+    if (FORMS.recover) FORMS.recover.hidden = !isTokenMode;
+
+    if (REC_SUBTITLE) {
+      if (isTokenMode) {
+        REC_SUBTITLE.textContent = "Redeem an admin-issued single-use recovery token.";
+      } else if (recoverStep === "verify") {
+        REC_SUBTITLE.textContent = "Enter the 6-digit verification code sent to your email.";
+      } else if (recoverStep === "reset") {
+        REC_SUBTITLE.textContent = "Choose a strong new password for your CareerLens AI account.";
+      } else {
+        REC_SUBTITLE.textContent = "Verify your registered email address with a 6-digit one-time code.";
+      }
+    }
+
+    if (TOGGLE_RECOVERY_MODE_BTN) {
+      TOGGLE_RECOVERY_MODE_BTN.textContent = isTokenMode
+        ? "Use email verification code instead"
+        : "Have an admin recovery token?";
+    }
+
+    if (OTP_STEPPER && !isTokenMode) {
+      const order = ["email", "verify", "reset"];
+      const idx = Math.max(0, order.indexOf(recoverStep));
+      OTP_STEPPER.querySelectorAll(".otp-step-pill").forEach((pill) => {
+        const s = pill.getAttribute("data-step");
+        const sIdx = order.indexOf(s);
+        pill.classList.toggle("is-active", sIdx === idx);
+        pill.classList.toggle("is-done", sIdx >= 0 && sIdx < idx);
+      });
+    }
+    window.requestAnimationFrame(updateFrameHeight);
   }
 
   /* ---------------- NAVIGATION BUTTONS (INSTANT CLIENT TRANSITION) ---------------- */
@@ -196,7 +334,34 @@
   });
 
   document.getElementById("goto-recover-btn")?.addEventListener("click", () => {
+    recoverMode = "otp";
+    recoverStep = "email";
+    syncRecoveryUi();
     switchMode("recover", true);
+  });
+
+  TOGGLE_RECOVERY_MODE_BTN?.addEventListener("click", () => {
+    recoverMode = recoverMode === "token" ? "otp" : "token";
+    setStatus("", "");
+    syncRecoveryUi();
+  });
+
+  CHANGE_EMAIL_BTN?.addEventListener("click", () => {
+    recoverStep = "email";
+    setStatus("", "");
+    syncRecoveryUi();
+    submitToPython({ action: "recover_change_email" });
+  });
+
+  RESEND_OTP_BTN?.addEventListener("click", () => {
+    if (resendCooldownRemaining > 0) return;
+    setStatus("", "");
+    setLoading("otpVerify", true);
+    submitToPython({
+      action: "recover_request_otp",
+      email: (document.getElementById("rec-otp-email")?.value || OTP_EMAIL_DISPLAY?.textContent || "").trim(),
+      is_resend: true,
+    });
   });
 
   document.getElementById("back-to-login-from-reg")?.addEventListener("click", () => {
@@ -265,6 +430,57 @@
     });
   });
 
+  FORMS.otpRequest?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const email = (document.getElementById("rec-otp-email")?.value || "").trim();
+    if (!email || !email.includes("@")) {
+      setStatus("error", "Please enter a valid registered email address.");
+      return;
+    }
+    setStatus("", "");
+    setLoading("otpRequest", true);
+    submitToPython({
+      action: "recover_request_otp",
+      email: email,
+    });
+  });
+
+  FORMS.otpVerify?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const code = (document.getElementById("rec-otp-code")?.value || "").trim();
+    if (!/^[0-9]{6}$/.test(code)) {
+      setStatus("error", "Enter the 6-digit numeric verification code from your email.");
+      return;
+    }
+    setStatus("", "");
+    setLoading("otpVerify", true);
+    submitToPython({
+      action: "recover_verify_otp",
+      otp_code: code,
+    });
+  });
+
+  FORMS.otpReset?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const newPassword = document.getElementById("rec-otp-new-pw")?.value || "";
+    const confirmPassword = document.getElementById("rec-otp-confirm-pw")?.value || "";
+    if (!newPassword) {
+      setStatus("error", "Please enter your new password.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setStatus("error", "New password and confirmation do not match.");
+      return;
+    }
+    setStatus("", "");
+    setLoading("otpReset", true);
+    submitToPython({
+      action: "recover_complete_otp",
+      new_password: newPassword,
+      confirm_password: confirmPassword,
+    });
+  });
+
   FORMS.recover?.addEventListener("submit", (e) => {
     e.preventDefault();
     const identifier = (document.getElementById("rec-identifier")?.value || "").trim();
@@ -300,14 +516,12 @@
     clearAllLoaders();
 
     const serverNonce = String(args.response_nonce || "");
+    const isFirstInit = !initializedFromServer;
     const isFreshResponse = Boolean(serverNonce && serverNonce !== lastRenderedNonce);
+    const shouldSyncState = isFirstInit || isFreshResponse;
 
-    if (!initializedFromServer) {
+    if (shouldSyncState) {
       initializedFromServer = true;
-      if (args.mode && VIEWS[args.mode] && args.mode !== activeMode) {
-        switchMode(args.mode, false);
-      }
-    } else if (isFreshResponse) {
       if (args.mode && VIEWS[args.mode] && args.mode !== activeMode) {
         switchMode(args.mode, false);
       }
@@ -331,6 +545,36 @@
       if (mfaOn && wasHidden) {
         document.getElementById("login-totp")?.focus();
       }
+    }
+
+    if (shouldSyncState) {
+      if (args.recover_mode === "token" || args.recover_mode === "otp") {
+        recoverMode = args.recover_mode;
+      }
+      if (
+        args.recover_step === "email" ||
+        args.recover_step === "verify" ||
+        args.recover_step === "reset"
+      ) {
+        recoverStep = args.recover_step;
+      }
+      if (typeof args.recover_email === "string" && OTP_EMAIL_DISPLAY) {
+        OTP_EMAIL_DISPLAY.textContent = args.recover_email;
+        const emailInput = document.getElementById("rec-otp-email");
+        if (emailInput && !emailInput.value && args.recover_email) {
+          emailInput.value = args.recover_email;
+        }
+      }
+      const serverCooldown =
+        typeof args.recover_cooldown_seconds === "number" ? args.recover_cooldown_seconds : 0;
+      const persistedCooldown = readPersistedCooldownSeconds();
+      if (args.mode === "login" && args.status_kind === "success") {
+        writePersistedCooldownSeconds(0);
+        startResendCountdown(0);
+      } else {
+        startResendCountdown(Math.max(serverCooldown, persistedCooldown));
+      }
+      syncRecoveryUi();
     }
 
     updateFrameHeight();

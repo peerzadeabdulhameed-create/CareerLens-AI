@@ -23,6 +23,8 @@ from careerlens.security.auth import (
     count_registered_users,
     get_user_by_id,
     hash_password,
+    issue_password_reset_token,
+    redeem_password_reset_token,
     register_user,
     require_admin,
     require_owner_or_admin,
@@ -368,3 +370,216 @@ def test_login_identifier_normalization_restart_persistence_and_isolation(
     # Cross-user access stays blocked
     with pytest.raises(AuthorizationError):
         require_owner_or_admin(user, other.id, db_path=db_path, resource="user:other")
+
+
+def test_runtime_signout_and_timeout_record_scoped_auth_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sign-out and inactivity timeout persist logout/session_expired auth_events cleanly."""
+    from datetime import UTC, datetime, timedelta
+
+    from careerlens.db.connection import DbContext
+    from careerlens.security.auth import record_auth_event
+    from careerlens.ui import runtime
+
+    db_path = tmp_path / "runtime_events.db"
+    init_database(db_path)
+    user = register_user(
+        db_path,
+        username="session_u",
+        email="session_u@example.in",
+        full_name="Session User",
+        password="StrongPassword123!",
+        require_manual_approval=False,
+    )
+
+    fake_session: dict[str, object] = {}
+    monkeypatch.setattr(runtime.st, "session_state", fake_session)
+
+    runtime.sign_in_session(user, portal="user")
+    assert fake_session[runtime.SESSION_USER_ID_KEY] == user.id
+    runtime.sign_out_session(db_path, user)
+    assert runtime.SESSION_USER_ID_KEY not in fake_session
+
+    runtime.sign_in_session(user, portal="user")
+    expired_ts = (datetime.now(UTC) - timedelta(hours=3)).isoformat(timespec="seconds")
+    fake_session[runtime.SESSION_LAST_ACTIVITY_KEY] = expired_ts
+    assert runtime.get_current_user(db_path) is None
+    assert runtime.SESSION_USER_ID_KEY not in fake_session
+
+    record_auth_event(
+        db_path,
+        user_id=user.id,
+        identifier=user.username,
+        portal="user",
+        event_type="logout",
+        status="success",
+        context=DbContext(user_id=user.id, role=user.role),
+    )
+
+    conn = get_connection(db_path, read_only=True)
+    try:
+        ev_types = [
+            str(r["event_type"])
+            for r in conn.execute(
+                "SELECT event_type FROM auth_events WHERE user_id = ?;",
+                (user.id,),
+            ).fetchall()
+        ]
+        assert "logout" in ev_types
+        assert "session_expired" in ev_types
+    finally:
+        conn.close()
+
+
+def test_audit_expanded_secret_redaction_and_admin_context_propagation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit logs redact OTPs/proofs/keys/DB URLs; admin & audit queries propagate DbContext."""
+    from careerlens.db import admin_ops
+    from careerlens.db.connection import DbContext
+
+    db_path = tmp_path / "p1_audit_ctx.db"
+    init_database(db_path)
+    admin = register_user(
+        db_path,
+        username="ctx_admin",
+        email="ctx_admin@example.in",
+        full_name="Context Admin",
+        password="AdminStrongPassword123!",
+        role="admin",
+        allow_admin_creation=True,
+    )
+
+    record_audit_event(
+        db_path,
+        user_id=admin.id,
+        actor_username=admin.username,
+        action="sensitive_payload_test",
+        resource_type="security",
+        status="failure",
+        details={
+            "otp": "849201",
+            "otp_code": "112233",
+            "otp_pepper": "super-secret-pepper-value",
+            "reset_proof": "secret-proof-token-xyz",
+            "smtp_password": "smtp-pass-value",
+            "resend_api_key": "re_live_secret_abc123",
+            "service_role_key": "sb_secret_xyz",
+            "db_url": "postgresql://careerlens_app_user:secretpw@db.example.co:6543/postgres",
+            "authorization": "Bearer hdr_secret_value",
+            "nested": {"mfa_secret": "JBSWY3DPEHPK3PXP"},
+        },
+    )
+    rows = list_audit_events(db_path, actor=admin, action_filter="sensitive_payload_test")
+    assert len(rows) == 1
+    dumped = str(rows[0])
+    for secret_val in (
+        "849201",
+        "112233",
+        "super-secret-pepper-value",
+        "secret-proof-token-xyz",
+        "smtp-pass-value",
+        "re_live_secret_abc123",
+        "sb_secret_xyz",
+        "secretpw",
+        "hdr_secret_value",
+        "JBSWY3DPEHPK3PXP",
+    ):
+        assert secret_val not in dumped
+
+    from careerlens.db import connection as connection_mod
+
+    seen_contexts: list[DbContext | None] = []
+    real_get_conn = connection_mod.get_connection
+
+    def _spy_get_conn(target, *, read_only=False, context=None):
+        seen_contexts.append(context)
+        return real_get_conn(target, read_only=read_only, context=context)
+
+    monkeypatch.setattr(admin_ops, "get_connection", _spy_get_conn)
+    monkeypatch.setattr(connection_mod, "get_connection", _spy_get_conn)
+
+    admin_ops.search_users_admin(db_path, actor=admin)
+    admin_ops.list_user_approval_history(db_path, actor=admin)
+    admin_ops.list_auth_events_admin(db_path, actor=admin)
+    list_audit_events(db_path, actor=admin, limit=10)
+
+    assert len(seen_contexts) >= 4
+    assert all(
+        ctx is not None and ctx.user_id == admin.id and ctx.role == "admin"
+        for ctx in seen_contexts
+    )
+
+
+def test_login_and_reset_identifier_normalization_rejects_malformed_prefixes(
+    tmp_path: Path,
+) -> None:
+    """Whitespace and single-@ handles normalize cleanly while @@ and @email forms fail."""
+    db_path = tmp_path / "norm_ident.db"
+    init_database(db_path)
+
+    admin = register_user(
+        db_path,
+        username="normadmin",
+        email="normadmin@example.in",
+        full_name="Norm Admin",
+        password="AdminStrongPassword!2026",
+        role="admin",
+        allow_admin_creation=True,
+    )
+    user = register_user(
+        db_path,
+        username="alice_dev",
+        email="alice_dev@example.in",
+        full_name="Alice Dev",
+        password="UserStrongPassword!2026",
+        require_manual_approval=False,
+    )
+
+    # Whitespace + single-@ handle + email casing work
+    assert (
+        authenticate_user(
+            db_path,
+            identifier="  @Alice_Dev  ",
+            password="UserStrongPassword!2026",
+        ).id
+        == user.id
+    )
+    assert (
+        authenticate_user(
+            db_path,
+            identifier="  ALICE_DEV@EXAMPLE.IN  ",
+            password="UserStrongPassword!2026",
+        ).id
+        == user.id
+    )
+
+    # Multiple @ prefixes or @ before email must not silently match
+    for bad_ident in ("@@alice_dev", "@alice_dev@example.in"):
+        with pytest.raises(AuthenticationError):
+            authenticate_user(
+                db_path,
+                identifier=bad_ident,
+                password="UserStrongPassword!2026",
+            )
+
+    raw_token, _ = issue_password_reset_token(db_path, actor=admin, target_user_id=user.id)
+    for bad_ident in ("@@alice_dev", "@alice_dev@example.in"):
+        with pytest.raises(AuthenticationError):
+            redeem_password_reset_token(
+                db_path,
+                identifier=bad_ident,
+                raw_token=raw_token,
+                new_password="ResetStrongPassword!2026",
+            )
+
+    redeemed = redeem_password_reset_token(
+        db_path,
+        identifier="  @Alice_Dev  ",
+        raw_token=raw_token,
+        new_password="ResetStrongPassword!2026",
+    )
+    assert redeemed.id == user.id

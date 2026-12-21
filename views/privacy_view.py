@@ -19,6 +19,7 @@ from careerlens.db.repositories import (
 )
 from careerlens.ui.components import esc, render_hero
 from careerlens.ui.runtime import (
+    get_db_target,
     get_runtime_settings,
     require_page_access,
     set_flash_message,
@@ -30,8 +31,9 @@ from views.auth_view import render_account_page
 def render_privacy_page(*, show_hero: bool = True) -> None:
     """Render Module 12 Privacy Center (consent settings, JSON export, account deletion)."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     user = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("user", "admin"),
         resource="ui:privacy",
     )
@@ -55,7 +57,7 @@ def render_privacy_page(*, show_hero: bool = True) -> None:
         "Adzuna, Jooble, Remotive, JobsForce India, or external AI APIs without your consent."
     )
 
-    prefs = get_privacy_preferences(settings.db_path, actor=user, target_user_id=user.id)
+    prefs = get_privacy_preferences(db_target, actor=user, target_user_id=user.id)
 
     with st.form("cl_privacy_prefs_form"):
         st.subheader("Consent & Data Retention Preferences")
@@ -89,7 +91,7 @@ def render_privacy_page(*, show_hero: bool = True) -> None:
 
     if saved:
         updated = update_privacy_preferences(
-            settings.db_path,
+            db_target,
             actor=user,
             target_user_id=user.id,
             consent_resume_storage=consent_resume,
@@ -109,7 +111,7 @@ def render_privacy_page(*, show_hero: bool = True) -> None:
             "privacy consent settings, uploaded resume records, extractions, and career matches."
         )
         exported_payload = export_user_data(
-            settings.db_path,
+            db_target,
             actor=user,
             target_user_id=user.id,
         )
@@ -143,7 +145,7 @@ def render_privacy_page(*, show_hero: bool = True) -> None:
             key="cl_priv_delete_account_btn",
         ):
             removed = delete_user_account(
-                settings.db_path,
+                db_target,
                 actor=user,
                 target_user_id=user.id,
                 uploads_dir=settings.uploads_dir,
@@ -159,8 +161,9 @@ def render_privacy_page(*, show_hero: bool = True) -> None:
 def render_settings_privacy_page() -> None:
     """Unified Settings & Privacy workspace combining Profile, Notifications, Password & Privacy."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     user = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("user", "admin"),
         resource="ui:settings",
     )
@@ -187,7 +190,7 @@ def render_settings_privacy_page() -> None:
                 "Use Password & Security or Privacy tabs to update credentials or export data."
             )
         else:
-            profile = get_user_career_profile(settings.db_path, actor=user, target_user_id=user.id)
+            profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
             cats = ["", *IT_CATEGORY_NAMES]
             cur_cat = str(profile.get("target_category_name") or "")
             cat_idx = cats.index(cur_cat) if cur_cat in cats else 0
@@ -231,7 +234,7 @@ def render_settings_privacy_page() -> None:
 
             if saved_prof:
                 upsert_user_career_profile(
-                    settings.db_path,
+                    db_target,
                     actor=user,
                     target_user_id=user.id,
                     target_category_name=sel_cat or None,
@@ -245,7 +248,7 @@ def render_settings_privacy_page() -> None:
                 st.success("Profile preferences updated cleanly.")
 
             notifs = list_user_notifications(
-                settings.db_path, actor=user, target_user_id=user.id
+                db_target, actor=user, target_user_id=user.id
             )[:6]
             st.subheader("Workspace Notifications")
             if not notifs:
@@ -262,7 +265,7 @@ def render_settings_privacy_page() -> None:
                         "Mark Read", key=f"cl_set_notif_{n['id']}"
                     ):
                         mark_notification_read(
-                            settings.db_path, actor=user, notification_id=int(n["id"])
+                            db_target, actor=user, notification_id=int(n["id"])
                         )
                         st.rerun()
 

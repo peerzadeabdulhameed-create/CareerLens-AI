@@ -120,13 +120,14 @@ def validate_resume_upload(
 
 def save_validated_upload(validated: ValidatedUpload, uploads_dir: Path) -> Path:
     """Persist validated upload bytes safely inside uploads_dir using UUID filename."""
-    base = uploads_dir.resolve()
-    base.mkdir(parents=True, exist_ok=True)
-    target = (base / validated.stored_filename).resolve()
-    try:
-        target.relative_to(base)
-    except ValueError as exc:
-        raise UploadValidationError("Resolved storage path escapes uploads directory.") from exc
+    from careerlens.storage.resume_storage import LocalDiskResumeStorage, ResumeStorageError
 
-    target.write_bytes(validated.raw_bytes)
-    return target
+    try:
+        saved = LocalDiskResumeStorage(uploads_dir).store_resume_bytes(
+            validated.stored_filename,
+            validated.raw_bytes,
+            validated.mime_type,
+        )
+    except ResumeStorageError as exc:
+        raise UploadValidationError(str(exc)) from exc
+    return Path(saved)

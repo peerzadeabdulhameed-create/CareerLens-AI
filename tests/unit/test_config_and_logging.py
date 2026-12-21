@@ -22,6 +22,12 @@ from careerlens.constants import (
     IT_CATEGORY_NAMES,
     MAX_RESUME_SIZE_BYTES,
     MIN_PASSWORD_LENGTH,
+    PASSWORD_RESET_OTP_GLOBAL_HOURLY_LIMIT,
+    PASSWORD_RESET_OTP_HOURLY_LIMIT,
+    PASSWORD_RESET_OTP_LENGTH,
+    PASSWORD_RESET_OTP_MAX_ATTEMPTS,
+    PASSWORD_RESET_OTP_RESEND_COOLDOWN_SECONDS,
+    PASSWORD_RESET_OTP_TTL_MINUTES,
     PDF_MAGIC_BYTES,
 )
 from careerlens.security.logging_utils import (
@@ -269,3 +275,298 @@ def test_st_secrets_gemini_loading_and_fingerprint(
     assert settings.gemini_api_key is not None
     assert settings.gemini_api_key.get_secret_value() == "secret-cloud-gemini-key-123"
     assert settings.gemini_model == "gemini-2.5-flash"
+
+
+def test_otp_and_rate_limit_constants() -> None:
+    """Verify approved Forgot Password OTP & rate-limit constants."""
+    assert PASSWORD_RESET_OTP_LENGTH == 6
+    assert PASSWORD_RESET_OTP_TTL_MINUTES == 5
+    assert PASSWORD_RESET_OTP_MAX_ATTEMPTS == 5
+    assert PASSWORD_RESET_OTP_RESEND_COOLDOWN_SECONDS == 60
+    assert PASSWORD_RESET_OTP_HOURLY_LIMIT == 5
+    assert PASSWORD_RESET_OTP_GLOBAL_HOURLY_LIMIT == 50
+
+
+def test_phase2_postgres_supabase_and_email_toml_scaffolding(tmp_path: Path) -> None:
+    """Stage 1 TOML/env scaffolding loads SecretStr values safely without leaking secrets."""
+    secrets_dir = tmp_path / ".streamlit"
+    secrets_dir.mkdir(parents=True)
+    secrets_file = secrets_dir / "secrets.toml"
+    secrets_file.write_text(
+        '[database]\n'
+        'backend = "postgres"\n'
+        'url = "postgresql://careerlens_app_user.ref:SupaSecret99!@aws-0.pooler.supabase.com:6543/postgres"\n'
+        'sslmode = "require"\n'
+        'pool_min_size = 2\n'
+        'pool_max_size = 4\n'
+        '\n'
+        '[supabase]\n'
+        'storage_backend = "supabase"\n'
+        'url = "https://exampleproj.supabase.co/"\n'
+        'service_role_key = "sb_secret_key_xyz_987"\n'
+        'storage_bucket = "careerlens-resumes"\n'
+        '\n'
+        '[email]\n'
+        'provider = "resend"\n'
+        'from_address = "no-reply@careerlens.example"\n'
+        'resend_api_key = "re_test_secret_12345"\n'
+        'smtp_port = 465\n'
+        'smtp_use_tls = false\n'
+        'otp_pepper = "strong-test-pepper-at-least-16-chars"\n',
+        encoding="utf-8",
+    )
+
+    settings = load_settings(
+        project_root=tmp_path,
+        env_file=tmp_path / ".env",
+        secrets_file=secrets_file,
+        environ={"CAREERLENS_ENV": "production"},
+    )
+    assert settings.has_postgres_config is True
+    assert settings.has_supabase_storage is True
+    assert settings.has_email_delivery is True
+    assert settings.has_otp_pepper is True
+    assert settings.db_pool_min_size == 2
+    assert settings.db_pool_max_size == 4
+    assert settings.supabase_url == "https://exampleproj.supabase.co"
+    assert settings.smtp_port == 465
+    assert settings.smtp_use_tls is False
+    assert settings.require_otp_pepper_bytes() == b"strong-test-pepper-at-least-16-chars"
+
+    redacted_target = settings.redacted_database_target()
+    assert redacted_target == "postgres://aws-0.pooler.supabase.com:6543/postgres?sslmode=require"
+    assert "SupaSecret99!" not in redacted_target
+
+    serialized = f"{settings!r} {settings!s}"
+    for secret_str in (
+        "SupaSecret99!",
+        "sb_secret_key_xyz_987",
+        "re_test_secret_12345",
+        "strong-test-pepper-at-least-16-chars",
+    ):
+        assert secret_str not in serialized
+        assert secret_str in settings.secret_values()
+
+    with secrets_file.open("rb") as fh:
+        assert tomllib.load(fh)["database"]["backend"] == "postgres"
+
+
+def test_phase2_production_and_cross_field_validations(tmp_path: Path) -> None:
+    """Missing production OTP pepper or incomplete Postgres/Storage/Email fails loudly."""
+    with pytest.raises(ValidationError, match="CAREERLENS_OTP_PEPPER"):
+        load_settings(
+            project_root=tmp_path,
+            environ={
+                "CAREERLENS_ENV": "production",
+                "CAREERLENS_DB_BACKEND": "postgres",
+                "CAREERLENS_DB_URL": "postgresql://u:pass1234@localhost:5432/postgres",
+            },
+        )
+
+    with pytest.raises(ValidationError, match="CAREERLENS_OTP_PEPPER"):
+        load_settings(
+            project_root=tmp_path,
+            environ={
+                "CAREERLENS_ENV": "production",
+                "EMAIL_PROVIDER": "resend",
+                "EMAIL_FROM_ADDRESS": "no-reply@example.com",
+                "RESEND_API_KEY": "re_secret_12345",
+            },
+        )
+
+    with pytest.raises(ValidationError, match="at least 16 characters"):
+        load_settings(
+            project_root=tmp_path,
+            environ={"CAREERLENS_OTP_PEPPER": "too-short"},
+        )
+
+    with pytest.raises(ValidationError, match="CAREERLENS_DB_URL"):
+        AppSettings(project_root=tmp_path, db_backend="postgres")
+
+    with pytest.raises(ValidationError, match="SUPABASE_URL"):
+        AppSettings(project_root=tmp_path, storage_backend="supabase")
+
+    with pytest.raises(ValidationError, match="RESEND_API_KEY"):
+        AppSettings(
+            project_root=tmp_path,
+            email_provider="resend",
+            email_from_address="no-reply@example.com",
+        )
+
+    with pytest.raises(ValidationError, match="SMTP_HOST"):
+        AppSettings(
+            project_root=tmp_path,
+            email_provider="smtp",
+            email_from_address="no-reply@example.com",
+        )
+
+    prod_sqlite = AppSettings(project_root=tmp_path, env="production")
+    with pytest.raises(ValueError, match="CAREERLENS_OTP_PEPPER"):
+        prod_sqlite.require_otp_pepper_bytes()
+
+
+def test_redact_sensitive_text_scrubs_dsn_otp_and_email_secrets() -> None:
+    """Redactor scrubs Postgres DSN passwords, OTP codes, peppers, and email keys."""
+    raw_dsn = (
+        "Connection failed for postgresql://careerlens_app:DbPassSecret99!"
+        "@aws-0.pooler.supabase.com:6543/postgres"
+    )
+    scrubbed_dsn = redact_sensitive_text(raw_dsn)
+    assert "DbPassSecret99!" not in scrubbed_dsn
+    assert f"careerlens_app:{REDACTED}@aws-0.pooler.supabase.com" in scrubbed_dsn
+
+    raw_otp = (
+        "otp_code='482910' otp_pepper=pepperSecret123 resend_api_key=re_9988 "
+        "smtp_password=SmtpSecret1 service_role_key=sb_srv_1122"
+    )
+    scrubbed_otp = redact_sensitive_text(raw_otp)
+    for leaked in ("482910", "pepperSecret123", "re_9988", "SmtpSecret1", "sb_srv_1122"):
+        assert leaked not in scrubbed_otp
+    assert REDACTED in scrubbed_otp
+
+    encoded_dsn = "postgres://app_user:Supa%40Pass%2399@aws-0.pooler.supabase.com:5432/postgres"
+    scrubbed_encoded = redact_sensitive_text(encoded_dsn)
+    assert "Supa%40Pass%2399" not in scrubbed_encoded
+    assert f"app_user:{REDACTED}@aws-0.pooler.supabase.com:5432/postgres" in scrubbed_encoded
+
+    unencoded_at_dsn = "Connect failed: 'postgresql://app_user:foo@bar@db.host:6543/postgres'"
+    scrubbed_at = redact_sensitive_text(unencoded_at_dsn)
+    assert "foo" not in scrubbed_at
+    assert "bar" not in scrubbed_at
+    assert f"app_user:{REDACTED}@db.host:6543/postgres" in scrubbed_at
+
+    otp_query = "https://careerlens.example/auth?otp=482910&otp_code=991122&next=login"
+    scrubbed_query = redact_sensitive_text(otp_query)
+    assert "482910" not in scrubbed_query
+    assert "991122" not in scrubbed_query
+    assert f"otp={REDACTED}&otp_code={REDACTED}&next=login" in scrubbed_query
+
+    driver_dsn = "Failed engine init postgresql+psycopg://app_user:DriverSec!9@db.host:5432/postgres"
+    scrubbed_driver = redact_sensitive_text(driver_dsn)
+    assert "DriverSec!9" not in scrubbed_driver
+    assert f"app_user:{REDACTED}@db.host:5432/postgres" in scrubbed_driver
+
+    env_kv = "CAREERLENS_DB_OWNER_URL=postgresql://owner:OwnPass99@h:5432/db db_owner_url=OwnTok88"
+    scrubbed_env_kv = redact_sensitive_text(env_kv)
+    assert "OwnPass99" not in scrubbed_env_kv
+    assert "OwnTok88" not in scrubbed_env_kv
+
+
+def test_otp_pepper_whitespace_and_dsn_normalization(tmp_path: Path) -> None:
+    """Whitespace OTP peppers cannot bypass length checks; padded DSNs strip cleanly."""
+    from pydantic import SecretStr
+
+    with pytest.raises(ValidationError, match="CAREERLENS_OTP_PEPPER"):
+        AppSettings(
+            project_root=tmp_path,
+            env="production",
+            db_backend="postgres",
+            db_url=SecretStr("  postgresql://app:Pass%4099@db.example.com:6543/postgres  "),
+            otp_pepper=SecretStr(" " * 24),
+        )
+
+    with pytest.raises(ValidationError, match="at least 16 characters"):
+        AppSettings(
+            project_root=tmp_path,
+            otp_pepper=SecretStr("   short-val   "),
+        )
+
+    with pytest.raises(ValidationError, match="CAREERLENS_DB_URL"):
+        AppSettings(
+            project_root=tmp_path,
+            db_backend="postgres",
+            db_url=SecretStr("   \t  "),
+        )
+
+    padded_settings = AppSettings(
+        project_root=tmp_path,
+        env="production",
+        db_backend="postgres",
+        db_url=SecretStr("  postgresql://app:Pass%4099@db.example.com:6543/postgres  "),
+        db_owner_url=SecretStr("  postgresql://owner:OwnPass%4099@db.example.com:5432/postgres  "),
+        otp_pepper=SecretStr("  valid-trimmed-pepper-16  "),
+    )
+    assert padded_settings.db_url is not None
+    assert (
+        padded_settings.db_url.get_secret_value()
+        == "postgresql://app:Pass%4099@db.example.com:6543/postgres"
+    )
+    assert padded_settings.db_owner_url is not None
+    assert (
+        padded_settings.db_owner_url.get_secret_value()
+        == "postgresql://owner:OwnPass%4099@db.example.com:5432/postgres"
+    )
+    assert padded_settings.require_otp_pepper_bytes() == b"valid-trimmed-pepper-16"
+    assert (
+        padded_settings.redacted_database_target()
+        == "postgres://db.example.com:6543/postgres?sslmode=require"
+    )
+    assert "Pass%4099" in padded_settings.secret_values()
+    assert "Pass@99" in padded_settings.secret_values()
+
+    prod_ws_sqlite = AppSettings(
+        project_root=tmp_path,
+        env="production",
+        otp_pepper=SecretStr(" " * 20),
+    )
+    assert prod_ws_sqlite.otp_pepper is None
+    with pytest.raises(ValueError, match="CAREERLENS_OTP_PEPPER"):
+        prod_ws_sqlite.require_otp_pepper_bytes()
+
+
+def test_runtime_fingerprint_tracks_security_and_email_otp_pepper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fingerprint updates when either [security].otp_pepper or [email].otp_pepper changes."""
+    from unittest.mock import patch
+
+    monkeypatch.delenv("CAREERLENS_OTP_PEPPER", raising=False)
+
+    with patch("careerlens.config._read_st_secrets", return_value={}):
+        fp_none = compute_runtime_secrets_fingerprint(tmp_path)
+
+    with patch(
+        "careerlens.config._read_st_secrets",
+        return_value={"security": {"otp_pepper": "sec-pepper-value-16chars"}},
+    ):
+        fp_sec_1 = compute_runtime_secrets_fingerprint(tmp_path)
+        sec_settings = load_settings(project_root=tmp_path)
+
+    with patch(
+        "careerlens.config._read_st_secrets",
+        return_value={"security": {"otp_pepper": "sec-pepper-value-22chars"}},
+    ):
+        fp_sec_2 = compute_runtime_secrets_fingerprint(tmp_path)
+
+    with patch(
+        "careerlens.config._read_st_secrets",
+        return_value={"email": {"otp_pepper": "email-pepper-val-16chars"}},
+    ):
+        fp_email = compute_runtime_secrets_fingerprint(tmp_path)
+        email_settings = load_settings(project_root=tmp_path)
+
+    assert len({fp_none, fp_sec_1, fp_sec_2, fp_email}) == 4
+    assert sec_settings.require_otp_pepper_bytes() == b"sec-pepper-value-16chars"
+    assert email_settings.require_otp_pepper_bytes() == b"email-pepper-val-16chars"
+
+    with patch(
+        "careerlens.config._read_st_secrets",
+        return_value={
+            "database": {"owner_url": "postgresql://owner:p1234@h:5432/db"},
+            "email": {"smtp_use_tls": False},
+        },
+    ):
+        fp_extra_1 = compute_runtime_secrets_fingerprint(tmp_path)
+
+    with patch(
+        "careerlens.config._read_st_secrets",
+        return_value={
+            "database": {"owner_url": "postgresql://owner:p1234@h:5432/db"},
+            "email": {"smtp_use_tls": True},
+        },
+    ):
+        fp_extra_2 = compute_runtime_secrets_fingerprint(tmp_path)
+
+    assert fp_extra_1 != fp_extra_2
+    assert fp_extra_1 != fp_none

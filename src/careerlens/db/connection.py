@@ -1,4 +1,4 @@
-"""SQLite 3 connection and transaction management with WAL mode and FK enforcement."""
+"""Dual-backend (SQLite 3 + pooled PostgreSQL) connection and transaction management."""
 
 from __future__ import annotations
 
@@ -6,16 +6,139 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from careerlens.db.pg_adapter import (
+    DbContext,
+    PostgresConnectionAdapter,
+    apply_pg_transaction_context,
+    current_rls_context,
+    get_pg_exception_types,
+    get_postgres_pool_for_settings,
+    rls_context,
+)
+
+if TYPE_CHECKING:
+    from careerlens.config import AppSettings  # noqa: F401
+
+type DbTarget = Path | AppSettings
+type DbConnection = sqlite3.Connection | PostgresConnectionAdapter
+
+__all__ = [
+    "DbConnection",
+    "DbContext",
+    "DbTarget",
+    "PostgresConnectionAdapter",
+    "database_exists",
+    "get_connection",
+    "get_table_columns",
+    "is_db_connection",
+    "is_integrity_error",
+    "is_operational_error",
+    "is_postgres_connection",
+    "is_postgres_target",
+    "rls_context",
+    "sql_iso_date_expr",
+    "transaction",
+]
 
 
-def get_connection(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
-    """Open a configured SQLite connection with foreign keys and busy timeout enabled.
+def is_postgres_target(target: Any) -> bool:
+    """Return True when target configures PostgreSQL rather than a SQLite path."""
+    return not isinstance(target, Path) and bool(getattr(target, "has_postgres_config", False))
 
-    Args:
-        db_path: Target SQLite database file path.
-        read_only: If True, opens an existing database in SQLite URI read-only mode.
+
+def is_postgres_connection(conn: Any) -> bool:
+    """Return True when conn is a PostgreSQL connection adapter."""
+    return isinstance(conn, PostgresConnectionAdapter) or bool(getattr(conn, "is_postgres", False))
+
+
+def is_db_connection(obj: Any) -> bool:
+    """Return True for either a SQLite connection or a PostgreSQL connection adapter."""
+    return isinstance(obj, sqlite3.Connection) or is_postgres_connection(obj)
+
+
+def is_integrity_error(exc: BaseException) -> bool:
+    """Return True when exc represents a SQLite or PostgreSQL integrity constraint violation."""
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    _, pg_integrity, _ = get_pg_exception_types()
+    return isinstance(exc, pg_integrity)
+
+
+def is_operational_error(exc: BaseException) -> bool:
+    """Return True when exc represents a SQLite or PostgreSQL operational error."""
+    if isinstance(exc, sqlite3.OperationalError):
+        return True
+    _, _, pg_op = get_pg_exception_types()
+    return isinstance(exc, pg_op)
+
+
+def database_exists(target: DbTarget) -> bool:
+    """Return True if a SQLite DB file exists on disk, or True for configured Postgres targets."""
+    if is_postgres_target(target):
+        return True
+    db_path = target if isinstance(target, Path) else target.db_path
+    return db_path.resolve().is_file()
+
+
+def sql_iso_date_expr(conn: DbConnection, column_expr: str) -> str:
+    """Return a portable YYYY-MM-DD date slice expression for SQLite TEXT or PG TIMESTAMPTZ."""
+    if is_postgres_connection(conn):
+        return f"TO_CHAR(({column_expr}) AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+    return f"SUBSTR({column_expr}, 1, 10)"
+
+
+def get_table_columns(conn: DbConnection, table_name: str) -> set[str]:
+    """Return column names for a public table across SQLite and PostgreSQL."""
+    if is_postgres_connection(conn):
+        rows = conn.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = ?;
+            """,
+            (table_name,),
+        ).fetchall()
+        return {str(r["column_name"]) for r in rows}
+    rows = conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+    return {str(r["name"]) for r in rows}
+
+
+def _resolve_sqlite_path(target: DbTarget) -> Path:
+    if isinstance(target, Path):
+        return target.resolve()
+    return target.db_path.resolve()
+
+
+def get_connection(
+    target: DbTarget,
+    *,
+    read_only: bool = False,
+    context: DbContext | None = None,
+) -> DbConnection:
+    """Open a configured SQLite or pooled PostgreSQL connection.
+
+    Note: Prefer `transaction(...)` for all PostgreSQL work so transaction-local RLS GUCs
+    (`set_config(..., is_local=true)`) and pool return cleanup happen deterministically.
     """
-    resolved = db_path.resolve()
+    if is_postgres_target(target):
+        pool = get_postgres_pool_for_settings(target)  # type: ignore[arg-type]
+        raw_conn = pool.getconn()
+        adapter = PostgresConnectionAdapter(raw_conn, pool=pool, owns_pool_lease=True)
+        try:
+            eff_ctx = context if context is not None else current_rls_context()
+            if read_only:
+                adapter.execute("SET TRANSACTION READ ONLY;")
+            if eff_ctx is not None:
+                apply_pg_transaction_context(adapter, eff_ctx)
+        except Exception:
+            adapter.rollback()
+            adapter.close()
+            raise
+        return adapter
+
+    resolved = _resolve_sqlite_path(target)
     if read_only:
         if not resolved.is_file():
             raise FileNotFoundError(
@@ -45,15 +168,25 @@ def get_connection(db_path: Path, *, read_only: bool = False) -> sqlite3.Connect
 
 
 @contextmanager
-def transaction(db_path: Path, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
-    """Yield a SQLite connection wrapped in an atomic commit/rollback boundary."""
-    conn = get_connection(db_path, read_only=read_only)
+def transaction(
+    target: DbTarget,
+    *,
+    read_only: bool = False,
+    immediate: bool = False,
+    context: DbContext | None = None,
+) -> Iterator[DbConnection]:
+    """Yield a connection wrapped in an atomic commit/rollback boundary."""
+    conn = get_connection(target, read_only=read_only, context=context)
     try:
+        if not read_only and immediate and not is_postgres_connection(conn):
+            conn.execute("BEGIN IMMEDIATE;")
         yield conn
         if not read_only:
             conn.commit()
+        elif is_postgres_connection(conn):
+            conn.rollback()
     except Exception:
-        if not read_only:
+        if not read_only or is_postgres_connection(conn):
             conn.rollback()
         raise
     finally:

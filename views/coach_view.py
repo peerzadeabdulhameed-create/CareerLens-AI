@@ -47,7 +47,9 @@ from careerlens.ui.components import (
 )
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
+    db_target_cache_key,
     get_career_matcher_cached,
+    get_db_target,
     get_runtime_settings,
     get_skill_vocabulary_cached,
     require_page_access,
@@ -381,14 +383,14 @@ def render_coach_page() -> None:
     """Render reference-aligned AI Career Coach with Google Gen AI SDK & persistent chats."""
     settings = get_runtime_settings()
     user = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("user", "admin"),
         resource="ui:coach",
     )
     if user is None:
         return
 
-    prefs = get_privacy_preferences(settings.db_path, actor=user, target_user_id=user.id)
+    prefs = get_privacy_preferences(get_db_target(settings), actor=user, target_user_id=user.id)
     share_workspace_ai = bool(prefs.get("consent_external_ai", False))
     last_unavail = bool(st.session_state.get("cl_coach_last_unavailable", False))
     last_err_hint = str(st.session_state.get("cl_coach_last_error_hint") or "").strip()
@@ -402,7 +404,7 @@ def render_coach_page() -> None:
 
     saved_resumes = [
         r
-        for r in list_user_resumes(settings.db_path, actor=user, target_user_id=user.id)
+        for r in list_user_resumes(get_db_target(settings), actor=user, target_user_id=user.id)
         if r["extraction_status"] == "success"
     ]
     if "cl_coach_use_resume" not in st.session_state:
@@ -433,7 +435,7 @@ def render_coach_page() -> None:
     )
 
     ctx = _build_workspace_context(
-        settings.db_path,
+        get_db_target(settings),
         user,
         selected_resume_id=selected_rid,
         use_resume=use_resume,
@@ -616,7 +618,7 @@ def render_coach_page() -> None:
             _clear_transient_thread_state()
 
         conversations = list_ai_coach_conversations(
-            settings.db_path, actor=user, target_user_id=user.id
+            get_db_target(settings), actor=user, target_user_id=user.id
         )
         if "cl_coach_conv_id" not in st.session_state:
             initial_conv_id = (
@@ -627,7 +629,7 @@ def render_coach_page() -> None:
         active_conv_id = str(st.session_state["cl_coach_conv_id"])
 
         history = list_ai_coach_messages(
-            settings.db_path,
+            get_db_target(settings),
             actor=user,
             target_user_id=user.id,
             conversation_id=active_conv_id,
@@ -724,7 +726,7 @@ def render_coach_page() -> None:
                         ):
                             try:
                                 rename_ai_coach_conversation(
-                                    settings.db_path,
+                                    get_db_target(settings),
                                     actor=user,
                                     target_user_id=user.id,
                                     conversation_id=active_conv_id,
@@ -740,13 +742,13 @@ def render_coach_page() -> None:
                             use_container_width=True,
                         ):
                             clear_ai_coach_messages(
-                                settings.db_path,
+                                get_db_target(settings),
                                 actor=user,
                                 target_user_id=user.id,
                                 conversation_id=active_conv_id,
                             )
                             remaining = list_ai_coach_conversations(
-                                settings.db_path, actor=user, target_user_id=user.id
+                                get_db_target(settings), actor=user, target_user_id=user.id
                             )
                             next_conv_id = (
                                 remaining[0]["conversation_id"] if remaining else "default"
@@ -968,13 +970,13 @@ def render_coach_page() -> None:
                             else:
                                 try:
                                     matcher = get_career_matcher_cached(
-                                        str(settings.db_path), "active"
+                                        db_target_cache_key(settings), "active"
                                     )
                                     vocab = get_skill_vocabulary_cached(
-                                        str(settings.db_path), "active"
+                                        db_target_cache_key(settings), "active"
                                     )
                                     res = process_and_store_resume(
-                                        settings.db_path,
+                                        get_db_target(settings),
                                         settings.uploads_dir,
                                         actor=user,
                                         filename=up_file.name,
@@ -1175,7 +1177,7 @@ def render_coach_page() -> None:
 
         if regenerate_target is not None:
             delete_ai_coach_messages_after(
-                settings.db_path,
+                get_db_target(settings),
                 actor=user,
                 target_user_id=user.id,
                 conversation_id=active_conv_id,
@@ -1204,7 +1206,7 @@ def render_coach_page() -> None:
             with scroll_box:
                 if not is_regen:
                     append_ai_coach_message(
-                        settings.db_path,
+                        get_db_target(settings),
                         actor=user,
                         target_user_id=user.id,
                         role="user",
@@ -1233,7 +1235,7 @@ def render_coach_page() -> None:
                     dispatch_ctx = dict(ctx) if share_workspace_ai else {}
                     if active_plan.requires_live_jobs and active_plan.job_filter is not None:
                         matched_jobs = _gather_matching_vacancies_for_coach(
-                            settings.db_path,
+                            get_db_target(settings),
                             extracted_names=(
                                 list(ctx.get("extracted_skills") or [])
                                 if share_workspace_ai
@@ -1283,7 +1285,7 @@ def render_coach_page() -> None:
                         consent_external_ai=share_workspace_ai,
                         workspace_context=dispatch_ctx,
                         history=prompt_history,
-                        db_path=settings.db_path,
+                        db_path=get_db_target(settings),
                         plan=active_plan,
                     )
                     streamed_out = st.write_stream(
@@ -1305,7 +1307,7 @@ def render_coach_page() -> None:
                         st.session_state.pop("cl_coach_last_error_hint", None)
                     final_text = str(outcome.get("full_text") or streamed_out or "").strip()
                     append_ai_coach_message(
-                        settings.db_path,
+                        get_db_target(settings),
                         actor=user,
                         target_user_id=user.id,
                         role="assistant",

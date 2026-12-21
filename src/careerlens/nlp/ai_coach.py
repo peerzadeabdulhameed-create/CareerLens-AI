@@ -15,7 +15,12 @@ from google.genai import types as genai_types
 from pydantic import BaseModel, ConfigDict
 
 from careerlens.config import AppSettings
-from careerlens.db.connection import get_connection, transaction
+from careerlens.db.connection import (
+    DbContext,
+    DbTarget,
+    database_exists,
+    transaction,
+)
 from careerlens.nlp.coach_visuals import (
     CoachResponsePlan,
     CoachStructuredGeminiOutput,
@@ -410,7 +415,7 @@ def _classify_gemini_exception(
 
 
 def _record_gemini_usage(
-    db_path: Path | None,
+    db_path: DbTarget | None,
     *,
     endpoint: str,
     http_status: int | None,
@@ -420,12 +425,12 @@ def _record_gemini_usage(
     verified_model: str | None = None,
     status_label: str | None = None,
 ) -> None:
-    """Persist redacted Gemini latency, request counters & verification state to SQLite."""
-    if db_path is None or not db_path.is_file():
+    """Persist redacted Gemini latency, request counters & verification state."""
+    if db_path is None or not database_exists(db_path):
         return
     now_iso = utc_now_iso()
     try:
-        with transaction(db_path) as conn:
+        with transaction(db_path, context=DbContext(system_scope=True)) as conn:
             conn.execute(
                 """
                 INSERT INTO api_usage_log (
@@ -438,7 +443,7 @@ def _record_gemini_usage(
                     endpoint[:160],
                     http_status,
                     latency_ms,
-                    1 if success else 0,
+                    bool(success),
                     error_code[:60] if error_code else None,
                     now_iso,
                 ),
@@ -471,7 +476,7 @@ def _record_gemini_usage(
         _LOGGER.debug("Gemini usage telemetry write skipped: %s", exc.__class__.__name__)
 
 
-def get_cached_gemini_status(db_path: Path | None, settings: AppSettings) -> dict[str, Any]:
+def get_cached_gemini_status(db_path: DbTarget | None, settings: AppSettings) -> dict[str, Any]:
     """Return latest recorded Gemini verification state strictly without faking connection."""
     out: dict[str, Any] = {
         "has_key": settings.has_gemini_credentials,
@@ -483,10 +488,9 @@ def get_cached_gemini_status(db_path: Path | None, settings: AppSettings) -> dic
         "last_latency_ms": None,
         "last_error": None,
     }
-    if db_path is None or not db_path.is_file():
+    if db_path is None or not database_exists(db_path):
         return out
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True) as conn:
         rows = conn.execute(
             """
             SELECT setting_key, setting_value FROM system_settings
@@ -494,8 +498,6 @@ def get_cached_gemini_status(db_path: Path | None, settings: AppSettings) -> dic
             """
         ).fetchall()
         vals = {str(r["setting_key"]): str(r["setting_value"]) for r in rows}
-    finally:
-        conn.close()
 
     if not settings.has_gemini_credentials:
         out["last_status"] = "unconfigured"

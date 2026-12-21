@@ -13,14 +13,14 @@ from careerlens.nlp.matcher import (
     WEIGHT_TFIDF,
 )
 from careerlens.ui.components import render_hero
-from careerlens.ui.runtime import get_runtime_settings, require_page_access
+from careerlens.ui.runtime import get_db_target, get_runtime_settings, require_page_access
 
 
 def render_docs_page() -> None:
     """Render Module 13 transparent methodology, sources, and troubleshooting docs."""
     settings = get_runtime_settings()
     user = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("user", "admin"),
         resource="ui:docs",
     )

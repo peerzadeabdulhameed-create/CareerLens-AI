@@ -51,7 +51,7 @@ from careerlens.nlp.interview_prep import (
     generate_mock_interview_question,
 )
 from careerlens.ui.components import KpiCardSpec, esc, render_hero, render_kpi_grid
-from careerlens.ui.runtime import get_runtime_settings, require_page_access
+from careerlens.ui.runtime import get_db_target, get_runtime_settings, require_page_access
 
 _TIMER_WIDGET_DIR = (
     Path(__file__).resolve().parents[1] / "src" / "careerlens" / "ui" / "interview_timer"
@@ -251,7 +251,7 @@ def _render_mock_interview_tab(
     session_row: dict[str, Any] | None = None
     if active_sid is not None:
         session_row = get_interview_session(
-            settings.db_path, actor=user, session_id=int(active_sid)
+            get_db_target(settings), actor=user, session_id=int(active_sid)
         )
         if session_row is None or int(session_row["user_id"]) != int(user.id):
             st.session_state.pop("cl_mock_active_sid", None)
@@ -356,7 +356,7 @@ def _render_mock_interview_tab(
 
         if st.button("Start Mock Interview", type="primary", key="cl_mock_start_btn"):
             created = create_interview_session(
-                settings.db_path,
+                get_db_target(settings),
                 actor=user,
                 target_user_id=user.id,
                 occupation_id=sel_oid,
@@ -373,7 +373,7 @@ def _render_mock_interview_tab(
                 category=sel_cat,
                 turn_index=1,
                 previous_questions=(),
-                db_path=settings.db_path,
+                db_path=get_db_target(settings),
             )
             st.session_state["cl_mock_session_owner"] = int(user.id)
             st.session_state["cl_mock_active_sid"] = int(created["id"])
@@ -383,7 +383,7 @@ def _render_mock_interview_tab(
             st.rerun()
 
         recent_sess = list_interview_sessions(
-            settings.db_path, actor=user, target_user_id=user.id, limit=5
+            get_db_target(settings), actor=user, target_user_id=user.id, limit=5
         )
         resumable = [s for s in recent_sess if s["status"] in {"active", "paused"}]
         if resumable:
@@ -405,9 +405,9 @@ def _render_mock_interview_tab(
 
     # ---------------- ACTIVE / PAUSED / COMPLETED SESSION ----------------
     sid = int(session_row["id"])
-    turns = list_interview_turns(settings.db_path, actor=user, session_id=sid)
+    turns = list_interview_turns(get_db_target(settings), actor=user, session_id=sid)
     user_sessions = list_interview_sessions(
-        settings.db_path, actor=user, target_user_id=user.id, limit=200
+        get_db_target(settings), actor=user, target_user_id=user.id, limit=200
     )
     display_sess_num = next(
         (int(s.get("session_number") or sid) for s in user_sessions if int(s["id"]) == sid),
@@ -553,7 +553,7 @@ def _render_mock_interview_tab(
                 want_pause = act == "pause"
                 snap = _freeze_or_resume_timer(timer_state, pause=want_pause)
                 update_interview_session_state(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=user,
                     session_id=sid,
                     status="paused" if want_pause else "active",
@@ -579,7 +579,7 @@ def _render_mock_interview_tab(
         ):
             snap = _freeze_or_resume_timer(timer_state, pause=(not is_paused))
             update_interview_session_state(
-                settings.db_path,
+                get_db_target(settings),
                 actor=user,
                 session_id=sid,
                 status="active" if is_paused else "paused",
@@ -597,7 +597,7 @@ def _render_mock_interview_tab(
                 session=session_row, turns=turns, candidate_ctx=cand_ctx
             )
             update_interview_session_state(
-                settings.db_path,
+                get_db_target(settings),
                 actor=user,
                 session_id=sid,
                 status="ended",
@@ -619,7 +619,7 @@ def _render_mock_interview_tab(
                     session=session_row, turns=turns, candidate_ctx=cand_ctx
                 )
                 update_interview_session_state(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=user,
                     session_id=sid,
                     status="completed",
@@ -637,7 +637,7 @@ def _render_mock_interview_tab(
                 timer_state["sess_started_epoch_ms"] = now
                 timer_state["paused"] = False
                 update_interview_session_state(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=user,
                     session_id=sid,
                     status="active",
@@ -652,7 +652,7 @@ def _render_mock_interview_tab(
                     turn_index=next_turn_idx,
                     previous_questions=prev_qs,
                     last_weak_points=weak_pts,
-                    db_path=settings.db_path,
+                    db_path=get_db_target(settings),
                 )
                 st.session_state["cl_mock_current_draft"] = next_draft.model_dump()
                 st.session_state.pop("cl_mock_last_eval_turn_id", None)
@@ -672,7 +672,7 @@ def _render_mock_interview_tab(
             turn_index=next_turn_idx,
             previous_questions=prev_qs,
             last_weak_points=last_weak,
-            db_path=settings.db_path,
+            db_path=get_db_target(settings),
         )
         draft_dict = gen.model_dump()
         st.session_state["cl_mock_current_draft"] = draft_dict
@@ -720,10 +720,10 @@ def _render_mock_interview_tab(
                 question_text=str(draft_dict["question_text"]),
                 answer_text=clean_ans,
                 expected_concepts=tuple(draft_dict.get("expected_concepts") or ()),
-                db_path=settings.db_path,
+                db_path=get_db_target(settings),
             )
             saved_turn = record_interview_turn(
-                settings.db_path,
+                get_db_target(settings),
                 actor=user,
                 session_id=sid,
                 turn_index=next_turn_idx,
@@ -747,12 +747,12 @@ def _render_mock_interview_tab(
                 evaluation_note=ev.evaluation_note,
             )
             if next_turn_idx >= total_q:
-                all_turns = list_interview_turns(settings.db_path, actor=user, session_id=sid)
+                all_turns = list_interview_turns(get_db_target(settings), actor=user, session_id=sid)
                 final_rep = build_session_final_report(
                     session=session_row, turns=all_turns, candidate_ctx=cand_ctx
                 )
                 update_interview_session_state(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=user,
                     session_id=sid,
                     status="completed",
@@ -761,7 +761,7 @@ def _render_mock_interview_tab(
                 )
             else:
                 update_interview_session_state(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=user,
                     session_id=sid,
                     status="active",
@@ -898,7 +898,7 @@ def _render_coding_practice_tab(*, settings: Any, user: Any) -> None:
             action_type=trigger_action,
         )
         log_coding_submission(
-            settings.db_path,
+            get_db_target(settings),
             actor=user,
             target_user_id=user.id,
             problem_id=problem.problem_id,
@@ -946,7 +946,7 @@ def _render_coding_practice_tab(*, settings: Any, user: Any) -> None:
             )
 
     recent_code = list_coding_submissions(
-        settings.db_path, actor=user, target_user_id=user.id, limit=8
+        get_db_target(settings), actor=user, target_user_id=user.id, limit=8
     )
     if recent_code:
         with st.expander("Recent Coding Practice Runs & Submissions", expanded=False):
@@ -1091,7 +1091,7 @@ def _render_question_bank_tab(
                     "Mark Practiced", key=f"cl_int_log_{chosen_oid}_{idx}", use_container_width=True
                 ):
                     log_interview_practice(
-                        settings.db_path,
+                        get_db_target(settings),
                         actor=user,
                         target_user_id=user.id,
                         occupation_id=chosen_oid,
@@ -1280,7 +1280,7 @@ def render_interview_page() -> None:
     """Render comprehensive CareerLens IT Interview Preparation Studio."""
     settings = get_runtime_settings()
     user = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("user", "admin"),
         resource="ui:interview",
     )
@@ -1299,33 +1299,33 @@ def render_interview_page() -> None:
     if flash_msg:
         st.success(str(flash_msg))
 
-    profile = get_user_career_profile(settings.db_path, actor=user, target_user_id=user.id)
-    prefs = get_privacy_preferences(settings.db_path, actor=user, target_user_id=user.id)
+    profile = get_user_career_profile(get_db_target(settings), actor=user, target_user_id=user.id)
+    prefs = get_privacy_preferences(get_db_target(settings), actor=user, target_user_id=user.id)
     consent_external_ai = bool(prefs.get("consent_external_ai", False))
     resumes = [
         r
-        for r in list_user_resumes(settings.db_path, actor=user, target_user_id=user.id)
+        for r in list_user_resumes(get_db_target(settings), actor=user, target_user_id=user.id)
         if r["extraction_status"] == "success"
     ]
     latest_rid = int(resumes[0]["id"]) if resumes else None
     ext = (
-        get_resume_extraction(settings.db_path, actor=user, resume_id=latest_rid)
+        get_resume_extraction(get_db_target(settings), actor=user, resume_id=latest_rid)
         if latest_rid
         else None
     )
     recs = (
-        list_user_recommendations(settings.db_path, actor=user, resume_id=latest_rid)
+        list_user_recommendations(get_db_target(settings), actor=user, resume_id=latest_rid)
         if latest_rid
         else []
     )
     roadmap_items = list_learning_roadmap_items(
-        settings.db_path, actor=user, target_user_id=user.id
+        get_db_target(settings), actor=user, target_user_id=user.id
     )
-    logs = list_interview_practice_logs(settings.db_path, actor=user, target_user_id=user.id)
+    logs = list_interview_practice_logs(get_db_target(settings), actor=user, target_user_id=user.id)
     perf = compute_interview_performance_summary(
-        settings.db_path, actor=user, target_user_id=user.id
+        get_db_target(settings), actor=user, target_user_id=user.id
     )
-    all_occs = list_active_occupations(settings.db_path)
+    all_occs = list_active_occupations(get_db_target(settings))
 
     render_kpi_grid(
         [

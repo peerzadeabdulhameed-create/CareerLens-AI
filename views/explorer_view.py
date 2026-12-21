@@ -20,19 +20,20 @@ from careerlens.ui.components import (
     render_kpi_grid,
 )
 from careerlens.ui.runtime import (
+    db_target_cache_key,
+    get_db_target,
     get_runtime_settings,
     load_active_dataset_cached,
     load_it_categories_cached,
     load_taxonomy_counts_cached,
     require_page_access,
+    resolve_cached_db_target,
 )
 
 
 @st.fragment
 def _render_occupation_explorer_fragment(db_path_str: str) -> None:
-    from pathlib import Path
-
-    db_path = Path(db_path_str)
+    db_path = resolve_cached_db_target(db_path_str)
     categories = load_it_categories_cached(db_path_str)
     col1, col2 = st.columns([2, 1])
     with col1:
@@ -196,9 +197,7 @@ def _render_occupation_explorer_fragment(db_path_str: str) -> None:
 
 @st.fragment
 def _render_skill_explorer_fragment(db_path_str: str) -> None:
-    from pathlib import Path
-
-    db_path = Path(db_path_str)
+    db_path = resolve_cached_db_target(db_path_str)
     col1, col2 = st.columns([2, 1])
     with col1:
         search = st.text_input(
@@ -240,9 +239,7 @@ def _render_skill_explorer_fragment(db_path_str: str) -> None:
 @st.fragment
 def _render_quality_validation_fragment(db_path_str: str) -> None:
     """Display active taxonomy missing-value, duplicate, and optional read-only CSV inspection."""
-    from pathlib import Path
-
-    db_path = Path(db_path_str)
+    db_path = resolve_cached_db_target(db_path_str)
     q = get_taxonomy_quality_summary(db_path)
     dataset = load_active_dataset_cached(db_path_str)
 
@@ -348,7 +345,7 @@ def render_explorer_page() -> None:
     """Render Module 9 searchable Reference Taxonomy & Skills Explorer."""
     settings = get_runtime_settings()
     user = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("user", "admin"),
         resource="ui:explorer",
     )
@@ -365,7 +362,7 @@ def render_explorer_page() -> None:
         badge_text="Module 9 · Reference Taxonomy Only",
     )
 
-    db_str = str(settings.db_path)
+    db_str = db_target_cache_key(settings)
     dataset = load_active_dataset_cached(db_str)
     counts = load_taxonomy_counts_cached(db_str)
     st.markdown(build_reference_dataset_badge_html(dataset, counts), unsafe_allow_html=True)

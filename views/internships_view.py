@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from html import escape as esc
-import math
 from typing import Any
 
 import pandas as pd
@@ -43,7 +43,7 @@ from careerlens.providers.manager import (
 )
 from careerlens.security.auth import AuthenticatedUser
 from careerlens.ui.components import render_hero, wifi_loading_overlay
-from careerlens.ui.runtime import get_runtime_settings, require_page_access
+from careerlens.ui.runtime import get_db_target, get_runtime_settings, require_page_access
 from views.jobs_view import (
     _build_candidate_match_context,
     _render_vacancy_action_card,
@@ -204,7 +204,7 @@ def _run_live_internship_search(
         employment_type="internship",
     )
     outcome = mgr.search_jobs(
-        settings.db_path,
+        get_db_target(settings),
         primary_query,
         provider_mode="internships_india",
         include_remote_supplement=True,
@@ -216,7 +216,7 @@ def _run_live_internship_search(
         skill_kw = f"{skills[0]} intern"
         if skill_kw.lower() != base_kw.lower():
             mgr.search_jobs(
-                settings.db_path,
+                get_db_target(settings),
                 primary_query.model_copy(update={"keywords": skill_kw}),
                 provider_mode="internships_india",
                 include_remote_supplement=True,
@@ -458,7 +458,7 @@ def render_internships_page() -> None:
     """Render the dedicated Stipend-First Paid IT Internship Finder page."""
     settings = get_runtime_settings()
     user = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("user", "admin"),
         resource="ui:internships",
     )
@@ -466,7 +466,7 @@ def render_internships_page() -> None:
         return
 
     # Housekeeping: ensure expired internships never appear as active opportunities
-    prune_expired_vacancies(settings.db_path)
+    prune_expired_vacancies(get_db_target(settings))
 
     render_hero(
         title="Paid IT Internship Finder",
@@ -478,7 +478,7 @@ def render_internships_page() -> None:
         badge_text="Student-Safe · Paid Stipend First",
     )
 
-    cand_input, cand_meta = _build_candidate_match_context(settings.db_path, user)
+    cand_input, cand_meta = _build_candidate_match_context(get_db_target(settings), user)
     skills = list(cand_meta.get("skills") or [])
     if not skills:
         st.warning(
@@ -495,7 +495,7 @@ def render_internships_page() -> None:
     # Auto-hydrate once per session if local SQLite has zero cached internships
     initial_cached = [
         v
-        for v in list_cached_vacancies(settings.db_path, employment_type="internship", limit=30)
+        for v in list_cached_vacancies(get_db_target(settings), employment_type="internship", limit=30)
         if _is_true_internship_vacancy(v)
     ]
     if not initial_cached and not st.session_state.get(_SESSION_INTERN_AUTO_BOOTED):
@@ -611,7 +611,7 @@ def render_internships_page() -> None:
     min_stipend_inr = _MIN_STIPEND_LABELS.get(sel_stipend_lbl, 0)
 
     raw_pool = list_cached_vacancies(
-        settings.db_path,
+        get_db_target(settings),
         employment_type="internship",
         limit=250,
     )
@@ -736,7 +736,7 @@ def render_internships_page() -> None:
             _render_paginated_internship_list(
                 paid_ranked,
                 section_key="paid",
-                db_path=settings.db_path,
+                db_path=get_db_target(settings),
                 user=user,
                 candidate_skills=skills,
             )
@@ -751,7 +751,7 @@ def render_internships_page() -> None:
             _render_paginated_internship_list(
                 recommended_ranked,
                 section_key="rec",
-                db_path=settings.db_path,
+                db_path=get_db_target(settings),
                 user=user,
                 candidate_skills=skills,
             )
@@ -761,7 +761,7 @@ def render_internships_page() -> None:
             all_internships=filtered_pool,
             cand_input=eff_cand,
             reference_skills=skills,
-            db_path=settings.db_path,
+            db_path=get_db_target(settings),
             user=user,
         )
 
@@ -777,7 +777,7 @@ def render_internships_page() -> None:
             _render_paginated_internship_list(
                 remote_paid_ranked,
                 section_key="remote_paid",
-                db_path=settings.db_path,
+                db_path=get_db_target(settings),
                 user=user,
                 candidate_skills=skills,
             )
@@ -798,16 +798,16 @@ def render_internships_page() -> None:
             _render_paginated_internship_list(
                 other_ranked,
                 section_key="other_nofee",
-                db_path=settings.db_path,
+                db_path=get_db_target(settings),
                 user=user,
                 candidate_skills=skills,
             )
 
     with tab_saved:
-        _render_saved_internships_section(db_path=settings.db_path, user=user)
+        _render_saved_internships_section(db_path=get_db_target(settings), user=user)
 
     with st.expander("Source Research & Data Transparency Matrix", expanded=False):
-        src_metrics = get_internship_source_metrics(settings.db_path)
+        src_metrics = get_internship_source_metrics(get_db_target(settings))
         if src_metrics:
             rows = [
                 {

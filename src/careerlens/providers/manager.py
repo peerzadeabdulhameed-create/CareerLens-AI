@@ -5,18 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict
 
 from careerlens.config import AppSettings
-from careerlens.db.connection import get_connection, transaction
+from careerlens.db.connection import (
+    DbConnection,
+    DbContext,
+    DbTarget,
+    sql_iso_date_expr,
+    transaction,
+)
 from careerlens.providers.adzuna import AdzunaIndiaProvider
 from careerlens.providers.ashby import AshbyJobBoardProvider
 from careerlens.providers.base import (
@@ -107,11 +111,13 @@ def _compute_query_hash(provider_name: str, query: JobSearchQuery) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _row_to_vacancy(row: sqlite3.Row) -> NormalizedVacancy:
+def _row_to_vacancy(row: Mapping[str, Any]) -> NormalizedVacancy:
     keys = set(row.keys())
     req_skills = tuple(json.loads(row["required_skills_json"] or "[]")) if "required_skills_json" in keys else ()
     pref_skills = tuple(json.loads(row["preferred_skills_json"] or "[]")) if "preferred_skills_json" in keys else ()
     city_aliases = tuple(json.loads(row["city_aliases_json"] or "[]")) if "city_aliases_json" in keys else ()
+    raw_lva = row["last_verified_at"] if "last_verified_at" in keys else None
+    lva_str = raw_lva.isoformat(timespec="seconds") if isinstance(raw_lva, datetime) else raw_lva
     return NormalizedVacancy(
         provider_name=row["provider_name"],
         external_job_id=str(row["external_job_id"]),
@@ -145,7 +151,7 @@ def _row_to_vacancy(row: sqlite3.Row) -> NormalizedVacancy:
         required_skills=req_skills,
         preferred_skills=pref_skills,
         valid_through=row["valid_through"] if "valid_through" in keys else None,
-        last_verified_at=row["last_verified_at"] if "last_verified_at" in keys else None,
+        last_verified_at=lva_str,
         availability_status=str(row["availability_status"] or "active") if "availability_status" in keys else "active",
         city_aliases=city_aliases,
         company_domain=row["company_domain"] if "company_domain" in keys else None,
@@ -228,7 +234,7 @@ class JobSearchManager:
             return max(base_ttl, 21600)
         return base_ttl
 
-    def _check_daily_quota_ok(self, conn: sqlite3.Connection, provider_name: ProviderName) -> bool:
+    def _check_daily_quota_ok(self, conn: DbConnection, provider_name: ProviderName) -> bool:
         since_iso = (datetime.now(UTC) - timedelta(hours=24)).isoformat(timespec="seconds")
         count = conn.execute(
             """
@@ -242,7 +248,7 @@ class JobSearchManager:
 
     def _log_api_call(
         self,
-        db_path: Path,
+        db_path: DbTarget,
         *,
         provider_name: ProviderName,
         endpoint: str,
@@ -251,7 +257,7 @@ class JobSearchManager:
         success: bool,
         error_code: str | None = None,
     ) -> None:
-        with transaction(db_path) as conn:
+        with transaction(db_path, context=DbContext(system_scope=True)) as conn:
             conn.execute(
                 """
                 INSERT INTO api_usage_log (
@@ -264,7 +270,7 @@ class JobSearchManager:
                     endpoint,
                     http_status,
                     latency_ms,
-                    1 if success else 0,
+                    bool(success),
                     error_code,
                     utc_now_iso(),
                 ),
@@ -272,14 +278,13 @@ class JobSearchManager:
 
     def _get_cached_search(
         self,
-        db_path: Path,
+        db_path: DbTarget,
         provider_name: ProviderName,
         query: JobSearchQuery,
     ) -> tuple[tuple[NormalizedVacancy, ...], str] | None:
         q_hash = _compute_query_hash(provider_name, query)
         now_iso = utc_now_iso()
-        conn = get_connection(db_path, read_only=True)
-        try:
+        with transaction(db_path, read_only=True) as conn:
             cache_row = conn.execute(
                 """
                 SELECT vacancy_ids_json, fetched_at, expires_at
@@ -291,28 +296,32 @@ class JobSearchManager:
             if cache_row is None:
                 return None
 
+            raw_fetched = cache_row["fetched_at"]
+            fetched_str = (
+                raw_fetched.isoformat(timespec="seconds")
+                if isinstance(raw_fetched, datetime)
+                else str(raw_fetched)
+            )
             ext_ids = json.loads(cache_row["vacancy_ids_json"] or "[]")
             if not ext_ids:
-                return (), str(cache_row["fetched_at"])
+                return (), fetched_str
 
             placeholders = ", ".join("?" for _ in ext_ids)
             rows = conn.execute(
                 f"""
                 SELECT * FROM job_vacancies
                 WHERE provider_name = ? AND external_job_id IN ({placeholders})
-                  AND is_active = 1;
+                  AND is_active = TRUE;
                 """,  # noqa: S608 - fixed '?' placeholder count matching ext_ids length
                 [provider_name, *ext_ids],
             ).fetchall()
             by_id = {str(r["external_job_id"]): _row_to_vacancy(r) for r in rows}
             ordered = tuple(by_id[eid] for eid in ext_ids if eid in by_id)
-            return ordered, str(cache_row["fetched_at"])
-        finally:
-            conn.close()
+            return ordered, fetched_str
 
     def _store_provider_response(
         self,
-        db_path: Path,
+        db_path: DbTarget,
         provider_name: ProviderName,
         query: JobSearchQuery,
         response: ProviderSearchResponse,
@@ -325,7 +334,7 @@ class JobSearchManager:
         q_params_json = json.dumps(query.model_dump(), sort_keys=True)
         ext_ids = [v.external_job_id for v in response.vacancies]
 
-        with transaction(db_path) as conn:
+        with transaction(db_path, context=DbContext(system_scope=True)) as conn:
             if response.vacancies:
                 conn.executemany(
                     """
@@ -374,7 +383,7 @@ class JobSearchManager:
                         raw_payload_hash = excluded.raw_payload_hash,
                         fetched_at = excluded.fetched_at,
                         expires_at = excluded.expires_at,
-                        is_active = 1,
+                        is_active = TRUE,
                         apply_url = excluded.apply_url,
                         work_mode = excluded.work_mode,
                         employment_type = excluded.employment_type,
@@ -418,15 +427,19 @@ class JobSearchManager:
                             v.city,
                             v.state,
                             v.country,
-                            1 if v.is_remote else 0,
+                            bool(v.is_remote),
                             v.category_tag,
                             v.description_snippet,
                             v.salary_min,
                             v.salary_max,
                             v.salary_currency,
                             v.salary_period,
-                            v.salary_is_predicted,
-                            1 if v.salary_verified else 0,
+                            (
+                                None
+                                if v.salary_is_predicted is None
+                                else bool(v.salary_is_predicted)
+                            ),
+                            bool(v.salary_verified),
                             v.contract_type,
                             v.posted_at,
                             v.redirect_url,
@@ -460,7 +473,7 @@ class JobSearchManager:
                             (
                                 None
                                 if v.university_nomination_required is None
-                                else (1 if v.university_nomination_required else 0)
+                                else bool(v.university_nomination_required)
                             ),
                             v.duration_text,
                             v.start_date_text,
@@ -499,7 +512,7 @@ class JobSearchManager:
 
     def search_jobs(
         self,
-        db_path: Path,
+        db_path: DbTarget,
         query: JobSearchQuery,
         *,
         provider_mode: ProviderSearchMode = "auto",
@@ -627,11 +640,8 @@ class JobSearchManager:
                     continue
 
             # Check rate-limit guard before hitting external HTTP endpoint
-            conn = get_connection(db_path, read_only=True)
-            try:
+            with transaction(db_path, read_only=True) as conn:
                 quota_ok = self._check_daily_quota_ok(conn, pname)
-            finally:
-                conn.close()
 
             if not quota_ok:
                 self._log_api_call(
@@ -792,16 +802,16 @@ _CLOSED_JOB_PHRASES: tuple[str, ...] = (
 )
 
 
-def prune_expired_vacancies(db_path: Path) -> int:
+def prune_expired_vacancies(db_path: DbTarget) -> int:
     """Mark expired or past-valid_through vacancies inactive cleanly."""
     now_iso = utc_now_iso()
     today_date = now_iso[:10]
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=DbContext(system_scope=True)) as conn:
         cur = conn.execute(
             """
             UPDATE job_vacancies
-            SET is_active = 0, availability_status = 'expired'
-            WHERE is_active = 1
+            SET is_active = FALSE, availability_status = 'expired'
+            WHERE is_active = TRUE
               AND (
                   expires_at <= ?
                   OR (valid_through IS NOT NULL AND valid_through != '' AND SUBSTR(valid_through, 1, 10) < ?)
@@ -813,7 +823,7 @@ def prune_expired_vacancies(db_path: Path) -> int:
 
 
 def verify_vacancy_application_url(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     provider_name: str,
     external_job_id: str,
@@ -824,7 +834,7 @@ def verify_vacancy_application_url(
     """Verify outbound apply/job URL and flag confirmed withdrawn/closed postings."""
     now_iso = utc_now_iso()
     if not is_valid_http_url(url):
-        with transaction(db_path) as conn:
+        with transaction(db_path, context=DbContext(system_scope=True)) as conn:
             conn.execute(
                 """
                 UPDATE job_vacancies
@@ -862,15 +872,15 @@ def verify_vacancy_application_url(
         avail = "unverified"
         note = f"Verification check unreachable: {exc}"
 
-    is_active_int = 0 if avail in {"expired", "withdrawn"} else 1
-    with transaction(db_path) as conn:
+    is_active_flag = avail not in {"expired", "withdrawn"}
+    with transaction(db_path, context=DbContext(system_scope=True)) as conn:
         conn.execute(
             """
             UPDATE job_vacancies
             SET last_verified_at = ?, availability_status = ?, is_active = ?
             WHERE provider_name = ? AND external_job_id = ?;
             """,
-            (now_iso, avail, is_active_int, provider_name, external_job_id),
+            (now_iso, avail, is_active_flag, provider_name, external_job_id),
         )
     return {
         "reachable": avail == "active",
@@ -882,7 +892,7 @@ def verify_vacancy_application_url(
 
 
 def list_cached_vacancies(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     keywords: str | None = None,
     city: str | None = None,
@@ -898,12 +908,12 @@ def list_cached_vacancies(
     include_unreviewed: bool = False,
     limit: int = 100,
 ) -> list[NormalizedVacancy]:
-    """Query active stored vacancies from SQLite with safety, stipend & multi-city filters."""
+    """Query active stored vacancies with safety, stipend & multi-city filters."""
     safe_limit = max(1, min(int(limit), 500))
     now_iso = utc_now_iso()
     today_date = now_iso[:10]
     clauses = [
-        "is_active = 1",
+        "is_active = TRUE",
         "expires_at > ?",
         "COALESCE(availability_status, 'active') NOT IN ('expired', 'withdrawn')",
         "(valid_through IS NULL OR valid_through = '' OR SUBSTR(valid_through, 1, 10) >= ?)",
@@ -937,7 +947,7 @@ def list_cached_vacancies(
         clauses.append("(" + " OR ".join(city_clauses) + ")")
 
     if remote_only or (work_mode and work_mode.strip().lower() == "remote"):
-        clauses.append("(is_remote = 1 OR work_mode = 'remote')")
+        clauses.append("(is_remote = TRUE OR work_mode = 'remote')")
     elif work_mode and work_mode.strip().lower() not in {"", "all", "any"}:
         clauses.append("work_mode = ?")
         params.append(work_mode.strip().lower())
@@ -965,7 +975,7 @@ def list_cached_vacancies(
             params.append(f"%{comp_low}%")
 
     if verified_salary_only:
-        clauses.append("salary_verified = 1")
+        clauses.append("salary_verified = TRUE")
     if paid_stipend_only:
         clauses.append("COALESCE(compensation_status, 'not_disclosed') IN ('confirmed_paid', 'paid_undisclosed')")
     if min_stipend_inr is not None and min_stipend_inr > 0:
@@ -975,8 +985,7 @@ def list_cached_vacancies(
     where_sql = " AND ".join(clauses)
     params.append(safe_limit)
 
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True) as conn:
         rows = conn.execute(
             f"""
             SELECT * FROM job_vacancies
@@ -987,23 +996,20 @@ def list_cached_vacancies(
             params,
         ).fetchall()
         return [_row_to_vacancy(r) for r in rows]
-    finally:
-        conn.close()
 
 
 def list_flagged_internships_for_admin(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     limit: int = 100,
 ) -> list[NormalizedVacancy]:
     """Return fee-blocked or suspicious listings held from student feeds for admin review."""
     safe_limit = max(1, min(int(limit), 300))
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True) as conn:
         rows = conn.execute(
             """
             SELECT * FROM job_vacancies
-            WHERE is_active = 1
+            WHERE is_active = TRUE
               AND (
                   COALESCE(safety_status, '') IN ('blocked_fee_required', 'pending_admin_review')
                   OR COALESCE(fee_status, '') = 'fee_required'
@@ -1014,16 +1020,13 @@ def list_flagged_internships_for_admin(
             (safe_limit,),
         ).fetchall()
         return [_row_to_vacancy(r) for r in rows]
-    finally:
-        conn.close()
 
 
-def get_internship_source_metrics(db_path: Path) -> dict[str, dict[str, Any]]:
+def get_internship_source_metrics(db_path: DbTarget) -> dict[str, dict[str, Any]]:
     """Aggregate live retrieved, paid, unknown-stipend, and last-fetch timestamps per source."""
     now_iso = utc_now_iso()
     today_date = now_iso[:10]
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True) as conn:
         rows = conn.execute(
             """
             SELECT
@@ -1034,7 +1037,7 @@ def get_internship_source_metrics(db_path: Path) -> dict[str, dict[str, Any]]:
                 SUM(CASE WHEN employment_type = 'internship' AND COALESCE(compensation_status, 'not_disclosed') = 'not_disclosed' THEN 1 ELSE 0 END) AS unknown_stipend_count,
                 MAX(fetched_at) AS last_fetched_at
             FROM job_vacancies
-            WHERE is_active = 1
+            WHERE is_active = TRUE
               AND expires_at > ?
               AND COALESCE(availability_status, 'active') NOT IN ('expired', 'withdrawn')
               AND (valid_through IS NULL OR valid_through = '' OR SUBSTR(valid_through, 1, 10) >= ?)
@@ -1052,25 +1055,22 @@ def get_internship_source_metrics(db_path: Path) -> dict[str, dict[str, Any]]:
             }
             for r in rows
         }
-    finally:
-        conn.close()
 
 
 def get_vacancy_analytics_summary(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     reference_skills: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Return observed provider coverage metrics strictly from active SQLite vacancies."""
+    """Return observed provider coverage metrics strictly from active vacancies."""
     now_iso = utc_now_iso()
     today_date = now_iso[:10]
     active_where = (
-        "is_active = 1 AND expires_at > ? "
+        "is_active = TRUE AND expires_at > ? "
         "AND COALESCE(availability_status, 'active') NOT IN ('expired', 'withdrawn') "
         "AND (valid_through IS NULL OR valid_through = '' OR SUBSTR(valid_through, 1, 10) >= ?)"
     )
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True) as conn:
         total_active = conn.execute(
             f"SELECT COUNT(*) FROM job_vacancies WHERE {active_where};",  # noqa: S608
             (now_iso, today_date),
@@ -1161,14 +1161,15 @@ def get_vacancy_analytics_summary(
             ).fetchall()
         ]
 
+        snapshot_expr = sql_iso_date_expr(conn, "fetched_at")
         by_snapshot_date = [
             dict(r)
             for r in conn.execute(
                 f"""
-                SELECT SUBSTR(fetched_at, 1, 10) AS snapshot_date, COUNT(*) AS vacancy_count
+                SELECT {snapshot_expr} AS snapshot_date, COUNT(*) AS vacancy_count
                 FROM job_vacancies
                 WHERE {active_where}
-                GROUP BY SUBSTR(fetched_at, 1, 10)
+                GROUP BY {snapshot_expr}
                 ORDER BY snapshot_date ASC;
                 """,  # noqa: S608
                 (now_iso, today_date),
@@ -1215,7 +1216,7 @@ def get_vacancy_analytics_summary(
                 MAX(salary_max) AS max_inr
             FROM job_vacancies
             WHERE {active_where}
-              AND salary_verified = 1
+              AND salary_verified = TRUE
               AND salary_currency = 'INR'
               AND salary_period = 'annual';
             """,  # noqa: S608
@@ -1253,21 +1254,18 @@ def get_vacancy_analytics_summary(
             "top_requested_skills": top_requested_skills,
             "verified_salary_stats": salary_stats,
         }
-    finally:
-        conn.close()
 
 
-def get_api_usage_summary(db_path: Path) -> list[dict[str, Any]]:
+def get_api_usage_summary(db_path: DbTarget) -> list[dict[str, Any]]:
     """Return provider API usage and error telemetry for Module 10 Admin Dashboard."""
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True, context=DbContext(role="admin")) as conn:
         rows = conn.execute(
             """
             SELECT
                 provider_name,
                 COUNT(*) AS total_calls,
-                SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS successful_calls,
-                SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS failed_calls,
+                SUM(CASE WHEN success = TRUE THEN 1 ELSE 0 END) AS successful_calls,
+                SUM(CASE WHEN success = FALSE THEN 1 ELSE 0 END) AS failed_calls,
                 ROUND(AVG(latency_ms), 1) AS avg_latency_ms,
                 MAX(requested_at) AS last_called_at
             FROM api_usage_log
@@ -1276,14 +1274,12 @@ def get_api_usage_summary(db_path: Path) -> list[dict[str, Any]]:
             """
         ).fetchall()
         return [dict(r) for r in rows]
-    finally:
-        conn.close()
 
 
-def clear_vacancy_cache(db_path: Path, *, expired_only: bool = False) -> int:
+def clear_vacancy_cache(db_path: DbTarget, *, expired_only: bool = False) -> int:
     """Clear cached searches and vacancies (used in Module 11 Admin Data Management)."""
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=DbContext(role="admin")) as conn:
         if expired_only:
             conn.execute("DELETE FROM job_search_cache WHERE expires_at <= ?;", (now_iso,))
             cur = conn.execute("DELETE FROM job_vacancies WHERE expires_at <= ?;", (now_iso,))

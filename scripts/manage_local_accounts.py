@@ -16,12 +16,12 @@ def _generate_strong_temp_password() -> str:
 
 
 def _set_password_direct(
-    db_path: Path,
+    db_path: object,
     *,
     username: str,
     new_password: str,
 ) -> None:
-    from careerlens.db.connection import transaction
+    from careerlens.db.connection import DbContext, transaction
     from careerlens.security.audit import record_audit_event, utc_now_iso
     from careerlens.security.auth import (
         AuthValidationError,
@@ -35,7 +35,7 @@ def _set_password_direct(
 
     pw_hash = hash_password(new_password)
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=DbContext(role="admin")) as conn:
         row = conn.execute(
             "SELECT id, username FROM users WHERE username = ?;", (username.strip().lower(),)
         ).fetchone()
@@ -113,14 +113,17 @@ def main() -> int:
 
     settings = load_settings()
     settings.ensure_runtime_directories()
-    init_database(settings.db_path)
+    db_target = settings if settings.has_postgres_config else settings.db_path
+    init_database(db_target)
 
     if args.create_missing:
         specs = (
             ("careeradmin", "careeradmin@careerlens.example.in", "CareerLens Admin", "admin"),
             ("careertest", "careertest@careerlens.example.in", "CareerLens Test User", "user"),
         )
-        conn = get_connection(settings.db_path, read_only=True)
+        from careerlens.db.connection import DbContext
+
+        conn = get_connection(db_target, read_only=True, context=DbContext(role="admin"))
         try:
             existing_names = {
                 str(r["username"]).lower()
@@ -140,7 +143,7 @@ def main() -> int:
             )
             try:
                 user = register_user(
-                    settings.db_path,
+                    db_target,
                     username=uname,
                     email=email,
                     full_name=full_name,
@@ -169,7 +172,7 @@ def main() -> int:
             else _prompt_password(f"New password for @{args.username}")
         )
         try:
-            _set_password_direct(settings.db_path, username=args.username, new_password=pw)
+            _set_password_direct(db_target, username=args.username, new_password=pw)
         except (AuthError, KeyError, ValueError) as exc:
             print(f"[ERROR] Password reset failed: {exc}", file=sys.stderr)
             return 1

@@ -29,6 +29,7 @@ ENV/
 .env
 .env.*
 !.env.example
+!.env.staging.example
 .streamlit/secrets.toml
 
 # Runtime Data, Databases, Backups & Logs

@@ -39,7 +39,9 @@ from careerlens.security.auth import (
 from careerlens.ui.components import KpiCardSpec, render_hero, render_kpi_grid
 from careerlens.ui.runtime import (
     consume_flash_message,
+    db_target_cache_key,
     get_career_matcher_cached,
+    get_db_target,
     get_runtime_settings,
     get_skill_vocabulary_cached,
     load_active_dataset_cached,
@@ -66,7 +68,7 @@ def render_admin_taxonomy_page() -> None:
     """Render Module 7 Career & Skill Reference Dataset CRUD, CSV Import/Export & Audit."""
     settings = get_runtime_settings()
     admin = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("admin",),
         resource="ui:admin_taxonomy",
     )
@@ -86,7 +88,7 @@ def render_admin_taxonomy_page() -> None:
         badge_text="Module 7 · Taxonomy Governance",
     )
 
-    counts = load_taxonomy_counts_cached(str(settings.db_path))
+    counts = load_taxonomy_counts_cached(db_target_cache_key(settings))
     render_kpi_grid(
         [
             KpiCardSpec(
@@ -109,7 +111,7 @@ def render_admin_taxonomy_page() -> None:
             ),
             KpiCardSpec(
                 label="Verified Resources",
-                value=str(len(list_learning_resources_admin(settings.db_path, actor=admin))),
+                value=str(len(list_learning_resources_admin(get_db_target(settings), actor=admin))),
                 note="Linked into User Roadmaps",
                 tone="cyan",
             ),
@@ -126,8 +128,8 @@ def render_admin_taxonomy_page() -> None:
         ]
     )
 
-    all_occs = list_active_occupations(settings.db_path)
-    all_skills = list_active_skills(settings.db_path, limit=1500)
+    all_occs = list_active_occupations(get_db_target(settings))
+    all_skills = list_active_skills(get_db_target(settings), limit=1500)
 
     with t_roles:
         if all_occs:
@@ -161,7 +163,7 @@ def render_admin_taxonomy_page() -> None:
             if add_sub:
                 try:
                     add_reference_occupation(
-                        settings.db_path,
+                        get_db_target(settings),
                         actor=admin,
                         title=n_title,
                         category_name=n_cat,
@@ -203,7 +205,7 @@ def render_admin_taxonomy_page() -> None:
                 if e_sub:
                     try:
                         update_reference_occupation(
-                            settings.db_path,
+                            get_db_target(settings),
                             actor=admin,
                             occupation_id=sel_oid,
                             title=e_title,
@@ -233,7 +235,7 @@ def render_admin_taxonomy_page() -> None:
             if sk_sub:
                 try:
                     add_or_update_reference_skill(
-                        settings.db_path,
+                        get_db_target(settings),
                         actor=admin,
                         preferred_label=s_lbl,
                         skill_type=s_type,  # type: ignore[arg-type]
@@ -276,7 +278,7 @@ def render_admin_taxonomy_page() -> None:
                 with cb1:
                     if st.button("Link / Update Skill", type="primary", use_container_width=True):
                         upsert_occupation_skill_link(
-                            settings.db_path,
+                            get_db_target(settings),
                             actor=admin,
                             occupation_id=m_oid,
                             skill_id=m_sid,
@@ -288,7 +290,7 @@ def render_admin_taxonomy_page() -> None:
                 with cb2:
                     if st.button("Remove Skill Mapping", use_container_width=True):
                         remove_occupation_skill_link(
-                            settings.db_path,
+                            get_db_target(settings),
                             actor=admin,
                             occupation_id=m_oid,
                             skill_id=m_sid,
@@ -296,7 +298,7 @@ def render_admin_taxonomy_page() -> None:
                         _invalidate_taxonomy_caches()
                         set_flash_message("Removed skill link from role.")
                         st.rerun()
-                det = get_occupation_detail(settings.db_path, m_oid)
+                det = get_occupation_detail(get_db_target(settings), m_oid)
                 if det:
                     st.caption(
                         f"Current mappings for {det['title']}: "
@@ -323,7 +325,7 @@ def render_admin_taxonomy_page() -> None:
         )
 
     with t_res:
-        resources = list_learning_resources_admin(settings.db_path, actor=admin)
+        resources = list_learning_resources_admin(get_db_target(settings), actor=admin)
         if resources:
             st.dataframe(pd.DataFrame(resources), use_container_width=True, hide_index=True)
         with st.form("cl_adm_res_form", clear_on_submit=True):
@@ -334,7 +336,7 @@ def render_admin_taxonomy_page() -> None:
             if st.form_submit_button("Save Verified Resource", type="primary"):
                 try:
                     upsert_learning_resource_admin(
-                        settings.db_path,
+                        get_db_target(settings),
                         actor=admin,
                         skill_keyword=rk,
                         resource_label=rl,
@@ -357,7 +359,7 @@ def render_admin_taxonomy_page() -> None:
                 key="cl_adm_del_res_sel",
             )
             if st.button("Delete Selected Resource", key="cl_adm_del_res_btn"):
-                delete_learning_resource_admin(settings.db_path, actor=admin, resource_id=del_r)
+                delete_learning_resource_admin(get_db_target(settings), actor=admin, resource_id=del_r)
                 set_flash_message("Removed learning resource entry.")
                 st.rerun()
 
@@ -365,7 +367,7 @@ def render_admin_taxonomy_page() -> None:
         c_exp, c_dup = st.columns(2, gap="large")
         with c_exp:
             st.subheader("Export Reference CSV")
-            csv_data = export_reference_taxonomy_csv(settings.db_path, actor=admin)
+            csv_data = export_reference_taxonomy_csv(get_db_target(settings), actor=admin)
             st.download_button(
                 "Download Reference Roles CSV",
                 data=csv_data.encode("utf-8"),
@@ -381,7 +383,7 @@ def render_admin_taxonomy_page() -> None:
             if up_csv is not None and st.button("Validate & Import CSV", type="primary"):
                 try:
                     rep = import_reference_occupations_csv(
-                        settings.db_path, actor=admin, csv_bytes=up_csv.getvalue()
+                        get_db_target(settings), actor=admin, csv_bytes=up_csv.getvalue()
                     )
                 except ValueError as exc:
                     st.error(str(exc))
@@ -395,11 +397,12 @@ def render_admin_taxonomy_page() -> None:
                         st.warning(rj)
         with c_dup:
             st.subheader("Duplicate & Quality Check")
-            q_rep = detect_taxonomy_duplicates_admin(settings.db_path, actor=admin)
+            q_rep = detect_taxonomy_duplicates_admin(get_db_target(settings), actor=admin)
             st.json(q_rep)
             st.subheader("Recent Dataset Change Log")
             ds_events = [
-                e for e in list_audit_events(settings.db_path, limit=40)
+                e
+                for e in list_audit_events(get_db_target(settings), actor=admin, limit=40)
                 if str(e["action"]).startswith("dataset")
             ]
             if ds_events:
@@ -412,7 +415,7 @@ def render_admin_security_page() -> None:
     """Render Module 11 Security Configuration, Admin 2FA, Audit Logs & Auth Events."""
     settings = get_runtime_settings()
     admin = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("admin",),
         resource="ui:admin_security",
     )
@@ -437,7 +440,7 @@ def render_admin_security_page() -> None:
     )
 
     with t_cfg:
-        cfg = get_system_settings_map(settings.db_path)
+        cfg = get_system_settings_map(get_db_target(settings))
         with st.form("cl_adm_sys_cfg_form"):
             st.subheader("Portal & Registration Policies")
             man_app = st.checkbox(
@@ -458,19 +461,19 @@ def render_admin_security_page() -> None:
             )
             if st.form_submit_button("Save Security Policies", type="primary"):
                 update_system_setting(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=admin,
                     setting_key="require_manual_user_approval",
                     setting_value="1" if man_app else "0",
                 )
                 update_system_setting(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=admin,
                     setting_key="session_timeout_minutes",
                     setting_value=str(int(sess_mins)),
                 )
                 update_system_setting(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=admin,
                     setting_key="active_user_window_days",
                     setting_value=str(int(win_days)),
@@ -487,7 +490,7 @@ def render_admin_security_page() -> None:
                 if st.form_submit_button("Disable MFA"):
                     try:
                         disable_admin_mfa(
-                            settings.db_path, actor=admin, current_password=cur_pw
+                            get_db_target(settings), actor=admin, current_password=cur_pw
                         )
                     except AuthenticationError as exc:
                         st.error(str(exc))
@@ -507,7 +510,7 @@ def render_admin_security_page() -> None:
                     if st.form_submit_button("Verify & Enable MFA", type="primary"):
                         try:
                             enable_admin_mfa(
-                                settings.db_path,
+                                get_db_target(settings),
                                 actor=admin,
                                 secret=pending_sec,
                                 verification_code=code_in,
@@ -530,7 +533,8 @@ def render_admin_security_page() -> None:
         with c2:
             lim = int(st.selectbox("Limit", options=[50, 100, 250], index=0, key="cl_sec_aud_lim"))
         events = list_audit_events(
-            settings.db_path,
+            get_db_target(settings),
+            actor=admin,
             limit=lim,
             status_filter=None if st_opt == "All" else st_opt,  # type: ignore[arg-type]
         )
@@ -554,7 +558,7 @@ def render_admin_security_page() -> None:
                 key="cl_sec_auth_st",
             )
         auth_rows = list_auth_events_admin(
-            settings.db_path,
+            get_db_target(settings),
             actor=admin,
             status_filter=a_st,
             portal_filter=p_opt,

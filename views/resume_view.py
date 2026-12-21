@@ -10,6 +10,7 @@ import streamlit as st
 
 from careerlens.db.repositories import (
     delete_user_resume,
+    download_user_resume,
     get_resume_extraction,
     get_resume_text,
     get_user_career_profile,
@@ -44,7 +45,9 @@ from careerlens.ui.components import (
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
     consume_flash_message,
+    db_target_cache_key,
     get_career_matcher_cached,
+    get_db_target,
     get_runtime_settings,
     get_skill_vocabulary_cached,
     require_page_access,
@@ -475,7 +478,7 @@ def _render_overview_tab(
         )
         if st.button("Save Stage Setting", key="cl_res_save_stage_btn"):
             upsert_user_career_profile(
-                settings.db_path,
+                get_db_target(settings),
                 actor=user,
                 target_user_id=user.id,
                 target_category_name=career_profile.get("target_category_name"),
@@ -663,14 +666,14 @@ def _render_skills_tab(
                 )
 
         update_resume_extracted_skills(
-            settings.db_path,
+            get_db_target(settings),
             actor=user,
             resume_id=resume_id,
             confirmed_skills=updated_payload,
         )
-        matcher = get_career_matcher_cached(str(settings.db_path), "active")
+        matcher = get_career_matcher_cached(db_target_cache_key(settings), "active")
         recalculate_recommendations_for_resume(
-            settings.db_path,
+            get_db_target(settings),
             actor=user,
             resume_id=resume_id,
             matcher=matcher,
@@ -783,7 +786,7 @@ def _render_improve_tab(
                 snippet=snippet_in,
                 target_role=target_role_name,
                 skills=skill_list,
-                db_path=settings.db_path,
+                db_path=get_db_target(settings),
             )
             st.session_state[res_key] = {
                 "provider": reply.provider_label,
@@ -908,7 +911,7 @@ def _render_career_matches_tab(
                 use_container_width=True,
             ):
                 upsert_user_career_profile(
-                    settings.db_path,
+                    get_db_target(settings),
                     actor=user,
                     target_user_id=user.id,
                     target_category_name=cat,
@@ -986,11 +989,11 @@ def _on_resume_history_change() -> None:
 def render_resume_page() -> None:
     """Render the simplified, student-friendly Resume & Skills Intelligence workspace."""
     settings = get_runtime_settings()
-    user = require_page_access(settings.db_path, resource="resume_view")
+    user = require_page_access(get_db_target(settings), resource="resume_view")
     if user is None:
         return
-    resumes = list_user_resumes(settings.db_path, actor=user, target_user_id=user.id)
-    vocabulary = get_skill_vocabulary_cached(str(settings.db_path), "active")
+    resumes = list_user_resumes(get_db_target(settings), actor=user, target_user_id=user.id)
+    vocabulary = get_skill_vocabulary_cached(db_target_cache_key(settings), "active")
 
     selected_id = st.session_state.get(SESSION_SELECTED_RESUME_ID)
     valid_ids = [int(r["id"]) for r in resumes]
@@ -1005,13 +1008,13 @@ def render_resume_page() -> None:
     )
     recs_preview = (
         list_user_recommendations(
-            settings.db_path, actor=user, resume_id=selected_id
+            get_db_target(settings), actor=user, resume_id=selected_id
         )
         if selected_id is not None
         else []
     )
     ext_preview = (
-        get_resume_extraction(settings.db_path, actor=user, resume_id=selected_id)
+        get_resume_extraction(get_db_target(settings), actor=user, resume_id=selected_id)
         if selected_ok and selected_id is not None
         else None
     )
@@ -1117,9 +1120,9 @@ def render_resume_page() -> None:
                 else:
                     try:
                         with wifi_loading_overlay():
-                            matcher = get_career_matcher_cached(str(settings.db_path), "active")
+                            matcher = get_career_matcher_cached(db_target_cache_key(settings), "active")
                             result = process_and_store_resume(
-                                settings.db_path,
+                                get_db_target(settings),
                                 settings.uploads_dir,
                                 actor=user,
                                 filename=uploaded_file.name,
@@ -1152,7 +1155,7 @@ def render_resume_page() -> None:
                     )
                     for r in resumes
                 }
-                h_col, d_col = st.columns([3.5, 1.0])
+                h_col, dl_col, d_col = st.columns([3.0, 1.1, 1.0])
                 with h_col:
                     chosen_id = st.selectbox(
                         "Active Resume",
@@ -1162,20 +1165,57 @@ def render_resume_page() -> None:
                         key="cl_resume_history_select",
                         on_change=_on_resume_history_change,
                     )
+                with dl_col:
+                    st.write("")
+                    if st.button(
+                        "Prepare Download",
+                        key="cl_prepare_resume_dl_btn",
+                        use_container_width=True,
+                    ):
+                        try:
+                            dl_payload = download_user_resume(
+                                get_db_target(settings),
+                                actor=user,
+                                resume_id=int(chosen_id),
+                                uploads_dir=settings.uploads_dir,
+                            )
+                            st.session_state["cl_resume_dl_cache"] = {
+                                "owner_id": int(user.id),
+                                "resume_id": int(chosen_id),
+                                **dl_payload,
+                            }
+                        except Exception as exc:
+                            st.session_state.pop("cl_resume_dl_cache", None)
+                            st.error(f"Download unavailable: {exc}")
                 with d_col:
                     st.write("")
                     if st.button(
                         "Delete Resume", key="cl_delete_resume_btn", use_container_width=True
                     ):
                         delete_user_resume(
-                            settings.db_path,
+                            get_db_target(settings),
                             actor=user,
                             resume_id=int(chosen_id),
                             uploads_dir=settings.uploads_dir,
                         )
                         st.session_state.pop(SESSION_SELECTED_RESUME_ID, None)
+                        st.session_state.pop("cl_resume_dl_cache", None)
                         set_flash_message("Deleted resume record and uploaded file.")
                         st.rerun()
+
+                cached_dl = st.session_state.get("cl_resume_dl_cache")
+                if (
+                    isinstance(cached_dl, dict)
+                    and cached_dl.get("owner_id") == int(user.id)
+                    and cached_dl.get("resume_id") == int(chosen_id)
+                ):
+                    st.download_button(
+                        f"Download {cached_dl['filename']}",
+                        data=cached_dl["content"],
+                        file_name=str(cached_dl["filename"]),
+                        mime=str(cached_dl["mime_type"]),
+                        key=f"cl_resume_dl_file_{chosen_id}",
+                    )
 
     if selected_meta is None:
         _render_file_strip_and_history()
@@ -1194,10 +1234,10 @@ def render_resume_page() -> None:
         return
 
     resume_text = (
-        get_resume_text(settings.db_path, actor=user, resume_id=int(selected_meta["id"])) or ""
+        get_resume_text(get_db_target(settings), actor=user, resume_id=int(selected_meta["id"])) or ""
     )
     ext = ext_preview or get_resume_extraction(
-        settings.db_path, actor=user, resume_id=int(selected_meta["id"])
+        get_db_target(settings), actor=user, resume_id=int(selected_meta["id"])
     )
     if ext is None:
         _render_file_strip_and_history()
@@ -1205,7 +1245,7 @@ def render_resume_page() -> None:
         return
 
     ext_model = _rebuild_extraction_model(ext, resume_text=resume_text)
-    career_profile = get_user_career_profile(settings.db_path, actor=user, target_user_id=user.id)
+    career_profile = get_user_career_profile(get_db_target(settings), actor=user, target_user_id=user.id)
     top_rec = recs_preview[0] if recs_preview else None
     report = analyze_resume_improvements(
         resume_text=resume_text,

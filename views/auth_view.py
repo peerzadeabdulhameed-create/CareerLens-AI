@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -9,8 +10,13 @@ from typing import Any
 import streamlit as st
 import streamlit.components.v1 as components
 
-from careerlens.constants import MIN_PASSWORD_LENGTH
+from careerlens.config import AppSettings, load_settings
+from careerlens.constants import (
+    MIN_PASSWORD_LENGTH,
+    PASSWORD_RESET_OTP_RESEND_COOLDOWN_SECONDS,
+)
 from careerlens.db.admin_ops import get_system_settings_map
+from careerlens.db.connection import DbTarget
 from careerlens.security.auth import (
     AccountLockedError,
     AccountRejectedError,
@@ -20,20 +26,26 @@ from careerlens.security.auth import (
     AuthorizationError,
     AuthValidationError,
     DuplicateUserError,
+    EmailDeliveryError,
     InvalidMfaCodeError,
     MfaRequiredError,
     PendingApprovalError,
     PortalMismatchError,
     authenticate_user,
     change_password,
+    complete_otp_password_reset,
     count_registered_users,
     redeem_password_reset_token,
     register_user,
+    request_password_reset_otp,
+    verify_password_reset_otp,
 )
+from careerlens.security.email_provider import EmailDeliveryProvider
 from careerlens.ui.components import esc, render_hero
 from careerlens.ui.runtime import (
     consume_flash_message,
     get_current_user,
+    get_db_target,
     get_runtime_settings,
     require_page_access,
     set_flash_message,
@@ -44,6 +56,31 @@ _AUTH_MODE_KEY = "cl_auth_view_mode"
 _AUTH_STATUS_KEY = "cl_auth_status"
 _MFA_CHALLENGE_KEY = "cl_mfa_challenge_id"
 _LAST_NONCE_KEY = "_cl_auth_last_nonce"
+_OTP_STEP_KEY = "cl_otp_reset_step"
+_OTP_EMAIL_KEY = "cl_otp_reset_email"
+_OTP_PROOF_KEY = "cl_otp_reset_proof"
+_OTP_SENT_AT_KEY = "cl_otp_reset_sent_at"
+_OTP_MODE_KEY = "cl_otp_reset_mode"
+
+
+def _clear_otp_recovery_state(state: Any) -> None:
+    """Clear all transient email-OTP password recovery keys from session state."""
+    for key in (
+        _OTP_STEP_KEY,
+        _OTP_EMAIL_KEY,
+        _OTP_PROOF_KEY,
+        _OTP_SENT_AT_KEY,
+        _OTP_MODE_KEY,
+    ):
+        state.pop(key, None)
+
+
+def _remaining_resend_cooldown(state: Any) -> int:
+    raw_ts = state.get(_OTP_SENT_AT_KEY)
+    if not isinstance(raw_ts, (int, float)):
+        return 0
+    elapsed = int(max(0.0, time.time() - float(raw_ts)))
+    return max(0, PASSWORD_RESET_OTP_RESEND_COOLDOWN_SECONDS - elapsed)
 
 _COMPONENT_DIR = (
     Path(__file__).resolve().parents[1] / "src" / "careerlens" / "ui" / "auth_component"
@@ -68,13 +105,18 @@ class AuthDispatchResult:
 
 
 def dispatch_auth_submission(
-    db_path: Path,
+    db_path: DbTarget,
     payload: dict[str, Any],
     *,
     session: Any | None = None,
+    settings: AppSettings | None = None,
+    email_provider: EmailDeliveryProvider | None = None,
 ) -> AuthDispatchResult:
-    """Validate and process one interactive auth payload securely via SQLite backend."""
+    """Validate and process one interactive auth payload securely across SQLite or Postgres."""
     state = st.session_state if session is None else session
+    resolved_settings = settings or (
+        db_path if isinstance(db_path, AppSettings) else load_settings()
+    )
     action = str(payload.get("action") or "").strip().lower()
 
     if action == "mode":
@@ -85,6 +127,8 @@ def dispatch_auth_submission(
         state.pop(_AUTH_STATUS_KEY, None)
         if next_mode != "login":
             state.pop(_MFA_CHALLENGE_KEY, None)
+        if next_mode != "recover":
+            _clear_otp_recovery_state(state)
         return AuthDispatchResult(mode=next_mode, should_rerun=False)
 
     if action == "login":
@@ -145,11 +189,17 @@ def dispatch_auth_submission(
                 and "Invalid credentials." in msg
                 and count_registered_users(db_path) == 0
             ):
-                msg = (
-                    "Invalid credentials. No user accounts exist in this deployment's "
-                    "database yet (ephemeral Cloud storage resets after updates or restarts)—"
-                    "create an account to continue, or restore a verified backup."
-                )
+                if resolved_settings.has_postgres_config:
+                    msg = (
+                        "Invalid credentials. No user accounts exist in this deployment's "
+                        "PostgreSQL database yet—create an account to continue."
+                    )
+                else:
+                    msg = (
+                        "Invalid credentials. No user accounts exist in this deployment's "
+                        "database yet (ephemeral Cloud storage resets after updates or restarts)—"
+                        "create an account to continue, or restore a verified backup."
+                    )
             res = AuthDispatchResult(
                 mode="login",
                 status_kind="error",
@@ -258,12 +308,201 @@ def dispatch_auth_submission(
             should_rerun=True,
         )
 
+    if action in {
+        "recover",
+        "recover_request_otp",
+        "recover_verify_otp",
+        "recover_complete_otp",
+        "recover_change_email",
+        "recover_mode",
+    }:
+        sys_cfg = get_system_settings_map(db_path)
+        if sys_cfg.get("password_recovery_enabled", "1") == "0":
+            state[_AUTH_MODE_KEY] = "recover"
+            res = AuthDispatchResult(
+                mode="recover",
+                status_kind="error",
+                status_message="Password recovery is currently disabled by an administrator.",
+                should_rerun=True,
+            )
+            state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+            return res
+
+    if action == "recover_mode":
+        req_mode = str(payload.get("recover_mode") or "otp").strip().lower()
+        state[_AUTH_MODE_KEY] = "recover"
+        state[_OTP_MODE_KEY] = "token" if req_mode == "token" else "otp"
+        state.pop(_AUTH_STATUS_KEY, None)
+        return AuthDispatchResult(mode="recover", should_rerun=False)
+
+    if action == "recover_change_email":
+        state[_AUTH_MODE_KEY] = "recover"
+        state[_OTP_MODE_KEY] = "otp"
+        state[_OTP_STEP_KEY] = "email"
+        state.pop(_OTP_PROOF_KEY, None)
+        state.pop(_AUTH_STATUS_KEY, None)
+        return AuthDispatchResult(mode="recover", should_rerun=True)
+
+    if action == "recover_request_otp":
+        email = str(payload.get("email") or state.get(_OTP_EMAIL_KEY) or "").strip()
+        is_resend = bool(payload.get("is_resend"))
+        state[_AUTH_MODE_KEY] = "recover"
+        state[_OTP_MODE_KEY] = "otp"
+        try:
+            outcome = request_password_reset_otp(
+                db_path,
+                email=email,
+                settings=resolved_settings,
+                email_provider=email_provider,
+            )
+        except (AuthValidationError, EmailDeliveryError) as exc:
+            if not is_resend:
+                state[_OTP_STEP_KEY] = "email"
+            res = AuthDispatchResult(
+                mode="recover",
+                status_kind="error",
+                status_message=str(exc),
+                should_rerun=True,
+            )
+            state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+            return res
+
+        state[_OTP_EMAIL_KEY] = email.strip().lower()
+        state[_OTP_STEP_KEY] = "verify"
+        state.pop(_OTP_PROOF_KEY, None)
+        state[_OTP_SENT_AT_KEY] = time.time()
+        res = AuthDispatchResult(
+            mode="recover",
+            status_kind="info",
+            status_message=outcome.neutral_message,
+            should_rerun=True,
+        )
+        state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+        return res
+
+    if action == "recover_verify_otp":
+        email = str(state.get(_OTP_EMAIL_KEY) or payload.get("email") or "").strip().lower()
+        otp_code = str(payload.get("otp_code") or "").strip()
+        state[_AUTH_MODE_KEY] = "recover"
+        state[_OTP_MODE_KEY] = "otp"
+        if not email:
+            state[_OTP_STEP_KEY] = "email"
+            res = AuthDispatchResult(
+                mode="recover",
+                status_kind="error",
+                status_message="Enter your registered email address first.",
+                should_rerun=True,
+            )
+            state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+            return res
+        try:
+            reset_proof = verify_password_reset_otp(
+                db_path,
+                email=email,
+                otp_code=otp_code,
+                settings=resolved_settings,
+            )
+        except AuthenticationError as exc:
+            state[_OTP_STEP_KEY] = "verify"
+            res = AuthDispatchResult(
+                mode="recover",
+                status_kind="error",
+                status_message=str(exc),
+                should_rerun=True,
+            )
+            state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+            return res
+
+        state[_OTP_PROOF_KEY] = reset_proof
+        state[_OTP_STEP_KEY] = "reset"
+        res = AuthDispatchResult(
+            mode="recover",
+            status_kind="success",
+            status_message="Verification code confirmed. Enter your new password.",
+            should_rerun=True,
+        )
+        state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+        return res
+
+    if action == "recover_complete_otp":
+        email = str(state.get(_OTP_EMAIL_KEY) or "").strip().lower()
+        reset_proof = str(state.get(_OTP_PROOF_KEY) or "").strip()
+        new_pw = str(payload.get("new_password") or "")
+        confirm_pw = str(payload.get("confirm_password") or "")
+        state[_AUTH_MODE_KEY] = "recover"
+        state[_OTP_MODE_KEY] = "otp"
+
+        if not email or not reset_proof:
+            _clear_otp_recovery_state(state)
+            state[_OTP_STEP_KEY] = "email"
+            res = AuthDispatchResult(
+                mode="recover",
+                status_kind="error",
+                status_message="Your password reset verification expired. Please request a new code.",
+                should_rerun=True,
+            )
+            state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+            return res
+
+        if new_pw != confirm_pw:
+            state[_OTP_STEP_KEY] = "reset"
+            res = AuthDispatchResult(
+                mode="recover",
+                status_kind="error",
+                status_message="New password and confirmation do not match.",
+                should_rerun=True,
+            )
+            state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+            return res
+
+        try:
+            complete_otp_password_reset(
+                db_path,
+                email=email,
+                reset_proof=reset_proof,
+                new_password=new_pw,
+                settings=resolved_settings,
+            )
+        except AuthValidationError as exc:
+            state[_OTP_STEP_KEY] = "reset"
+            res = AuthDispatchResult(
+                mode="recover",
+                status_kind="error",
+                status_message=str(exc),
+                should_rerun=True,
+            )
+            state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+            return res
+        except AuthenticationError as exc:
+            _clear_otp_recovery_state(state)
+            state[_OTP_STEP_KEY] = "email"
+            res = AuthDispatchResult(
+                mode="recover",
+                status_kind="error",
+                status_message=str(exc),
+                should_rerun=True,
+            )
+            state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+            return res
+
+        _clear_otp_recovery_state(state)
+        state[_AUTH_MODE_KEY] = "login"
+        res = AuthDispatchResult(
+            mode="login",
+            status_kind="success",
+            status_message="Password reset cleanly. Sign in with your new password.",
+            should_rerun=True,
+        )
+        state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+        return res
+
     if action == "recover":
         identifier = str(payload.get("identifier") or "").strip()
         token = str(payload.get("token") or "").strip()
         new_pw = str(payload.get("new_password") or "")
         confirm_pw = str(payload.get("confirm_password") or "")
         state[_AUTH_MODE_KEY] = "recover"
+        state[_OTP_MODE_KEY] = "token"
 
         if new_pw != confirm_pw:
             res = AuthDispatchResult(
@@ -291,6 +530,7 @@ def dispatch_auth_submission(
             state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
             return res
 
+        _clear_otp_recovery_state(state)
         state[_AUTH_MODE_KEY] = "login"
         res = AuthDispatchResult(
             mode="login",
@@ -307,8 +547,9 @@ def dispatch_auth_submission(
 def render_auth_page() -> None:
     """Render full-viewport unified split-screen CareerLens AI authentication experience."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
 
-    existing_user = get_current_user(settings.db_path)
+    existing_user = get_current_user(db_target)
     if existing_user is not None:
         st.success(f"Signed in as {existing_user.full_name} (@{existing_user.username}).")
         return
@@ -331,13 +572,25 @@ def render_auth_page() -> None:
     else:
         status_kind, status_message = "", ""
 
-    sys_cfg = get_system_settings_map(settings.db_path)
+    sys_cfg = get_system_settings_map(db_target)
+    recover_step = str(st.session_state.get(_OTP_STEP_KEY) or "email")
+    if recover_step not in {"email", "verify", "reset"}:
+        recover_step = "email"
+    recover_mode = str(st.session_state.get(_OTP_MODE_KEY) or "otp")
+    if recover_mode not in {"otp", "token"}:
+        recover_mode = "otp"
+
     payload = _careerlens_auth_component(
         mode=mode,
         status_kind=status_kind,
         status_message=status_message,
         mfa_required=bool(st.session_state.get(_MFA_CHALLENGE_KEY)),
         manual_approval=sys_cfg.get("require_manual_user_approval") == "1",
+        recovery_enabled=sys_cfg.get("password_recovery_enabled", "1") != "0",
+        recover_mode=recover_mode,
+        recover_step=recover_step,
+        recover_email=str(st.session_state.get(_OTP_EMAIL_KEY) or ""),
+        recover_cooldown_seconds=_remaining_resend_cooldown(st.session_state),
         response_nonce=str(st.session_state.get(_LAST_NONCE_KEY) or ""),
         key="cl_auth_component",
         default=None,
@@ -347,7 +600,7 @@ def render_auth_page() -> None:
         nonce = str(payload.get("nonce") or "")
         if nonce and nonce != st.session_state.get(_LAST_NONCE_KEY):
             st.session_state[_LAST_NONCE_KEY] = nonce
-            outcome = dispatch_auth_submission(settings.db_path, payload)
+            outcome = dispatch_auth_submission(db_target, payload, settings=settings)
             if outcome.should_rerun:
                 st.rerun()
 
@@ -355,8 +608,9 @@ def render_auth_page() -> None:
 def render_account_page(*, show_hero: bool = True) -> None:
     """Render authenticated Account Profile, Approval Status & Password Change view."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     user = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("user", "admin"),
         resource="ui:account",
     )
@@ -413,7 +667,7 @@ def render_account_page(*, show_hero: bool = True) -> None:
         else:
             try:
                 change_password(
-                    settings.db_path,
+                    db_target,
                     user_id=user.id,
                     current_password=current_pw,
                     new_password=new_pw,

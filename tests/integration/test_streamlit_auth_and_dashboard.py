@@ -436,3 +436,74 @@ def test_auth_restart_persistence_normalization_and_empty_db_handling(
     )
     loaded = load_settings(project_root=tmp_path, secrets_file=sec_file, environ={})
     assert loaded.db_path == custom_db.resolve()
+
+
+def test_auth_postgres_empty_db_and_count_error_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Postgres empty-DB login prompt distinguishes Postgres from SQLite and avoids false 0s."""
+    from contextlib import contextmanager
+
+    from careerlens.config import load_settings
+    from careerlens.security import auth as auth_mod
+    from views import auth_view
+
+    pg_settings = load_settings(
+        project_root=tmp_path,
+        environ={
+            "CAREERLENS_ENV": "testing",
+            "CAREERLENS_DB_BACKEND": "postgres",
+            "CAREERLENS_DB_URL": "postgresql://careerlens_app_user:pw@localhost:5432/postgres",
+        },
+    )
+
+    monkeypatch.setattr(
+        auth_view,
+        "authenticate_user",
+        lambda *_a, **_kw: (_ for _ in ()).throw(auth_mod.AuthenticationError("Invalid credentials.")),
+    )
+
+    # Case 1: Postgres reports 0 users -> displays PostgreSQL-specific empty-DB guidance
+    class _ZeroUsersCursor:
+        def fetchone(self) -> dict[str, int]:
+            return {"user_count": 0}
+
+    class _ZeroUsersConn:
+        def execute(self, _sql: str, _params: tuple[Any, ...] = ()) -> _ZeroUsersCursor:
+            return _ZeroUsersCursor()
+
+    @contextmanager
+    def _ok_tx(*_a: Any, **_kw: Any):
+        yield _ZeroUsersConn()
+
+    monkeypatch.setattr(auth_mod, "transaction", _ok_tx)
+    assert auth_mod.count_registered_users(pg_settings) == 0
+
+    res_empty = auth_view.dispatch_auth_submission(
+        pg_settings,
+        {"action": "login", "identifier": "missing.user", "password": "SomePass2026"},
+        session={},
+        settings=pg_settings,
+    )
+    assert res_empty.authenticated is False
+    assert "PostgreSQL database yet" in res_empty.status_message
+    assert "ephemeral Cloud storage" not in res_empty.status_message
+
+    # Case 2: Postgres count lookup fails -> returns -1 and avoids false empty-DB claim
+    @contextmanager
+    def _failing_tx(*_a: Any, **_kw: Any):
+        raise RuntimeError("transient connection error")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(auth_mod, "transaction", _failing_tx)
+    assert auth_mod.count_registered_users(pg_settings) == -1
+
+    res_err = auth_view.dispatch_auth_submission(
+        pg_settings,
+        {"action": "login", "identifier": "existing.user", "password": "SomePass2026"},
+        session={},
+        settings=pg_settings,
+    )
+    assert res_err.authenticated is False
+    assert res_err.status_message == "Invalid credentials."

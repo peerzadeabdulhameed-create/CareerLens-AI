@@ -5,8 +5,8 @@ from __future__ import annotations
 import base64
 import html
 import json
+import logging
 import re
-import sqlite3
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -15,7 +15,13 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict
 
-from careerlens.db.connection import get_connection
+from careerlens.db.connection import (
+    DbTarget,
+    database_exists,
+    is_operational_error,
+    is_postgres_connection,
+    transaction,
+)
 from careerlens.providers.base import ProviderName
 
 EmployerCategory = Literal[
@@ -1087,8 +1093,8 @@ def _load_dynamic_logo_cache() -> dict[str, str]:
                 if isinstance(k, str) and isinstance(v, str) and is_valid_employer_logo_url(v):
                     _DYNAMIC_LOGO_CACHE[k.casefold()] = v
         _DYNAMIC_LOGO_CACHE_MTIME = mtime
-    except Exception:
-        pass
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        logging.getLogger(__name__).debug("Ignoring unreadable employer logo cache: %s", exc)
     return _DYNAMIC_LOGO_CACHE
 
 
@@ -1273,16 +1279,28 @@ def _match_live_stats_for_employer(
     return None
 
 
-def build_employer_directory_rows(db_path: Path) -> list[dict[str, Any]]:
-    """Combine verified employers + dynamically discovered SQLite companies cleanly."""
+def build_employer_directory_rows(db_path: DbTarget) -> list[dict[str, Any]]:
+    """Combine verified employers + dynamically discovered database companies cleanly."""
     now_iso = datetime.now(UTC).isoformat(timespec="seconds")
     live_counts: dict[str, dict[str, Any]] = {}
 
-    if db_path.is_file():
-        conn = get_connection(db_path, read_only=True)
+    if database_exists(db_path):
         try:
-            rows = conn.execute(
+            with transaction(db_path, read_only=True) as conn:
+                if is_postgres_connection(conn):
+                    query = """
+                SELECT
+                    MIN(company_name) AS company_name,
+                    COUNT(*) AS active_vacancies,
+                    MAX(fetched_at) AS last_verified_at,
+                    STRING_AGG(DISTINCT COALESCE(city, location_raw), ',') AS cities_csv,
+                    STRING_AGG(DISTINCT provider_name, ',') AS providers_csv
+                FROM job_vacancies
+                WHERE is_active = TRUE AND expires_at > ?
+                GROUP BY LOWER(company_name);
                 """
+                else:
+                    query = """
                 SELECT
                     company_name,
                     COUNT(*) AS active_vacancies,
@@ -1290,32 +1308,36 @@ def build_employer_directory_rows(db_path: Path) -> list[dict[str, Any]]:
                     GROUP_CONCAT(DISTINCT COALESCE(city, location_raw)) AS cities_csv,
                     GROUP_CONCAT(DISTINCT provider_name) AS providers_csv
                 FROM job_vacancies
-                WHERE is_active = 1 AND expires_at > ?
+                WHERE is_active = TRUE AND expires_at > ?
                 GROUP BY LOWER(company_name);
-                """,
-                (now_iso,),
-            ).fetchall()
-            for row in rows:
-                cname = str(row["company_name"] or "").strip()
-                if not cname:
-                    continue
-                cities = [
-                    c.strip() for c in str(row["cities_csv"] or "").split(",") if c.strip()
-                ]
-                providers = [
-                    p.strip() for p in str(row["providers_csv"] or "").split(",") if p.strip()
-                ]
-                live_counts[cname.casefold()] = {
-                    "company_name": cname,
-                    "active_vacancies": int(row["active_vacancies"]),
-                    "last_verified_at": row["last_verified_at"],
-                    "observed_cities": tuple(dict.fromkeys(cities))[:10],
-                    "observed_providers": tuple(dict.fromkeys(providers)),
-                }
-        except sqlite3.OperationalError:
-            pass
-        finally:
-            conn.close()
+                """
+                rows = conn.execute(query, (now_iso,)).fetchall()
+                for row in rows:
+                    cname = str(row["company_name"] or "").strip()
+                    if not cname:
+                        continue
+                    cities = [
+                        c.strip() for c in str(row["cities_csv"] or "").split(",") if c.strip()
+                    ]
+                    providers = [
+                        p.strip() for p in str(row["providers_csv"] or "").split(",") if p.strip()
+                    ]
+                    raw_last = row["last_verified_at"]
+                    last_str = (
+                        raw_last.isoformat(timespec="seconds")
+                        if isinstance(raw_last, datetime)
+                        else raw_last
+                    )
+                    live_counts[cname.casefold()] = {
+                        "company_name": cname,
+                        "active_vacancies": int(row["active_vacancies"]),
+                        "last_verified_at": last_str,
+                        "observed_cities": tuple(dict.fromkeys(cities))[:10],
+                        "observed_providers": tuple(dict.fromkeys(providers)),
+                    }
+        except Exception as exc:
+            if not is_operational_error(exc):
+                raise
 
     records: list[dict[str, Any]] = []
     matched_live_keys: set[str] = set()

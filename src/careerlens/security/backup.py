@@ -13,7 +13,13 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from careerlens.db.connection import get_connection, transaction
+from careerlens.db.connection import (
+    DbContext,
+    DbTarget,
+    get_connection,
+    is_postgres_target,
+    transaction,
+)
 from careerlens.db.schema import EXPECTED_TABLES, get_table_names
 from careerlens.security.audit import record_audit_event, utc_now_iso
 
@@ -113,14 +119,19 @@ def verify_backup_file(
 
 
 def create_verified_backup(
-    db_path: Path,
+    db_path: DbTarget,
     backups_dir: Path,
     *,
     created_by_user_id: int | None = None,
     actor_username: str = "system",
 ) -> BackupResult:
     """Create an online SQLite snapshot via Connection.backup() and verify it immediately."""
-    source_path = db_path.resolve()
+    if is_postgres_target(db_path):
+        raise BackupVerificationError(
+            "Local SQLite backup snapshots are not applicable when PostgreSQL/Supabase is active; "
+            "use managed Supabase backups or pg_dump."
+        )
+    source_path = (db_path if isinstance(db_path, Path) else db_path.db_path).resolve()
     if not source_path.is_file():
         raise FileNotFoundError(f"Source database not found: {source_path}")
 
@@ -183,16 +194,22 @@ def create_verified_backup(
 
 def restore_database_from_backup(
     backup_path: Path,
-    target_db_path: Path,
+    target_db_path: DbTarget,
     *,
     expected_sha256: str | None = None,
     actor_user_id: int | None = None,
     actor_username: str = "admin",
 ) -> BackupVerificationReport:
     """Validate a backup archive and atomically restore it to target_db_path."""
+    if is_postgres_target(target_db_path):
+        raise BackupVerificationError(
+            "SQLite backup restore is not applicable when PostgreSQL/Supabase is active."
+        )
     report = verify_backup_file(backup_path, expected_sha256=expected_sha256)
 
-    target_resolved = target_db_path.resolve()
+    target_resolved = (
+        target_db_path if isinstance(target_db_path, Path) else target_db_path.db_path
+    ).resolve()
     target_resolved.parent.mkdir(parents=True, exist_ok=True)
 
     src_conn = sqlite3.connect(f"{report.backup_path.as_uri()}?mode=ro", uri=True, timeout=10.0)
@@ -222,11 +239,10 @@ def restore_database_from_backup(
     return report
 
 
-def list_backup_history(db_path: Path, *, limit: int = 50) -> list[dict[str, Any]]:
+def list_backup_history(db_path: DbTarget, *, limit: int = 50) -> list[dict[str, Any]]:
     """Return recorded backup history rows newest-first."""
     safe_limit = max(1, min(int(limit), 500))
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True, context=DbContext(role="admin")) as conn:
         rows = conn.execute(
             """
             SELECT id, backup_filename, backup_path, sha256_hash, size_bytes,
@@ -238,5 +254,3 @@ def list_backup_history(db_path: Path, *, limit: int = 50) -> list[dict[str, Any
             (safe_limit,),
         ).fetchall()
         return [dict(row) for row in rows]
-    finally:
-        conn.close()

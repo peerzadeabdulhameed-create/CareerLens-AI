@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import re
 import sqlite3
 from typing import Any
@@ -12,6 +13,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from careerlens.config import AppSettings
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class CodingTestCase(BaseModel):
@@ -1083,8 +1086,8 @@ def _parse_harness_stdout(stdout: str) -> tuple[dict[str, str], dict[str, str]]:
                     try:
                         out_map[cid] = str(json.loads(payload))
                         continue
-                    except Exception:
-                        pass
+                    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                        _LOGGER.debug("Falling back to raw stdout token for %s: %s", cid, exc)
                 out_map[cid] = payload.strip()
         elif line.startswith("__CL_ERR__"):
             rest = line[len("__CL_ERR__") :]
@@ -1094,7 +1097,7 @@ def _parse_harness_stdout(stdout: str) -> tuple[dict[str, str], dict[str, str]]:
                     try:
                         err_map[cid] = str(json.loads(payload))
                         continue
-                    except Exception:
-                        pass
+                    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                        _LOGGER.debug("Falling back to raw stderr token for %s: %s", cid, exc)
                 err_map[cid] = payload.strip()
     return out_map, err_map

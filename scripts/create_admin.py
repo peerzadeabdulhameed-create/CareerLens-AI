@@ -33,7 +33,8 @@ def main() -> int:
 
     settings = load_settings()
     settings.ensure_runtime_directories()
-    init_database(settings.db_path)
+    db_target = settings if settings.has_postgres_config else settings.db_path
+    init_database(db_target)
 
     username = (args.username or settings.admin_bootstrap_username or "").strip()
     email = (args.email or settings.admin_bootstrap_email or "").strip()
@@ -54,7 +55,7 @@ def main() -> int:
 
     try:
         admin = register_user(
-            settings.db_path,
+            db_target,
             username=username,
             email=email,
             full_name=args.full_name,

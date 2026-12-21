@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from careerlens.db.connection import get_connection
+from careerlens.db.connection import DbTarget, get_table_columns, transaction
 from careerlens.nlp.skill_extractor import ResumeExtractionResult
 
 MODEL_VERSION = "tfidf-skill-hybrid-v1.0"
@@ -87,14 +87,10 @@ class OccupationRecommendation(BaseModel):
     model_version: str = MODEL_VERSION
 
 
-def load_active_occupation_profiles(db_path: Path) -> tuple[OccupationProfile, ...]:
-    """Load all active IT occupations and their essential/optional skills from SQLite."""
-    conn = get_connection(db_path, read_only=True)
-    try:
-        occ_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(occupations);").fetchall()
-        }
+def load_active_occupation_profiles(db_path: DbTarget) -> tuple[OccupationProfile, ...]:
+    """Load all active IT occupations and their essential/optional skills."""
+    with transaction(db_path, read_only=True) as conn:
+        occ_cols = get_table_columns(conn, "occupations")
         domain_expr = (
             "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
         )
@@ -118,9 +114,9 @@ def load_active_occupation_profiles(db_path: Path) -> tuple[OccupationProfile, .
             FROM occupations o
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
             INNER JOIN it_categories c ON c.id = o.category_id
-            WHERE dv.validation_status = 'active' AND o.is_active = 1
+            WHERE dv.validation_status = 'active' AND o.is_active = TRUE
             ORDER BY o.id ASC;
-            """  # noqa: S608 - static PRAGMA-guarded column expressions
+            """  # noqa: S608 - static schema-guarded column expressions
         ).fetchall()
 
         if not occ_rows:
@@ -139,12 +135,10 @@ def load_active_occupation_profiles(db_path: Path) -> tuple[OccupationProfile, .
             INNER JOIN occupations o ON o.id = osm.occupation_id
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
             INNER JOIN skills s ON s.id = osm.skill_id
-            WHERE dv.validation_status = 'active' AND o.is_active = 1
+            WHERE dv.validation_status = 'active' AND o.is_active = TRUE
             ORDER BY osm.occupation_id ASC, osm.relation_type ASC, s.preferred_label ASC;
             """
         ).fetchall()
-    finally:
-        conn.close()
 
     ess_by_occ: dict[int, list[SkillRef]] = {}
     opt_by_occ: dict[int, list[SkillRef]] = {}

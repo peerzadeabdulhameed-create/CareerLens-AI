@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from careerlens.db.connection import get_connection, transaction
+from careerlens.db.connection import (
+    DbConnection,
+    DbContext,
+    DbTarget,
+    is_db_connection,
+    transaction,
+)
 from careerlens.security.logging_utils import REDACTED, redact_sensitive_text
+
+if TYPE_CHECKING:
+    from careerlens.security.auth import AuthenticatedUser
 
 AuditStatus = Literal["success", "failure", "denied"]
 
@@ -19,13 +26,38 @@ _SENSITIVE_DETAIL_KEYS: frozenset[str] = frozenset(
         "app_key",
         "api_key",
         "apikey",
+        "x_api_key",
         "password",
         "passwd",
+        "db_password",
+        "smtp_password",
         "secret",
+        "mfa_secret",
         "token",
         "access_token",
+        "refresh_token",
+        "token_hash",
         "password_hash",
         "authorization",
+        "cookie",
+        "set_cookie",
+        "otp",
+        "otp_code",
+        "otp_pepper",
+        "pepper",
+        "careerlens_otp_pepper",
+        "reset_proof",
+        "reset_proof_hash",
+        "target_email_hash",
+        "resend_api_key",
+        "service_role_key",
+        "supabase_service_role_key",
+        "db_url",
+        "db_owner_url",
+        "owner_url",
+        "database_url",
+        "careerlens_db_url",
+        "careerlens_db_owner_url",
     }
 )
 
@@ -53,7 +85,7 @@ def _sanitize_detail_value(value: Any) -> Any:
 
 
 def _insert_audit_row(
-    conn: sqlite3.Connection,
+    conn: DbConnection,
     *,
     user_id: int | None,
     actor_username: str,
@@ -73,12 +105,13 @@ def _insert_audit_row(
         if exists is None:
             safe_user_id = None
 
-    cursor = conn.execute(
+    row = conn.execute(
         """
         INSERT INTO audit_logs (
             user_id, actor_username, action, resource_type,
             resource_id, status, details_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING id;
         """,
         (
             safe_user_id,
@@ -90,12 +123,12 @@ def _insert_audit_row(
             serialized,
             utc_now_iso(),
         ),
-    )
-    return int(cursor.lastrowid or 0)
+    ).fetchone()
+    return int(row["id"] or 0) if row is not None else 0
 
 
 def record_audit_event(
-    target: sqlite3.Connection | Path,
+    target: DbConnection | DbTarget,
     *,
     actor_username: str,
     action: str,
@@ -104,11 +137,12 @@ def record_audit_event(
     user_id: int | None = None,
     resource_id: str | None = None,
     details: dict[str, Any] | None = None,
+    context: DbContext | None = None,
 ) -> int:
     """Persist a security audit event using parameterized SQL and secret redaction."""
-    if isinstance(target, sqlite3.Connection):
+    if is_db_connection(target):
         return _insert_audit_row(
-            target,
+            target,  # type: ignore[arg-type]
             user_id=user_id,
             actor_username=actor_username,
             action=action,
@@ -118,7 +152,7 @@ def record_audit_event(
             details=details,
         )
 
-    with transaction(target) as conn:
+    with transaction(target, context=context) as conn:  # type: ignore[arg-type]
         return _insert_audit_row(
             conn,
             user_id=user_id,
@@ -132,8 +166,10 @@ def record_audit_event(
 
 
 def list_audit_events(
-    db_path: Path,
+    db_path: DbTarget,
     *,
+    actor: AuthenticatedUser | None = None,
+    context: DbContext | None = None,
     limit: int = 100,
     status_filter: AuditStatus | None = None,
     action_filter: str | None = None,
@@ -153,8 +189,12 @@ def list_audit_events(
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(safe_limit)
 
-    conn = get_connection(db_path, read_only=True)
-    try:
+    eff_ctx = (
+        DbContext(user_id=actor.id, role=actor.role)
+        if actor is not None
+        else context
+    )
+    with transaction(db_path, read_only=True, context=eff_ctx) as conn:
         rows = conn.execute(
             f"""
             SELECT id, user_id, actor_username, action, resource_type,
@@ -180,5 +220,3 @@ def list_audit_events(
             }
             for row in rows
         ]
-    finally:
-        conn.close()

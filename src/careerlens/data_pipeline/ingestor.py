@@ -9,7 +9,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from careerlens.data_pipeline.validators import ValidatedDatasetBundle, ValidationSummary
-from careerlens.db.connection import get_connection, transaction
+from careerlens.db.connection import DbContext, DbTarget, is_postgres_target, transaction
 from careerlens.db.schema import seed_it_categories
 from careerlens.security.audit import record_audit_event, utc_now_iso
 
@@ -30,17 +30,17 @@ class DatasetIngestResult(BaseModel):
 
 
 def stage_dataset_bundle(
-    db_path: Path,
+    db_path: DbTarget,
     bundle: ValidatedDatasetBundle,
     *,
     ingested_by_user_id: int | None = None,
     actor_username: str = "system",
 ) -> DatasetIngestResult:
-    """Validate and stage a dataset bundle into SQLite without overwriting prior versions."""
+    """Validate and stage a dataset bundle without overwriting prior versions."""
     now_iso = utc_now_iso()
     record_count = len(bundle.occupations) + len(bundle.skills) + len(bundle.relations)
 
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=DbContext(system_scope=True)) as conn:
         seed_it_categories(conn)
 
         existing = conn.execute(
@@ -60,13 +60,14 @@ def stage_dataset_bundle(
                 summary=bundle.summary,
             )
 
-        ver_cursor = conn.execute(
+        ver_row = conn.execute(
             """
             INSERT INTO dataset_versions (
                 dataset_name, source_name, source_url, license_name, version_tag,
                 record_count, checksum_sha256, validation_status, validation_summary_json,
                 published_at, ingested_at, ingested_by_user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?, ?, ?)
+            RETURNING id;
             """,
             (
                 bundle.dataset_name,
@@ -81,8 +82,9 @@ def stage_dataset_bundle(
                 now_iso,
                 ingested_by_user_id,
             ),
-        )
-        dataset_version_id = int(ver_cursor.lastrowid)
+        ).fetchone()
+        assert ver_row is not None
+        dataset_version_id = int(ver_row["id"])
 
         cat_rows = conn.execute("SELECT id, name FROM it_categories;").fetchall()
         cat_id_by_name = {str(r["name"]): int(r["id"]) for r in cat_rows}
@@ -137,7 +139,7 @@ def stage_dataset_bundle(
                 dataset_version_id, occupation_code, isco_group, nco_2015_code,
                 title, alt_labels_json, description, category_id, source_attribution,
                 career_domain, role_origin, profile_metadata_json, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE);
             """,
             occ_rows_to_insert,
         )
@@ -201,7 +203,7 @@ def stage_dataset_bundle(
 
 
 def activate_dataset_version(
-    db_path: Path,
+    db_path: DbTarget,
     dataset_version_id: int,
     *,
     actor_user_id: int | None = None,
@@ -209,7 +211,7 @@ def activate_dataset_version(
 ) -> None:
     """Promote a validated staged/archived dataset version to active atomically."""
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=DbContext(system_scope=True)) as conn:
         row = conn.execute(
             """
             SELECT id, dataset_name, version_tag, record_count, validation_status
@@ -241,7 +243,7 @@ def activate_dataset_version(
                 [(pid,) for pid in prior_ids],
             )
             conn.executemany(
-                "UPDATE occupations SET is_active = 0 WHERE dataset_version_id = ?;",
+                "UPDATE occupations SET is_active = FALSE WHERE dataset_version_id = ?;",
                 [(pid,) for pid in prior_ids],
             )
 
@@ -254,7 +256,7 @@ def activate_dataset_version(
             (now_iso, dataset_version_id),
         )
         conn.execute(
-            "UPDATE occupations SET is_active = 1 WHERE dataset_version_id = ?;",
+            "UPDATE occupations SET is_active = TRUE WHERE dataset_version_id = ?;",
             (dataset_version_id,),
         )
 
@@ -270,10 +272,9 @@ def activate_dataset_version(
         )
 
 
-def list_dataset_versions(db_path: Path) -> list[dict[str, Any]]:
+def list_dataset_versions(db_path: DbTarget) -> list[dict[str, Any]]:
     """Return all recorded dataset versions newest-first."""
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True, context=DbContext(system_scope=True)) as conn:
         rows = conn.execute(
             """
             SELECT id, dataset_name, source_name, source_url, license_name, version_tag,
@@ -289,14 +290,11 @@ def list_dataset_versions(db_path: Path) -> list[dict[str, Any]]:
             item["validation_summary"] = json.loads(item.pop("validation_summary_json") or "{}")
             result.append(item)
         return result
-    finally:
-        conn.close()
 
 
-def get_active_dataset_summary(db_path: Path) -> dict[str, Any] | None:
+def get_active_dataset_summary(db_path: DbTarget) -> dict[str, Any] | None:
     """Return metadata and category counts for the currently active IT taxonomy."""
-    conn = get_connection(db_path, read_only=True)
-    try:
+    with transaction(db_path, read_only=True, context=DbContext(system_scope=True)) as conn:
         active = conn.execute(
             """
             SELECT id, dataset_name, source_name, source_url, license_name,
@@ -312,7 +310,7 @@ def get_active_dataset_summary(db_path: Path) -> dict[str, Any] | None:
 
         vid = int(active["id"])
         occ_count = conn.execute(
-            "SELECT COUNT(*) FROM occupations WHERE dataset_version_id = ? AND is_active = 1;",
+            "SELECT COUNT(*) FROM occupations WHERE dataset_version_id = ? AND is_active = TRUE;",
             (vid,),
         ).fetchone()[0]
         skill_count = conn.execute(
@@ -326,7 +324,7 @@ def get_active_dataset_summary(db_path: Path) -> dict[str, Any] | None:
             SELECT c.name AS category_name, COUNT(o.id) AS occupation_count
             FROM it_categories c
             LEFT JOIN occupations o
-                ON o.category_id = c.id AND o.dataset_version_id = ? AND o.is_active = 1
+                ON o.category_id = c.id AND o.dataset_version_id = ? AND o.is_active = TRUE
             GROUP BY c.id
             ORDER BY c.display_order;
             """,
@@ -340,8 +338,6 @@ def get_active_dataset_summary(db_path: Path) -> dict[str, Any] | None:
             "relation_count": int(rel_count),
             "category_breakdown": [dict(r) for r in cat_rows],
         }
-    finally:
-        conn.close()
 
 
 def load_processed_dataset_bundle(bundle_json_path: Path) -> ValidatedDatasetBundle:
@@ -352,7 +348,7 @@ def load_processed_dataset_bundle(bundle_json_path: Path) -> ValidatedDatasetBun
 
 
 def ensure_active_dataset_loaded(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     processed_dir: Path,
     backups_dir: Path | None = None,
@@ -373,10 +369,9 @@ def ensure_active_dataset_loaded(
         return None
 
     bundle = load_processed_dataset_bundle(bundle_path)
-    conn = get_connection(db_path, read_only=True)
     has_user_data = False
     active_row: Any = None
-    try:
+    with transaction(db_path, read_only=True, context=DbContext(system_scope=True)) as conn:
         active_row = conn.execute(
             """
             SELECT id, dataset_name, version_tag, checksum_sha256
@@ -403,10 +398,8 @@ def ensure_active_dataset_loaded(
         user_cnt = conn.execute("SELECT COUNT(*) FROM users;").fetchone()[0]
         res_cnt = conn.execute("SELECT COUNT(*) FROM resumes;").fetchone()[0]
         has_user_data = (int(user_cnt) + int(res_cnt)) > 0
-    finally:
-        conn.close()
 
-    if has_user_data and backups_dir is not None:
+    if has_user_data and backups_dir is not None and not is_postgres_target(db_path):
         from careerlens.security.backup import create_verified_backup
 
         backups_dir.mkdir(parents=True, exist_ok=True)

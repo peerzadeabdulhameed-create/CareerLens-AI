@@ -13,14 +13,22 @@ from careerlens.config import AppSettings
 REDACTED = "[REDACTED]"
 
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:app_id|app_key|api_key|apikey|token|access_token|secret|password)=)([^&\s]+)"
+    r"(?i)([?&](?:app_id|app_key|api_key|apikey|token|access_token|secret|password"
+    r"|otp|otp_code)=)([^&\s]+)"
 )
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)([^\s,;'\"]+)"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)(['\"]?(?:app_id|app_key|api_key|apikey|password|passwd|secret|token|password_hash)"
-    r"['\"]?\s*[:=]\s*['\"]?)([^'\",\s}\]]+)(['\"]?)"
+    r"(?i)(['\"]?(?:app_id|app_key|api_key|apikey|password|passwd|secret|token|password_hash"
+    r"|otp|otp_code|otp_pepper|smtp_password|resend_api_key|service_role_key"
+    r"|db_url|owner_url|db_owner_url|database_url|db_password|pepper|reset_proof"
+    r"|token_hash|target_email_hash|careerlens_db_url|careerlens_db_owner_url"
+    r"|careerlens_otp_pepper|supabase_service_role_key)"
+    r"['\"]?\s*[:=]\s*['\"]?)(?!\[REDACTED\])([^'\",\s}\]]+)(['\"]?)"
+)
+_DSN_PASSWORD_RE = re.compile(
+    r"(?i)(postgres(?:ql)?(?:\+[a-z0-9_.-]+)?://[^:/\s@]+:)([^\s'\"]+)(@[^@/\s'\"),;]+)"
 )
 _JOOBLE_URL_RE = re.compile(r"(?i)(https?://[^/]*jooble\.org/api/)([^/?\s]+)")
 
@@ -35,6 +43,7 @@ def redact_sensitive_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
         if secret and len(secret) >= 4:
             sanitized = sanitized.replace(secret, REDACTED)
 
+    sanitized = _DSN_PASSWORD_RE.sub(rf"\1{REDACTED}\3", sanitized)
     sanitized = _JOOBLE_URL_RE.sub(rf"\1{REDACTED}", sanitized)
     sanitized = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", sanitized)
     sanitized = _AUTH_HEADER_RE.sub(rf"\1{REDACTED}", sanitized)

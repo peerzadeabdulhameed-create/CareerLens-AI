@@ -31,6 +31,8 @@ from careerlens.nlp.matcher import SCORE_DISCLAIMER
 from careerlens.ui.components import esc
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
+    db_target_cache_key,
+    get_db_target,
     get_runtime_settings,
     load_occupations_by_category_cached,
     require_page_access,
@@ -146,8 +148,9 @@ def _render_summary_cards(
 def render_analytics_page() -> None:
     """Render refined 5-graph Career Analytics dashboard backed strictly by real database records."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     user = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("user", "admin"),
         resource="ui:analytics",
     )
@@ -168,15 +171,15 @@ def render_analytics_page() -> None:
 
     resumes = [
         r
-        for r in list_user_resumes(settings.db_path, actor=user, target_user_id=user.id)
+        for r in list_user_resumes(db_target, actor=user, target_user_id=user.id)
         if r["extraction_status"] == "success"
     ]
-    occupations = load_occupations_by_category_cached(str(settings.db_path), None)
-    profile = get_user_career_profile(settings.db_path, actor=user, target_user_id=user.id)
+    occupations = load_occupations_by_category_cached(db_target_cache_key(settings), None)
+    profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
     roadmap_items = list_learning_roadmap_items(
-        settings.db_path, actor=user, target_user_id=user.id
+        db_target, actor=user, target_user_id=user.id
     )
-    assessments = list_skill_assessments(settings.db_path, actor=user, target_user_id=user.id)
+    assessments = list_skill_assessments(db_target, actor=user, target_user_id=user.id)
 
     selected_rid: int | None = None
     recommendations: list[dict[str, Any]] = []
@@ -212,10 +215,10 @@ def render_analytics_page() -> None:
 
         st.session_state[SESSION_SELECTED_RESUME_ID] = selected_rid
         recommendations = list_user_recommendations(
-            settings.db_path, actor=user, resume_id=selected_rid
+            db_target, actor=user, resume_id=selected_rid
         )
-        extraction_dict = get_resume_extraction(settings.db_path, actor=user, resume_id=selected_rid)
-        resume_text = get_resume_text(settings.db_path, actor=user, resume_id=selected_rid) or ""
+        extraction_dict = get_resume_extraction(db_target, actor=user, resume_id=selected_rid)
+        resume_text = get_resume_text(db_target, actor=user, resume_id=selected_rid) or ""
         if extraction_dict:
             det_names = [
                 str(s.get("display_name") or s.get("canonical_label") or "").strip()
@@ -261,7 +264,7 @@ def render_analytics_page() -> None:
         )
 
     occ_detail = (
-        get_occupation_detail(settings.db_path, selected_occ_id)
+        get_occupation_detail(db_target, selected_occ_id)
         if selected_occ_id is not None
         else None
     )

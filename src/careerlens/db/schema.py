@@ -1,12 +1,17 @@
-"""SQLite 15-table schema DDL, idempotent initialization, and 18-category seeding."""
+"""Dual-backend schema DDL, idempotent initialization, and 18-category seeding."""
 
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
 
 from careerlens.constants import IT_CATEGORIES
-from careerlens.db.connection import transaction
+from careerlens.db.connection import (
+    DbConnection,
+    DbTarget,
+    is_postgres_connection,
+    is_postgres_target,
+    transaction,
+)
 
 EXPECTED_TABLES: tuple[str, ...] = (
     "users",
@@ -87,6 +92,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         original_filename TEXT NOT NULL,
         stored_filename TEXT NOT NULL UNIQUE,
+        storage_bucket TEXT NULL,
+        storage_object_key TEXT NULL,
         file_ext TEXT NOT NULL CHECK (file_ext IN ('.pdf', '.txt')),
         mime_type TEXT NOT NULL,
         file_size_bytes INTEGER NOT NULL CHECK (file_size_bytes > 0),
@@ -644,11 +651,21 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         ON auth_events(created_at DESC);
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_auth_events_type_ident_time
+        ON auth_events(event_type, identifier_masked, created_at DESC);
+    """,
+    """
     CREATE TABLE IF NOT EXISTS password_reset_tokens (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         token_hash TEXT NOT NULL UNIQUE,
         issued_by_user_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+        channel TEXT NOT NULL DEFAULT 'admin_token' CHECK (channel IN ('admin_token', 'email_otp')),
+        target_email_hash TEXT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+        max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+        verified_at TEXT NULL,
+        reset_proof_hash TEXT NULL,
         expires_at TEXT NOT NULL,
         used_at TEXT NULL,
         created_at TEXT NOT NULL
@@ -814,7 +831,7 @@ def _upgrade_provider_check_constraints(conn: sqlite3.Connection) -> None:
         )
 
 
-def seed_it_categories(conn: sqlite3.Connection) -> int:
+def seed_it_categories(conn: DbConnection) -> int:
     """Idempotently upsert the strict 18 India IT categories into it_categories."""
     rows = [(cat.slug, cat.name, cat.description, cat.display_order) for cat in IT_CATEGORIES]
     conn.executemany(
@@ -831,8 +848,12 @@ def seed_it_categories(conn: sqlite3.Connection) -> int:
     return len(rows)
 
 
-def get_table_names(conn: sqlite3.Connection) -> list[str]:
-    """Return all user-defined SQLite table names sorted alphabetically."""
+def get_table_names(conn: DbConnection) -> list[str]:
+    """Return all user-defined public table names sorted alphabetically."""
+    if is_postgres_connection(conn):
+        from careerlens.db.pg_schema import get_pg_table_names
+
+        return get_pg_table_names(conn)  # type: ignore[arg-type]
     cursor = conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
         "ORDER BY name;"
@@ -987,8 +1008,47 @@ def _upgrade_additive_columns(conn: sqlite3.Connection) -> None:
                 "ADD COLUMN onboarding_user_type TEXT NULL;"
             )
 
+    reset_cols = {
+        r["name"] for r in conn.execute("PRAGMA table_info(password_reset_tokens);").fetchall()
+    }
+    if reset_cols:
+        reset_additions = (
+            (
+                "channel",
+                "TEXT NOT NULL DEFAULT 'admin_token' CHECK (channel IN ('admin_token', 'email_otp'))",
+            ),
+            ("target_email_hash", "TEXT NULL"),
+            ("attempt_count", "INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0)"),
+            ("max_attempts", "INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts > 0)"),
+            ("verified_at", "TEXT NULL"),
+            ("reset_proof_hash", "TEXT NULL"),
+        )
+        for col_name, col_def in reset_additions:
+            if col_name not in reset_cols:
+                conn.execute(f"ALTER TABLE password_reset_tokens ADD COLUMN {col_name} {col_def};")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pw_reset_email_active "
+            "ON password_reset_tokens(target_email_hash, channel, used_at, created_at DESC);"
+        )
 
-def _seed_default_system_settings(conn: sqlite3.Connection) -> None:
+    res_cols = {r["name"] for r in conn.execute("PRAGMA table_info(resumes);").fetchall()}
+    if res_cols:
+        if "storage_bucket" not in res_cols:
+            conn.execute("ALTER TABLE resumes ADD COLUMN storage_bucket TEXT NULL;")
+        if "storage_object_key" not in res_cols:
+            conn.execute("ALTER TABLE resumes ADD COLUMN storage_object_key TEXT NULL;")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pw_reset_user_active "
+            "ON password_reset_tokens(user_id, channel, used_at, created_at DESC);"
+        )
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_auth_events_type_ident_time "
+        "ON auth_events(event_type, identifier_masked, created_at DESC);"
+    )
+
+
+def _seed_default_system_settings(conn: DbConnection) -> None:
     """Idempotently seed configurable admin settings without overwriting changes."""
     from careerlens.constants import (
         DEFAULT_ACTIVE_USER_WINDOW_DAYS,
@@ -1005,14 +1065,15 @@ def _seed_default_system_settings(conn: sqlite3.Connection) -> None:
     )
     conn.executemany(
         """
-        INSERT OR IGNORE INTO system_settings (setting_key, setting_value, updated_at)
-        VALUES (?, ?, ?);
+        INSERT INTO system_settings (setting_key, setting_value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(setting_key) DO NOTHING;
         """,
         [(k, v, now_iso) for k, v in defaults],
     )
 
 
-def _seed_default_learning_resources(conn: sqlite3.Connection) -> None:
+def _seed_default_learning_resources(conn: DbConnection) -> None:
     """Seed verified official doc references into learning_resources idempotently."""
     from careerlens.nlp.roadmap import _OFFICIAL_DOC_LINKS
     from careerlens.security.audit import utc_now_iso
@@ -1020,21 +1081,37 @@ def _seed_default_learning_resources(conn: sqlite3.Connection) -> None:
     now_iso = utc_now_iso()
     conn.executemany(
         """
-        INSERT OR IGNORE INTO learning_resources (
+        INSERT INTO learning_resources (
             skill_keyword, resource_label, resource_url, resource_type, updated_at
-        ) VALUES (?, ?, ?, 'official_docs', ?);
+        ) VALUES (?, ?, ?, 'official_docs', ?)
+        ON CONFLICT(skill_keyword) DO NOTHING;
         """,
         [(kw, label, url, now_iso) for kw, (label, url) in _OFFICIAL_DOC_LINKS],
     )
 
 
-def init_database(db_path: Path) -> None:
-    """Create all schema tables/indexes and seed the 18 India IT categories idempotently."""
-    with transaction(db_path) as conn:
+def _seed_all_defaults(conn: DbConnection) -> None:
+    seed_it_categories(conn)
+    _seed_default_system_settings(conn)
+    _seed_default_learning_resources(conn)
+
+
+def init_database(target: DbTarget) -> None:
+    """Create all schema tables/indexes and seed categories/settings idempotently."""
+    if is_postgres_target(target):
+        from careerlens.db.pg_schema import init_pg_database
+
+        init_pg_database(
+            target,  # type: ignore[arg-type]
+            expected_tables=EXPECTED_TABLES,
+            seed_fn=_seed_all_defaults,
+        )
+        return
+
+    with transaction(target) as conn:
         for stmt in _SCHEMA_STATEMENTS:
             conn.execute(stmt)
+        assert isinstance(conn, sqlite3.Connection)
         _upgrade_additive_columns(conn)
         _upgrade_provider_check_constraints(conn)
-        seed_it_categories(conn)
-        _seed_default_system_settings(conn)
-        _seed_default_learning_resources(conn)
+        _seed_all_defaults(conn)

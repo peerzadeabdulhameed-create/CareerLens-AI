@@ -52,7 +52,9 @@ from careerlens.ui.components import (
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
     consume_flash_message,
+    db_target_cache_key,
     get_career_matcher_cached,
+    get_db_target,
     get_runtime_settings,
     get_skill_vocabulary_cached,
     load_active_dataset_cached,
@@ -568,8 +570,9 @@ def _render_structured_assessment_section(
 def render_roadmap_page() -> None:
     """Render Career Profile, Self-Assessment, Learning Roadmap & Career Knowledge Graph."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     user = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("user", "admin"),
         resource="ui:roadmap",
     )
@@ -590,20 +593,20 @@ def render_roadmap_page() -> None:
         badge_text="Phase 6 · Personalized Learning & Knowledge Graph",
     )
 
-    db_str = str(settings.db_path)
+    db_str = db_target_cache_key(settings)
     dataset = load_active_dataset_cached(db_str)
     version_key = f"{dataset['version_tag']}_{dataset.get('activated_at')}" if dataset else "none"
 
-    profile = get_user_career_profile(settings.db_path, actor=user, target_user_id=user.id)
+    profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
     all_roadmap_items = list_learning_roadmap_items(
-        settings.db_path, actor=user, target_user_id=user.id
+        db_target, actor=user, target_user_id=user.id
     )
     resumes = [
         r
-        for r in list_user_resumes(settings.db_path, actor=user, target_user_id=user.id)
+        for r in list_user_resumes(db_target, actor=user, target_user_id=user.id)
         if r["extraction_status"] == "success"
     ]
-    all_occs = list_active_occupations(settings.db_path)
+    all_occs = list_active_occupations(db_target)
 
     total_tracked = len(all_roadmap_items)
     completed_tracked = sum(1 for r in all_roadmap_items if r["status"] == "completed")
@@ -642,12 +645,12 @@ def render_roadmap_page() -> None:
         selected_rid = int(resumes[0]["id"]) if resumes else None
 
     ext_dict = (
-        get_resume_extraction(settings.db_path, actor=user, resume_id=selected_rid)
+        get_resume_extraction(db_target, actor=user, resume_id=selected_rid)
         if selected_rid is not None
         else None
     )
     resume_text = (
-        get_resume_text(settings.db_path, actor=user, resume_id=selected_rid)
+        get_resume_text(db_target, actor=user, resume_id=selected_rid)
         if selected_rid is not None
         else None
     ) or ""
@@ -668,7 +671,7 @@ def render_roadmap_page() -> None:
     )
 
     with tab_profile:
-        active_skills = list_active_skills(settings.db_path, limit=500)
+        active_skills = list_active_skills(db_target, limit=500)
         skill_options = sorted({str(s["preferred_label"]) for s in active_skills})
         existing_assessed = [
             s for s in (profile.get("self_assessed_skills") or []) if s in skill_options
@@ -753,7 +756,7 @@ def render_roadmap_page() -> None:
             try:
                 with wifi_loading_overlay():
                     upsert_user_career_profile(
-                        settings.db_path,
+                        db_target,
                         actor=user,
                         target_user_id=user.id,
                         target_category_name=(
@@ -778,7 +781,7 @@ def render_roadmap_page() -> None:
         else:
             # Order roles cleanly by persisted recommendation scores first, then category match
             recs = (
-                list_user_recommendations(settings.db_path, actor=user, resume_id=selected_rid)
+                list_user_recommendations(db_target, actor=user, resume_id=selected_rid)
                 if selected_rid is not None
                 else []
             )
@@ -793,7 +796,7 @@ def render_roadmap_page() -> None:
                 ),
             )
             _render_roadmap_progress_section(
-                settings_db=settings.db_path,
+                settings_db=db_target,
                 user=user,
                 all_occs=ordered,
                 profile=profile,
@@ -805,7 +808,7 @@ def render_roadmap_page() -> None:
 
     with tab_graph:
         _render_knowledge_graph_section(
-            settings_db=settings.db_path,
+            settings_db=db_target,
             all_occs=all_occs,
             all_roadmap_items=all_roadmap_items,
             selected_rid=selected_rid,
@@ -815,7 +818,7 @@ def render_roadmap_page() -> None:
 
     with tab_assess:
         _render_structured_assessment_section(
-            settings_db=settings.db_path,
+            settings_db=db_target,
             user=user,
             profile=profile,
         )

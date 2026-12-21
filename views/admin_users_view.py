@@ -17,6 +17,7 @@ from careerlens.security.auth import issue_password_reset_token
 from careerlens.ui.components import KpiCardSpec, esc, render_hero, render_kpi_grid
 from careerlens.ui.runtime import (
     consume_flash_message,
+    get_db_target,
     get_runtime_settings,
     require_page_access,
     set_flash_message,
@@ -26,8 +27,9 @@ from careerlens.ui.runtime import (
 def render_admin_approvals_page() -> None:
     """Render Module 3 Admin Account Approval Queue, Notifications & Review History."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     admin = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("admin",),
         resource="ui:admin_approvals",
     )
@@ -47,10 +49,10 @@ def render_admin_approvals_page() -> None:
         badge_text="Module 3 · Account Governance",
     )
 
-    pending = search_users_admin(settings.db_path, actor=admin, status_filter="pending")
-    rejected = search_users_admin(settings.db_path, actor=admin, status_filter="rejected")
-    suspended = search_users_admin(settings.db_path, actor=admin, status_filter="suspended")
-    notifs = list_admin_notifications(settings.db_path, actor=admin, unread_only=False, limit=25)
+    pending = search_users_admin(db_target, actor=admin, status_filter="pending")
+    rejected = search_users_admin(db_target, actor=admin, status_filter="rejected")
+    suspended = search_users_admin(db_target, actor=admin, status_filter="suspended")
+    notifs = list_admin_notifications(db_target, actor=admin, unread_only=False, limit=25)
     unread_notifs = [n for n in notifs if not n["is_read"]]
 
     render_kpi_grid(
@@ -91,7 +93,7 @@ def render_admin_approvals_page() -> None:
             with c_b:
                 if st.button("Mark Read", key=f"cl_adm_notif_{notif['id']}"):
                     mark_admin_notification_read(
-                        settings.db_path, actor=admin, notification_id=int(notif["id"])
+                        db_target, actor=admin, notification_id=int(notif["id"])
                     )
                     st.rerun()
 
@@ -126,7 +128,7 @@ def render_admin_approvals_page() -> None:
                     use_container_width=True,
                 ):
                     review_user_account(
-                        settings.db_path,
+                        db_target,
                         actor=admin,
                         target_user_id=uid,
                         new_status="approved",
@@ -141,7 +143,7 @@ def render_admin_approvals_page() -> None:
                     use_container_width=True,
                 ):
                     review_user_account(
-                        settings.db_path,
+                        db_target,
                         actor=admin,
                         target_user_id=uid,
                         new_status="rejected",
@@ -151,7 +153,7 @@ def render_admin_approvals_page() -> None:
                     st.rerun()
 
     st.subheader("Approval, Rejection & Suspension Audit History")
-    hist = list_user_approval_history(settings.db_path, actor=admin, limit=100)
+    hist = list_user_approval_history(db_target, actor=admin, limit=100)
     if not hist:
         st.info("No approval history records stored yet.")
     else:
@@ -161,8 +163,9 @@ def render_admin_approvals_page() -> None:
 def render_admin_users_page() -> None:
     """Render Module 6 searchable/filterable Admin User Management & Safe Actions."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     admin = require_page_access(
-        settings.db_path,
+        db_target,
         allowed_roles=("admin",),
         resource="ui:admin_users",
     )
@@ -203,7 +206,7 @@ def render_admin_users_page() -> None:
         )
 
     users = search_users_admin(
-        settings.db_path,
+        db_target,
         actor=admin,
         search_query=q,
         status_filter=st_f,
@@ -289,7 +292,7 @@ def render_admin_users_page() -> None:
         ):
             try:
                 review_user_account(
-                    settings.db_path,
+                    db_target,
                     actor=admin,
                     target_user_id=sel_uid,
                     new_status=action_choice,  # type: ignore[arg-type]
@@ -310,7 +313,7 @@ def render_admin_users_page() -> None:
         ):
             try:
                 raw_tok, expires_iso = issue_password_reset_token(
-                    settings.db_path, actor=admin, target_user_id=sel_uid
+                    db_target, actor=admin, target_user_id=sel_uid
                 )
             except (ValueError, KeyError) as exc:
                 st.error(str(exc))
@@ -335,7 +338,7 @@ def render_admin_users_page() -> None:
         ):
             try:
                 deleted = admin_delete_user_account(
-                    settings.db_path,
+                    db_target,
                     actor=admin,
                     target_user_id=sel_uid,
                     uploads_dir=settings.uploads_dir,

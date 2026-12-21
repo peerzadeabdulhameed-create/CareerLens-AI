@@ -220,6 +220,19 @@ def test_desktop_and_mobile_auth_dashboard_playwright(tmp_path: Path) -> None:
             auth_frame.locator("#status-banner").wait_for(state="visible", timeout=15000)
             assert "Invalid credentials." in auth_frame.locator("#status-banner").inner_text()
 
+            # 5b. Verify Forgot Password 3-step Email OTP view renders cleanly on mobile & desktop
+            auth_frame.locator("#goto-recover-btn").click()
+            auth_frame.locator("#rec-otp-email").wait_for(state="visible", timeout=10000)
+            auth_frame.locator("#rec-otp-email").fill("priya@example.in")
+            auth_frame.locator("#btn-send-otp").click()
+            auth_frame.locator("#status-banner").wait_for(state="visible", timeout=15000)
+            banner_txt = auth_frame.locator("#status-banner").inner_text()
+            assert "not configured" in banner_txt.lower() or "verification code" in banner_txt.lower()
+            auth_frame.locator("#toggle-recovery-mode-btn").click()
+            auth_frame.locator("#form-recover").wait_for(state="visible", timeout=10000)
+            auth_frame.locator("#back-to-login-from-rec").click()
+            auth_frame.locator("#login-identifier").wait_for(state="visible", timeout=10000)
+
             auth_frame.locator("#login-identifier").fill("  Priya@Example.IN ")
             auth_frame.locator("#login-password").fill("BrowserPass2026")
             auth_frame.locator("#btn-sign-in").click()

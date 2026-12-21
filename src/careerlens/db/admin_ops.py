@@ -20,12 +20,25 @@ from careerlens.constants import (
     IT_CATEGORY_BY_NAME,
     IT_CATEGORY_NAMES,
 )
-from careerlens.db.connection import get_connection, transaction
+from careerlens.db.connection import (
+    DbContext,
+    DbTarget,
+    database_exists,
+    get_connection,
+    is_postgres_connection,
+    is_postgres_target,
+    sql_iso_date_expr,
+    transaction,
+)
 from careerlens.db.repositories import get_taxonomy_quality_summary
 from careerlens.security.audit import record_audit_event, utc_now_iso
 from careerlens.security.auth import AuthenticatedUser, require_admin
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _admin_ctx(actor: AuthenticatedUser) -> DbContext:
+    return DbContext(user_id=actor.id, role=actor.role)
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -41,7 +54,7 @@ def _dir_size_bytes(path: Path) -> int:
 # ---------------------------------------------------------------------------
 
 
-def get_system_settings_map(db_path: Path) -> dict[str, str]:
+def get_system_settings_map(db_path: DbTarget) -> dict[str, str]:
     """Return current configurable system settings with safe defaults."""
     defaults = {
         "require_manual_user_approval": "0",
@@ -49,9 +62,9 @@ def get_system_settings_map(db_path: Path) -> dict[str, str]:
         "active_user_window_days": str(DEFAULT_ACTIVE_USER_WINDOW_DAYS),
         "password_recovery_enabled": "1",
     }
-    if not db_path.is_file():
+    if not database_exists(db_path):
         return defaults
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=DbContext(system_scope=True))
     try:
         rows = conn.execute("SELECT setting_key, setting_value FROM system_settings;").fetchall()
         for row in rows:
@@ -62,7 +75,7 @@ def get_system_settings_map(db_path: Path) -> dict[str, str]:
 
 
 def update_system_setting(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     actor: AuthenticatedUser,
     setting_key: str,
@@ -91,7 +104,7 @@ def update_system_setting(
             raise ValueError("active_user_window_days must be an integer between 1 and 365.")
 
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=DbContext(user_id=actor.id, role=actor.role)) as conn:
         conn.execute(
             """
             INSERT INTO system_settings (setting_key, setting_value, updated_by_user_id, updated_at)
@@ -133,7 +146,7 @@ def get_extended_admin_dashboard(
     window_days = max(1, int(sys_cfg.get("active_user_window_days") or 30))
     cutoff_iso = (datetime.now(UTC) - timedelta(days=window_days)).isoformat(timespec="seconds")
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         total_users = conn.execute("SELECT COUNT(*) FROM users;").fetchone()[0]
         approved_users = conn.execute(
@@ -157,7 +170,7 @@ def get_extended_admin_dashboard(
             """
             SELECT COUNT(DISTINCT u.id)
             FROM users u
-            WHERE u.approval_status = 'approved' AND u.is_active = 1
+            WHERE u.approval_status = 'approved' AND u.is_active = TRUE
               AND (
                   (u.last_login_at IS NOT NULL AND u.last_login_at >= ?)
                   OR EXISTS (
@@ -179,7 +192,7 @@ def get_extended_admin_dashboard(
             """
             SELECT COUNT(*) FROM occupations o
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-            WHERE dv.validation_status = 'active' AND o.is_active = 1;
+            WHERE dv.validation_status = 'active' AND o.is_active = TRUE;
             """
         ).fetchone()[0]
         active_skills = conn.execute(
@@ -191,23 +204,27 @@ def get_extended_admin_dashboard(
         ).fetchone()[0]
         active_categories = conn.execute("SELECT COUNT(*) FROM it_categories;").fetchone()[0]
         active_vacancies = conn.execute(
-            "SELECT COUNT(*) FROM job_vacancies WHERE is_active = 1;"
+            "SELECT COUNT(*) FROM job_vacancies WHERE is_active = TRUE;"
         ).fetchone()[0]
         last_job_sync = conn.execute(
             "SELECT MAX(fetched_at) FROM job_vacancies;"
         ).fetchone()[0]
         api_calls = conn.execute("SELECT COUNT(*) FROM api_usage_log;").fetchone()[0]
         api_errors = conn.execute(
-            "SELECT COUNT(*) FROM api_usage_log WHERE success = 0;"
+            "SELECT COUNT(*) FROM api_usage_log WHERE success = FALSE;"
         ).fetchone()[0]
         unread_admin_notifs = conn.execute(
-            "SELECT COUNT(*) FROM admin_notifications WHERE is_read = 0;"
+            "SELECT COUNT(*) FROM admin_notifications WHERE is_read = FALSE;"
         ).fetchone()[0]
         denied_events = conn.execute(
             "SELECT COUNT(*) FROM audit_logs WHERE status = 'denied';"
         ).fetchone()[0]
-        integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
-        fk_violations = len(conn.execute("PRAGMA foreign_key_check;").fetchall())
+        if is_postgres_connection(conn):
+            integrity = "PostgreSQL (managed)"
+            fk_violations = 0
+        else:
+            integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
+            fk_violations = len(conn.execute("PRAGMA foreign_key_check;").fetchall())
         latest_backup = conn.execute(
             "SELECT backup_filename, created_at FROM backup_history ORDER BY id DESC LIMIT 1;"
         ).fetchone()
@@ -275,8 +292,8 @@ def list_admin_notifications(
 ) -> list[dict[str, Any]]:
     """List administrative alerts (such as pending registrations) cleanly."""
     require_admin(actor, db_path=db_path, resource="admin_notifications")
-    where = "WHERE is_read = 0" if unread_only else ""
-    conn = get_connection(db_path, read_only=True)
+    where = "WHERE is_read = FALSE" if unread_only else ""
+    conn = get_connection(db_path, read_only=True, context=DbContext(user_id=actor.id, role=actor.role))
     try:
         rows = conn.execute(
             f"""
@@ -301,9 +318,9 @@ def mark_admin_notification_read(
 ) -> None:
     """Mark an admin inbox notification as read."""
     require_admin(actor, db_path=db_path, resource=f"admin_notif_read:{notification_id}")
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=DbContext(user_id=actor.id, role=actor.role)) as conn:
         conn.execute(
-            "UPDATE admin_notifications SET is_read = 1 WHERE id = ?;",
+            "UPDATE admin_notifications SET is_read = TRUE WHERE id = ?;",
             (int(notification_id),),
         )
 
@@ -342,7 +359,7 @@ def search_users_admin(
         params.append(role_filter.lower())
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         rows = conn.execute(
             f"""
@@ -384,7 +401,7 @@ def review_user_account(
     clean_reason = " ".join(reason.strip().split())[:240]
     now_iso = utc_now_iso()
 
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
         target = conn.execute(
             """
             SELECT id, username, role, is_active, approval_status
@@ -400,14 +417,14 @@ def review_user_account(
             active_admins = conn.execute(
                 """
                 SELECT COUNT(*) FROM users
-                WHERE role = 'admin' AND approval_status = 'approved' AND is_active = 1;
+                WHERE role = 'admin' AND approval_status = 'approved' AND is_active = TRUE;
                 """
             ).fetchone()[0]
             if int(active_admins) <= 1 and str(target["approval_status"]) == "approved":
                 raise ValueError("Cannot suspend or deactivate the last active administrator.")
 
         prev_status = str(target["approval_status"] or "approved")
-        is_active_int = 1 if new_status == "approved" else 0
+        is_active_flag = new_status == "approved"
         default_note = (
             f"Approved by @{actor.username}"
             if new_status == "approved"
@@ -426,7 +443,7 @@ def review_user_account(
                 updated_at = ?
             WHERE id = ?;
             """,
-            (new_status, is_active_int, actor.id, now_iso, note_text, now_iso, int(target_user_id)),
+            (new_status, is_active_flag, actor.id, now_iso, note_text, now_iso, int(target_user_id)),
         )
         conn.execute(
             """
@@ -446,7 +463,7 @@ def review_user_account(
             ),
         )
         conn.execute(
-            "UPDATE admin_notifications SET is_read = 1 WHERE target_user_id = ?;",
+            "UPDATE admin_notifications SET is_read = TRUE WHERE target_user_id = ?;",
             (int(target_user_id),),
         )
         if prev_status in {"suspended", "rejected", "pending"} and new_status == "approved":
@@ -502,7 +519,7 @@ def list_user_approval_history(
         where = "WHERE h.target_user_id = ?"
         params.append(int(target_user_id))
     params.append(max(1, min(int(limit), 500)))
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         rows = conn.execute(
             f"""
@@ -534,7 +551,7 @@ def admin_delete_user_account(
     if actor.id == int(target_user_id):
         raise ValueError("Administrators cannot delete their own active account here.")
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         row = conn.execute(
             "SELECT role, is_active, approval_status FROM users WHERE id = ?;",
@@ -546,7 +563,7 @@ def admin_delete_user_account(
             admin_cnt = conn.execute(
                 """
                 SELECT COUNT(*) FROM users
-                WHERE role = 'admin' AND approval_status = 'approved' AND is_active = 1;
+                WHERE role = 'admin' AND approval_status = 'approved' AND is_active = TRUE;
                 """
             ).fetchone()[0]
             if int(admin_cnt) <= 1:
@@ -612,7 +629,7 @@ def add_reference_occupation(
     slug_part = _SLUG_RE.sub("-", clean_title.lower()).strip("-")[:40] or "role"
     alt_clean = [a.strip() for a in alt_labels if str(a).strip()]
 
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
         ds_id = _get_active_dataset_id(conn)
         dup = conn.execute(
             """
@@ -631,12 +648,13 @@ def add_reference_occupation(
         cat_id = int(cat_row["id"])
 
         occ_code = f"custom-{slug_part}"
-        cur = conn.execute(
+        row_id = conn.execute(
             """
             INSERT INTO occupations (
                 dataset_version_id, occupation_code, isco_group, nco_2015_code,
                 title, alt_labels_json, description, category_id, source_attribution, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE)
+            RETURNING id;
             """,
             (
                 ds_id,
@@ -649,13 +667,14 @@ def add_reference_occupation(
                 cat_id,
                 f"Admin-curated ({actor.username})",
             ),
-        )
-        new_id = int(cur.lastrowid)
+        ).fetchone()
+        assert row_id is not None
+        new_id = int(row_id["id"])
         conn.execute(
             """
             UPDATE dataset_versions
             SET record_count = (
-                SELECT COUNT(*) FROM occupations WHERE dataset_version_id = ? AND is_active = 1
+                SELECT COUNT(*) FROM occupations WHERE dataset_version_id = ? AND is_active = TRUE
             )
             WHERE id = ?;
             """,
@@ -697,7 +716,7 @@ def update_reference_occupation(
     if len(clean_title) < 3 or len(clean_desc) < 10:
         raise ValueError("Title and description must not be empty.")
 
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
         existing = conn.execute(
             "SELECT * FROM occupations WHERE id = ?;", (int(occupation_id),)
         ).fetchone()
@@ -725,7 +744,7 @@ def update_reference_occupation(
                 cat_id,
                 final_isco,
                 final_nco or None,
-                1 if is_active else 0,
+                bool(is_active),
                 int(occupation_id),
             ),
         )
@@ -763,7 +782,7 @@ def add_or_update_reference_skill(
     if skill_type not in {"knowledge", "skill/competence", "tool_tech"}:
         raise ValueError("Invalid skill_type.")
 
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
         ds_id = _get_active_dataset_id(conn)
         existing = conn.execute(
             "SELECT id FROM skills WHERE dataset_version_id = ? "
@@ -779,12 +798,13 @@ def add_or_update_reference_skill(
             action = "dataset_skill_edit"
         else:
             slug_part = _SLUG_RE.sub("-", clean_label.lower()).strip("-")[:36] or "skill"
-            cur = conn.execute(
+            sk_row = conn.execute(
                 """
                 INSERT INTO skills (
                     dataset_version_id, skill_code, preferred_label, alt_labels_json,
                     skill_type, reuse_level, description, source_attribution
-                ) VALUES (?, ?, ?, '[]', ?, ?, ?, ?);
+                ) VALUES (?, ?, ?, '[]', ?, ?, ?, ?)
+                RETURNING id;
                 """,
                 (
                     ds_id,
@@ -795,8 +815,9 @@ def add_or_update_reference_skill(
                     description.strip() or None,
                     f"Admin-curated ({actor.username})",
                 ),
-            )
-            sid = int(cur.lastrowid)
+            ).fetchone()
+            assert sk_row is not None
+            sid = int(sk_row["id"])
             action = "dataset_skill_add"
 
         record_audit_event(
@@ -827,7 +848,7 @@ def upsert_occupation_skill_link(
     if relation_type not in {"essential", "optional"}:
         raise ValueError("relation_type must be 'essential' or 'optional'.")
 
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
         occ = conn.execute(
             "SELECT dataset_version_id FROM occupations WHERE id = ?;", (int(occupation_id),)
         ).fetchone()
@@ -867,7 +888,7 @@ def remove_occupation_skill_link(
     require_admin(
         actor, db_path=db_path, resource=f"dataset_skill_unlink:{occupation_id}:{skill_id}"
     )
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
         cur = conn.execute(
             "DELETE FROM occupation_skill_map WHERE occupation_id = ? AND skill_id = ?;",
             (int(occupation_id), int(skill_id)),
@@ -891,7 +912,7 @@ def list_learning_resources_admin(
 ) -> list[dict[str, Any]]:
     """List verified official learning resource mappings."""
     require_admin(actor, db_path=db_path, resource="dataset_learning_resources")
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -922,7 +943,7 @@ def upsert_learning_resource_admin(
     if not kw or not lbl or not url.startswith("https://"):
         raise ValueError("Keyword, label, and HTTPS URL are required.")
     now_iso = utc_now_iso()
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=DbContext(user_id=actor.id, role=actor.role)) as conn:
         conn.execute(
             """
             INSERT INTO learning_resources (
@@ -958,7 +979,7 @@ def delete_learning_resource_admin(
 ) -> bool:
     """Delete a learning resource entry by ID."""
     require_admin(actor, db_path=db_path, resource=f"dataset_resource_del:{resource_id}")
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
         cur = conn.execute("DELETE FROM learning_resources WHERE id = ?;", (int(resource_id),))
         record_audit_event(
             conn,
@@ -975,7 +996,7 @@ def delete_learning_resource_admin(
 def export_reference_taxonomy_csv(db_path: Path, *, actor: AuthenticatedUser) -> str:
     """Export non-sensitive active occupations taxonomy as CSV."""
     require_admin(actor, db_path=db_path, resource="dataset_export_csv")
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         rows = conn.execute(
             """
@@ -984,7 +1005,7 @@ def export_reference_taxonomy_csv(db_path: Path, *, actor: AuthenticatedUser) ->
             FROM occupations o
             INNER JOIN it_categories c ON c.id = o.category_id
             INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-            WHERE dv.validation_status = 'active' AND o.is_active = 1
+            WHERE dv.validation_status = 'active' AND o.is_active = TRUE
             ORDER BY c.display_order ASC, o.title ASC;
             """
         ).fetchall()
@@ -1041,7 +1062,7 @@ def import_reference_occupations_csv(
     skipped_dups = 0
     rejected_rows: list[str] = []
 
-    with transaction(db_path) as conn:
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
         ds_id = _get_active_dataset_id(conn)
         existing_titles = {
             str(r["title"]).casefold()
@@ -1081,7 +1102,7 @@ def import_reference_occupations_csv(
                 INSERT INTO occupations (
                     dataset_version_id, occupation_code, isco_group, nco_2015_code,
                     title, alt_labels_json, description, category_id, source_attribution, is_active
-                ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, 1);
+                ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, TRUE);
                 """,
                 (
                     ds_id,
@@ -1100,7 +1121,7 @@ def import_reference_occupations_csv(
             """
             UPDATE dataset_versions
             SET record_count = (
-                SELECT COUNT(*) FROM occupations WHERE dataset_version_id = ? AND is_active = 1
+                SELECT COUNT(*) FROM occupations WHERE dataset_version_id = ? AND is_active = TRUE
             )
             WHERE id = ?;
             """,
@@ -1147,7 +1168,7 @@ def get_job_feed_admin_details(
     """Return job feed sync state, duplicates, expired counts & masked provider status."""
     require_admin(actor, db_path=db_path, resource="admin_job_feeds")
     now_iso = utc_now_iso()
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         provider_status = [
             {
@@ -1200,7 +1221,7 @@ def get_job_feed_admin_details(
                 """
                 SELECT provider_name,
                        COUNT(*) AS total_rows,
-                       SUM(CASE WHEN expires_at > ? AND is_active = 1 THEN 1 ELSE 0 END)
+                       SUM(CASE WHEN expires_at > ? AND is_active = TRUE THEN 1 ELSE 0 END)
                            AS active_rows,
                        SUM(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END) AS expired_rows,
                        MAX(fetched_at) AS last_synced_at
@@ -1215,10 +1236,10 @@ def get_job_feed_admin_details(
             """
             SELECT COUNT(*) FROM (
                 SELECT dedup_hash FROM job_vacancies
-                WHERE is_active = 1
+                WHERE is_active = TRUE
                 GROUP BY dedup_hash
                 HAVING COUNT(*) > 1
-            );
+            ) AS dup_hash_sub;
             """
         ).fetchone()[0]
         failed_requests = [
@@ -1228,7 +1249,7 @@ def get_job_feed_admin_details(
                 SELECT id, provider_name, endpoint, http_status, latency_ms, error_code,
                        requested_at
                 FROM api_usage_log
-                WHERE success = 0
+                WHERE success = FALSE
                 ORDER BY id DESC
                 LIMIT 25;
                 """
@@ -1255,7 +1276,7 @@ def get_ai_and_system_monitoring(
     from careerlens.nlp.ai_coach import get_cached_gemini_status
 
     gemini_state = get_cached_gemini_status(db_path, settings)
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         coach_total = conn.execute("SELECT COUNT(*) FROM ai_coach_messages;").fetchone()[0]
         coach_assistant = conn.execute(
@@ -1269,7 +1290,7 @@ def get_ai_and_system_monitoring(
         api_stats = conn.execute(
             """
             SELECT COUNT(*) AS total,
-                   SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS errors,
+                   SUM(CASE WHEN success = FALSE THEN 1 ELSE 0 END) AS errors,
                    ROUND(AVG(latency_ms), 1) AS avg_latency_ms
             FROM api_usage_log;
             """
@@ -1277,11 +1298,11 @@ def get_ai_and_system_monitoring(
         gemini_stats = conn.execute(
             """
             SELECT COUNT(*) AS total,
-                   SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS errors,
+                   SUM(CASE WHEN success = FALSE THEN 1 ELSE 0 END) AS errors,
                    SUM(CASE WHEN error_code IN ('rate_limited', 'quota_exhausted')
                             THEN 1 ELSE 0 END) AS quota_errors,
                    ROUND(AVG(latency_ms), 1) AS avg_latency_ms,
-                   MAX(CASE WHEN success = 1 THEN requested_at ELSE NULL END) AS last_success_at
+                   MAX(CASE WHEN success = TRUE THEN requested_at ELSE NULL END) AS last_success_at
             FROM api_usage_log
             WHERE provider_name = 'gemini';
             """
@@ -1292,14 +1313,18 @@ def get_ai_and_system_monitoring(
                 """
                 SELECT id, endpoint, http_status, latency_ms, error_code, requested_at
                 FROM api_usage_log
-                WHERE provider_name = 'gemini' AND success = 0
+                WHERE provider_name = 'gemini' AND success = FALSE
                 ORDER BY id DESC
                 LIMIT 15;
                 """
             ).fetchall()
         ]
-        integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
-        fk_violations = len(conn.execute("PRAGMA foreign_key_check;").fetchall())
+        if is_postgres_connection(conn):
+            integrity = "PostgreSQL (managed)"
+            fk_violations = 0
+        else:
+            integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
+            fk_violations = len(conn.execute("PRAGMA foreign_key_check;").fetchall())
         error_events = [
             dict(r)
             for r in conn.execute(
@@ -1339,7 +1364,7 @@ def get_ai_and_system_monitoring(
         "api_avg_latency_ms": float(api_stats["avg_latency_ms"] or 0.0),
         "sqlite_integrity": integrity,
         "fk_violations": int(fk_violations),
-        "db_size_bytes": _dir_size_bytes(settings.db_path),
+        "db_size_bytes": 0 if is_postgres_target(db_path) else _dir_size_bytes(settings.db_path),
         "uploads_size_bytes": _dir_size_bytes(settings.uploads_dir),
         "backups_size_bytes": _dir_size_bytes(settings.backups_dir),
         "logs_size_bytes": _dir_size_bytes(settings.logs_dir),
@@ -1355,17 +1380,18 @@ def get_ai_and_system_monitoring(
 def get_admin_analytics_payload(db_path: Path, *, actor: AuthenticatedUser) -> dict[str, Any]:
     """Compute aggregate non-sensitive analytics directly from SQLite tables."""
     require_admin(actor, db_path=db_path, resource="admin_analytics")
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
+        day_expr = sql_iso_date_expr(conn, "created_at")
         reg_trends = [
             {"date": str(r["day"]), "count": int(r["cnt"])}
             for r in conn.execute(
-                """
-                SELECT SUBSTR(created_at, 1, 10) AS day, COUNT(*) AS cnt
+                f"""
+                SELECT {day_expr} AS day, COUNT(*) AS cnt
                 FROM users
-                GROUP BY SUBSTR(created_at, 1, 10)
+                GROUP BY {day_expr}
                 ORDER BY day ASC;
-                """
+                """  # noqa: S608 - static dialect expression
             ).fetchall()
         ]
         approval_dist = [
@@ -1477,7 +1503,7 @@ def list_auth_events_admin(
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, min(int(limit), 500)))
 
-    conn = get_connection(db_path, read_only=True)
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         rows = conn.execute(
             f"""

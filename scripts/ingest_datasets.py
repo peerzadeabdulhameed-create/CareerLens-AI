@@ -62,7 +62,8 @@ def main() -> int:
 
     settings = load_settings()
     settings.ensure_runtime_directories()
-    init_database(settings.db_path)
+    db_target = settings if settings.has_postgres_config else settings.db_path
+    init_database(db_target)
 
     raw_path = args.raw_file or (settings.raw_data_dir / "esco_v1_2_1_ict_raw.json")
     if args.fetch_esco or not raw_path.exists():
@@ -92,7 +93,7 @@ def main() -> int:
         f"missing_categories={bundle.summary.missing_categories}"
     )
 
-    result = stage_dataset_bundle(settings.db_path, bundle, actor_username="cli_ingestor")
+    result = stage_dataset_bundle(db_target, bundle, actor_username="cli_ingestor")
     print(
         f"Staged dataset_version_id={result.dataset_version_id} "
         f"(status={result.validation_status}, already_existed={result.already_existed})"
@@ -100,7 +101,7 @@ def main() -> int:
 
     if not args.stage_only:
         activate_dataset_version(
-            settings.db_path,
+            db_target,
             result.dataset_version_id,
             actor_username="cli_ingestor",
         )

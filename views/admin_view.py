@@ -49,6 +49,7 @@ from careerlens.ui.components import (
 from careerlens.ui.runtime import (
     consume_flash_message,
     get_career_matcher_cached,
+    get_db_target,
     get_runtime_settings,
     get_skill_vocabulary_cached,
     load_active_dataset_cached,
@@ -75,7 +76,7 @@ def render_admin_dashboard_page() -> None:
     """Render Module 5 Administrator Dashboard (strictly admin-only, real DB metrics)."""
     settings = get_runtime_settings()
     admin = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("admin",),
         resource="ui:admin_dashboard",
     )
@@ -95,8 +96,8 @@ def render_admin_dashboard_page() -> None:
         badge_text="Module 5 · Restricted Admin Control Center",
     )
 
-    stats = get_extended_admin_dashboard(settings.db_path, settings, actor=admin)
-    analytics = get_admin_analytics_payload(settings.db_path, actor=admin)
+    stats = get_extended_admin_dashboard(get_db_target(settings), settings, actor=admin)
+    analytics = get_admin_analytics_payload(get_db_target(settings), actor=admin)
     latest_bk = stats.get("latest_backup")
     bk_label = str(latest_bk["backup_filename"]) if latest_bk else "No snapshot yet"
 
@@ -201,7 +202,7 @@ def render_admin_dashboard_page() -> None:
     c_app, c_sys = st.columns([1.45, 1.0], gap="medium")
     with c_app:
         st.markdown("**Recent Approvals**")
-        app_hist = list_user_approval_history(settings.db_path, actor=admin, limit=5)
+        app_hist = list_user_approval_history(get_db_target(settings), actor=admin, limit=5)
         if not app_hist:
             st.info("No approval decisions logged yet.")
         else:
@@ -240,7 +241,7 @@ def render_admin_dashboard_page() -> None:
             st.dataframe(pd.DataFrame(recent), use_container_width=True, hide_index=True)
 
     with tab_api:
-        usage = get_api_usage_summary(settings.db_path)
+        usage = get_api_usage_summary(get_db_target(settings))
         if not usage:
             st.info("No external provider calls have been recorded yet.")
         else:
@@ -259,7 +260,8 @@ def render_admin_dashboard_page() -> None:
                 st.selectbox("Max Rows", options=[50, 100, 250], index=0, key="cl_admin_audit_lim")
             )
         events = list_audit_events(
-            settings.db_path,
+            get_db_target(settings),
+            actor=admin,
             limit=limit_opt,
             status_filter=None if status_opt == "All" else status_opt,  # type: ignore[arg-type]
         )
@@ -273,7 +275,7 @@ def render_admin_jobs_page() -> None:
     """Render Module 8 Job Feed Administration (real data, redacted credentials)."""
     settings = get_runtime_settings()
     admin = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("admin",),
         resource="ui:admin_jobs",
     )
@@ -289,7 +291,7 @@ def render_admin_jobs_page() -> None:
         badge_text="Module 8 · Genuine Feed Operations",
     )
 
-    rep = get_job_feed_admin_details(settings.db_path, settings, actor=admin)
+    rep = get_job_feed_admin_details(get_db_target(settings), settings, actor=admin)
     c1, c2 = st.columns([1.2, 1], gap="large")
     with c1:
         st.subheader("Provider Configuration Status (Secrets Redacted)")
@@ -337,7 +339,7 @@ def render_admin_jobs_page() -> None:
         if st.form_submit_button("Refresh Job Feed Now", type="primary"):
             mgr = JobSearchManager(settings)
             outcome = mgr.search_jobs(
-                settings.db_path,
+                get_db_target(settings),
                 JobSearchQuery(
                     keywords=kw.strip(),
                     location="" if city == "All India" else city,
@@ -351,11 +353,11 @@ def render_admin_jobs_page() -> None:
     c_ex1, c_ex2 = st.columns(2)
     with c_ex1:
         if st.button("Purge Expired Listings", use_container_width=True, key="cl_adm_jf_exp"):
-            removed = clear_vacancy_cache(settings.db_path, expired_only=True)
+            removed = clear_vacancy_cache(get_db_target(settings), expired_only=True)
             st.success(f"Purged {removed} expired vacancy record(s).")
     with c_ex2:
         if st.button("Clear All Cached Listings", use_container_width=True, key="cl_adm_jf_clr"):
-            removed = clear_vacancy_cache(settings.db_path, expired_only=False)
+            removed = clear_vacancy_cache(get_db_target(settings), expired_only=False)
             st.success(f"Cleared {removed} cached vacancy record(s).")
 
     if rep["failed_requests"]:
@@ -364,7 +366,7 @@ def render_admin_jobs_page() -> None:
             pd.DataFrame(rep["failed_requests"]), use_container_width=True, hide_index=True
         )
 
-    flagged = list_flagged_internships_for_admin(settings.db_path)
+    flagged = list_flagged_internships_for_admin(get_db_target(settings))
     st.subheader("Held / Flagged Internships Pending Safety Review")
     if flagged:
         f_rows = [
@@ -388,7 +390,7 @@ def render_admin_monitoring_page() -> None:
     """Render Module 9 AI & System Health Monitoring (privacy-safe sanitized logs)."""
     settings = get_runtime_settings()
     admin = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("admin",),
         resource="ui:admin_monitoring",
     )
@@ -404,7 +406,7 @@ def render_admin_monitoring_page() -> None:
         badge_text="Module 9 · Privacy-Safe Telemetry",
     )
 
-    mon = get_ai_and_system_monitoring(settings.db_path, settings, actor=admin)
+    mon = get_ai_and_system_monitoring(get_db_target(settings), settings, actor=admin)
     db_mb = mon["db_size_bytes"] / (1024 * 1024)
     up_mb = mon["uploads_size_bytes"] / (1024 * 1024)
     bk_mb = mon["backups_size_bytes"] / (1024 * 1024)
@@ -497,9 +499,9 @@ def render_admin_monitoring_page() -> None:
             key="cl_admin_test_gemini_btn",
         ):
             with wifi_loading_overlay():
-                vres = verify_gemini_connection(settings, db_path=settings.db_path)
+                vres = verify_gemini_connection(settings, db_path=get_db_target(settings))
             record_audit_event(
-                settings.db_path,
+                get_db_target(settings),
                 user_id=admin.id,
                 actor_username=admin.username,
                 action="admin_test_gemini",
@@ -561,7 +563,7 @@ def render_admin_analytics_page() -> None:
     """Render Module 10 Admin Interactive Analytics across real aggregated database data."""
     settings = get_runtime_settings()
     admin = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("admin",),
         resource="ui:admin_analytics",
     )
@@ -577,7 +579,7 @@ def render_admin_analytics_page() -> None:
         badge_text="Module 10 · Aggregate Platform Intelligence",
     )
 
-    data = get_admin_analytics_payload(settings.db_path, actor=admin)
+    data = get_admin_analytics_payload(get_db_target(settings), actor=admin)
 
     c1, c2 = st.columns(2, gap="large")
     with c1:
@@ -678,7 +680,7 @@ def render_admin_data_management_page() -> None:
     """Render Dataset Versioning, Vacancy Cache & SQLite Backup/Restore."""
     settings = get_runtime_settings()
     admin = require_page_access(
-        settings.db_path,
+        get_db_target(settings),
         allowed_roles=("admin",),
         resource="ui:admin_data",
     )
@@ -703,7 +705,7 @@ def render_admin_data_management_page() -> None:
     )
 
     with tab_ds:
-        versions = list_dataset_versions(settings.db_path)
+        versions = list_dataset_versions(get_db_target(settings))
         if not versions:
             st.warning("No taxonomy dataset versions ingested yet.")
         else:
@@ -738,7 +740,7 @@ def render_admin_data_management_page() -> None:
                 if st.button("Activate Selected Dataset", type="primary", key="cl_admin_ds_act"):
                     try:
                         activate_dataset_version(
-                            settings.db_path,
+                            get_db_target(settings),
                             sel_vid,
                             actor_user_id=admin.id,
                             actor_username=admin.username,
@@ -751,7 +753,7 @@ def render_admin_data_management_page() -> None:
                         st.rerun()
 
     with tab_cache:
-        vac_stats = get_vacancy_analytics_summary(settings.db_path)
+        vac_stats = get_vacancy_analytics_summary(get_db_target(settings))
         st.metric(
             "Currently Active Cached External Vacancies",
             int(vac_stats.get("total_active_vacancies") or 0),
@@ -763,7 +765,7 @@ def render_admin_data_management_page() -> None:
                 use_container_width=True,
                 key="cl_admin_purge_expired",
             ):
-                removed = clear_vacancy_cache(settings.db_path, expired_only=True)
+                removed = clear_vacancy_cache(get_db_target(settings), expired_only=True)
                 st.success(f"Removed {removed} expired vacancy record(s).")
         with c2:
             if st.button(
@@ -771,11 +773,17 @@ def render_admin_data_management_page() -> None:
                 use_container_width=True,
                 key="cl_admin_clear_all_cache",
             ):
-                removed = clear_vacancy_cache(settings.db_path, expired_only=False)
+                removed = clear_vacancy_cache(get_db_target(settings), expired_only=False)
                 st.success(f"Cleared {removed} cached vacancy record(s) from SQLite.")
 
     with tab_bk:
         st.subheader("Create Online Verified SQLite Backup")
+        if settings.has_postgres_config:
+            st.info(
+                "PostgreSQL (Supabase) automated backups are managed in your Supabase project "
+                "dashboard. Local SQLite snapshot creation and restore are disabled in Postgres mode."
+            )
+            return
         if st.button(
             "Create Verified Backup Snapshot",
             type="primary",
@@ -797,7 +805,7 @@ def render_admin_data_management_page() -> None:
                 )
                 st.rerun()
 
-        backups = list_backup_history(settings.db_path, limit=50)
+        backups = list_backup_history(get_db_target(settings), limit=50)
         if not backups:
             st.info("No verified backups recorded yet.")
         else:
