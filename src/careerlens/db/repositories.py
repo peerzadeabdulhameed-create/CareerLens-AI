@@ -763,54 +763,115 @@ def list_user_resumes(
         conn.close()
 
 
+def _is_owner_or_admin_authorized(actor: AuthenticatedUser | None, owner_id: int) -> bool:
+    """Return True when actor satisfies require_owner_or_admin without mutating audit logs."""
+    return (
+        actor is not None
+        and actor.is_active
+        and actor.approval_status == "approved"
+        and (actor.role == "admin" or actor.id == owner_id)
+    )
+
+
+def _fetch_resume_extraction_on_conn(conn: Any, resume_id: int) -> dict[str, Any] | None:
+    """Read and decode latest extraction row for an already-authorized resume_id."""
+    row = conn.execute(
+        """
+        SELECT id, resume_id, user_id, extracted_skills_json, experience_years_min,
+               experience_years_max, experience_snippets_json, education_json,
+               overall_confidence, extractor_version, created_at
+        FROM resume_extractions
+        WHERE resume_id = ?
+        ORDER BY id DESC
+        LIMIT 1;
+        """,
+        (resume_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    item["extracted_skills"] = json.loads(item.pop("extracted_skills_json") or "[]")
+    item["experience_snippets"] = json.loads(item.pop("experience_snippets_json") or "[]")
+    item["education"] = json.loads(item.pop("education_json") or "[]")
+    return item
+
+
+def _fetch_recommendations_on_conn(conn: Any, resume_id: int) -> list[dict[str, Any]]:
+    """Read and decode ranked career recommendations for an already-authorized resume_id."""
+    occ_cols = get_table_columns(conn, "occupations")
+    domain_expr = (
+        "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
+    )
+    origin_expr = (
+        "o.role_origin"
+        if "role_origin" in occ_cols
+        else "'official_occupation' AS role_origin"
+    )
+    rows = conn.execute(
+        f"""
+        SELECT
+            cr.id, cr.resume_id, cr.user_id, cr.occupation_id,
+            o.title AS occupation_title, o.isco_group, o.nco_2015_code,
+            {domain_expr}, {origin_expr},
+            c.name AS category_name,
+            cr.tfidf_similarity, cr.essential_coverage, cr.optional_coverage,
+            cr.overall_match_score, cr.matched_skills_json,
+            cr.missing_essential_skills_json, cr.missing_optional_skills_json,
+            cr.explanation_json, cr.model_version, cr.created_at
+        FROM career_recommendations cr
+        INNER JOIN occupations o ON o.id = cr.occupation_id
+        INNER JOIN it_categories c ON c.id = o.category_id
+        WHERE cr.resume_id = ?
+        ORDER BY cr.overall_match_score DESC, cr.id ASC;
+        """,  # noqa: S608 - static PRAGMA-guarded column expressions
+        (resume_id,),
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["career_domain"] = str(item.get("career_domain") or item.get("category_name") or "")
+        item["role_origin"] = str(item.get("role_origin") or "official_occupation")
+        item["matched_skills"] = json.loads(item.pop("matched_skills_json") or "[]")
+        item["missing_essential_skills"] = json.loads(
+            item.pop("missing_essential_skills_json") or "[]"
+        )
+        item["missing_optional_skills"] = json.loads(
+            item.pop("missing_optional_skills_json") or "[]"
+        )
+        item["explanation"] = json.loads(item.pop("explanation_json") or "{}")
+        results.append(item)
+    return results
+
+
 def get_resume_extraction(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     actor: AuthenticatedUser,
     resume_id: int,
 ) -> dict[str, Any] | None:
-    """Return extracted skills/experience/education for resume_id after ownership check."""
-    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
-    try:
+    """Return extracted skills/experience/education for resume_id in one read-only tx."""
+    denied_owner_id: int | None = None
+    result: dict[str, Any] | None = None
+    with transaction(db_path, read_only=True, context=_actor_ctx(actor)) as conn:
         owner_row = conn.execute(
             "SELECT user_id FROM resumes WHERE id = ?;", (resume_id,)
         ).fetchone()
         if owner_row is None:
             return None
         owner_id = int(owner_row["user_id"])
-    finally:
-        conn.close()
+        if not _is_owner_or_admin_authorized(actor, owner_id):
+            denied_owner_id = owner_id
+        else:
+            result = _fetch_resume_extraction_on_conn(conn, resume_id)
 
-    require_owner_or_admin(
-        actor,
-        owner_id,
-        db_path=db_path,
-        resource=f"extraction:{resume_id}",
-    )
-
-    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
-    try:
-        row = conn.execute(
-            """
-            SELECT id, resume_id, user_id, extracted_skills_json, experience_years_min,
-                   experience_years_max, experience_snippets_json, education_json,
-                   overall_confidence, extractor_version, created_at
-            FROM resume_extractions
-            WHERE resume_id = ?
-            ORDER BY id DESC
-            LIMIT 1;
-            """,
-            (resume_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        item = dict(row)
-        item["extracted_skills"] = json.loads(item.pop("extracted_skills_json") or "[]")
-        item["experience_snippets"] = json.loads(item.pop("experience_snippets_json") or "[]")
-        item["education"] = json.loads(item.pop("education_json") or "[]")
-        return item
-    finally:
-        conn.close()
+    if denied_owner_id is not None:
+        require_owner_or_admin(
+            actor,
+            denied_owner_id,
+            db_path=db_path,
+            resource=f"extraction:{resume_id}",
+        )
+    return result
 
 
 def get_resume_text(
@@ -837,77 +898,82 @@ def get_resume_text(
 
 
 def list_user_recommendations(
-    db_path: Path,
+    db_path: DbTarget,
     *,
     actor: AuthenticatedUser,
     resume_id: int,
 ) -> list[dict[str, Any]]:
-    """Return career recommendations for resume_id after verifying resume ownership."""
-    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
-    try:
+    """Return career recommendations for resume_id in one read-only transaction."""
+    denied_owner_id: int | None = None
+    results: list[dict[str, Any]] = []
+    with transaction(db_path, read_only=True, context=_actor_ctx(actor)) as conn:
         owner_row = conn.execute(
             "SELECT user_id FROM resumes WHERE id = ?;", (resume_id,)
         ).fetchone()
         if owner_row is None:
             return []
         owner_id = int(owner_row["user_id"])
-    finally:
-        conn.close()
+        if not _is_owner_or_admin_authorized(actor, owner_id):
+            denied_owner_id = owner_id
+        else:
+            results = _fetch_recommendations_on_conn(conn, resume_id)
 
-    require_owner_or_admin(
-        actor,
-        owner_id,
-        db_path=db_path,
-        resource=f"recommendations:{resume_id}",
-    )
+    if denied_owner_id is not None:
+        require_owner_or_admin(
+            actor,
+            denied_owner_id,
+            db_path=db_path,
+            resource=f"recommendations:{resume_id}",
+        )
+    return results
 
-    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
-    try:
-        occ_cols = get_table_columns(conn, "occupations")
-        domain_expr = (
-            "o.career_domain" if "career_domain" in occ_cols else "'' AS career_domain"
-        )
-        origin_expr = (
-            "o.role_origin"
-            if "role_origin" in occ_cols
-            else "'official_occupation' AS role_origin"
-        )
-        rows = conn.execute(
-            f"""
-            SELECT
-                cr.id, cr.resume_id, cr.user_id, cr.occupation_id,
-                o.title AS occupation_title, o.isco_group, o.nco_2015_code,
-                {domain_expr}, {origin_expr},
-                c.name AS category_name,
-                cr.tfidf_similarity, cr.essential_coverage, cr.optional_coverage,
-                cr.overall_match_score, cr.matched_skills_json,
-                cr.missing_essential_skills_json, cr.missing_optional_skills_json,
-                cr.explanation_json, cr.model_version, cr.created_at
-            FROM career_recommendations cr
-            INNER JOIN occupations o ON o.id = cr.occupation_id
-            INNER JOIN it_categories c ON c.id = o.category_id
-            WHERE cr.resume_id = ?
-            ORDER BY cr.overall_match_score DESC, cr.id ASC;
-            """,  # noqa: S608 - static PRAGMA-guarded column expressions
+
+def load_resume_bundle(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    resume_id: int,
+    include_text: bool = True,
+    include_extraction: bool = True,
+    include_recommendations: bool = True,
+) -> dict[str, Any]:
+    """Load resume text, extraction, and recommendations in one authorized read-only tx."""
+    denied_owner_id: int | None = None
+    bundle: dict[str, Any] = {
+        "exists": False,
+        "resume_text": None,
+        "extraction": None,
+        "recommendations": [],
+    }
+    select_cols = "user_id, extracted_text" if include_text else "user_id"
+    with transaction(db_path, read_only=True, context=_actor_ctx(actor)) as conn:
+        owner_row = conn.execute(
+            f"SELECT {select_cols} FROM resumes WHERE id = ?;",  # noqa: S608 - static columns
             (resume_id,),
-        ).fetchall()
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            item["career_domain"] = str(item.get("career_domain") or item.get("category_name") or "")
-            item["role_origin"] = str(item.get("role_origin") or "official_occupation")
-            item["matched_skills"] = json.loads(item.pop("matched_skills_json") or "[]")
-            item["missing_essential_skills"] = json.loads(
-                item.pop("missing_essential_skills_json") or "[]"
-            )
-            item["missing_optional_skills"] = json.loads(
-                item.pop("missing_optional_skills_json") or "[]"
-            )
-            item["explanation"] = json.loads(item.pop("explanation_json") or "{}")
-            results.append(item)
-        return results
-    finally:
-        conn.close()
+        ).fetchone()
+        if owner_row is None:
+            return bundle
+        owner_id = int(owner_row["user_id"])
+        if not _is_owner_or_admin_authorized(actor, owner_id):
+            denied_owner_id = owner_id
+        else:
+            bundle["exists"] = True
+            if include_text:
+                raw_text = owner_row["extracted_text"]
+                bundle["resume_text"] = str(raw_text) if raw_text is not None else None
+            if include_extraction:
+                bundle["extraction"] = _fetch_resume_extraction_on_conn(conn, resume_id)
+            if include_recommendations:
+                bundle["recommendations"] = _fetch_recommendations_on_conn(conn, resume_id)
+
+    if denied_owner_id is not None:
+        require_owner_or_admin(
+            actor,
+            denied_owner_id,
+            db_path=db_path,
+            resource=f"resume_bundle:{resume_id}",
+        )
+    return bundle
 
 
 def delete_user_resume(

@@ -12,15 +12,13 @@ import streamlit.components.v1 as components
 
 from careerlens.db.repositories import (
     get_occupation_detail,
-    get_resume_extraction,
-    get_resume_text,
     get_user_career_profile,
     list_job_applications,
     list_learning_roadmap_items,
     list_readiness_history,
     list_skill_assessments,
-    list_user_recommendations,
     list_user_resumes,
+    load_resume_bundle,
     save_readiness_snapshot,
 )
 from careerlens.nlp.intelligence import compute_career_readiness
@@ -212,21 +210,19 @@ def render_dashboard_page() -> None:
     applications = list_job_applications(db_target, actor=user, target_user_id=user.id)
 
     latest_resume = resumes[0] if resumes else None
-    extraction = (
-        get_resume_extraction(db_target, actor=user, resume_id=int(latest_resume["id"]))
-        if latest_resume
-        else None
-    )
-    resume_text = (
-        get_resume_text(db_target, actor=user, resume_id=int(latest_resume["id"]))
-        if latest_resume
-        else None
-    ) or ""
-    recommendations = (
-        list_user_recommendations(db_target, actor=user, resume_id=int(latest_resume["id"]))
-        if latest_resume
-        else []
-    )
+    if latest_resume:
+        resume_bundle = load_resume_bundle(
+            db_target,
+            actor=user,
+            resume_id=int(latest_resume["id"]),
+        )
+        extraction = resume_bundle["extraction"]
+        resume_text = resume_bundle["resume_text"] or ""
+        recommendations = resume_bundle["recommendations"]
+    else:
+        extraction = None
+        resume_text = ""
+        recommendations = []
     cached_vacancies = list_cached_vacancies(db_target, limit=25)
     top_rec = recommendations[0] if recommendations else None
 

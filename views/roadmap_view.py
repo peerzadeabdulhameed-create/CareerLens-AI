@@ -13,13 +13,12 @@ from careerlens.constants import INDIAN_IT_HUBS, IT_CATEGORY_NAMES
 from careerlens.db.repositories import (
     delete_learning_roadmap,
     get_occupation_detail,
-    get_resume_extraction,
-    get_resume_text,
     get_user_career_profile,
     list_learning_roadmap_items,
     list_skill_assessments,
     list_user_recommendations,
     list_user_resumes,
+    load_resume_bundle,
     save_learning_roadmap_items,
     save_skill_assessment,
     update_roadmap_item_progress,
@@ -659,16 +658,20 @@ def render_roadmap_page() -> None:
     if selected_rid not in [int(r["id"]) for r in resumes]:
         selected_rid = int(resumes[0]["id"]) if resumes else None
 
-    ext_dict = (
-        get_resume_extraction(db_target, actor=user, resume_id=selected_rid)
-        if selected_rid is not None
-        else None
-    )
-    resume_text = (
-        get_resume_text(db_target, actor=user, resume_id=selected_rid)
-        if selected_rid is not None
-        else None
-    ) or ""
+    if selected_rid is not None:
+        resume_bundle = load_resume_bundle(
+            db_target,
+            actor=user,
+            resume_id=selected_rid,
+            include_recommendations=bool(all_occs),
+        )
+        ext_dict = resume_bundle["extraction"]
+        resume_text = resume_bundle["resume_text"] or ""
+        recs: list[dict[str, Any]] = resume_bundle["recommendations"]
+    else:
+        ext_dict = None
+        resume_text = ""
+        recs = []
     vocab = get_skill_vocabulary_cached(db_str, version_key)
     merged_ext = merge_self_assessed_skills(
         _rebuild_extraction(ext_dict),
@@ -789,10 +792,6 @@ def render_roadmap_page() -> None:
             else:
                 set_flash_message("Career profile and self-assessment saved cleanly.")
                 st.rerun()
-
-    recs: list[dict[str, Any]] = []
-    if all_occs and selected_rid is not None:
-        recs = list_user_recommendations(db_target, actor=user, resume_id=selected_rid)
 
     with tab_roadmap:
         if not all_occs:

@@ -17,13 +17,11 @@ from careerlens.analytics.career_analytics_charts import (
 )
 from careerlens.constants import IT_CATEGORY_NAMES
 from careerlens.db.repositories import (
-    get_resume_extraction,
-    get_resume_text,
     get_user_career_profile,
     list_learning_roadmap_items,
     list_skill_assessments,
-    list_user_recommendations,
     list_user_resumes,
+    load_resume_bundle,
 )
 from careerlens.nlp.intelligence import compute_career_readiness
 from careerlens.nlp.matcher import SCORE_DISCLAIMER
@@ -218,11 +216,10 @@ def render_analytics_page() -> None:
             sel_col2 = st.container()
 
         st.session_state[SESSION_SELECTED_RESUME_ID] = selected_rid
-        recommendations = list_user_recommendations(
-            db_target, actor=user, resume_id=selected_rid
-        )
-        extraction_dict = get_resume_extraction(db_target, actor=user, resume_id=selected_rid)
-        resume_text = get_resume_text(db_target, actor=user, resume_id=selected_rid) or ""
+        resume_bundle = load_resume_bundle(db_target, actor=user, resume_id=selected_rid)
+        recommendations = resume_bundle["recommendations"]
+        extraction_dict = resume_bundle["extraction"]
+        resume_text = resume_bundle["resume_text"] or ""
         if extraction_dict:
             det_names = [
                 str(s.get("display_name") or s.get("canonical_label") or "").strip()

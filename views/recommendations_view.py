@@ -11,12 +11,10 @@ from careerlens.analytics.charts import (
     build_skill_category_radar_figure,
 )
 from careerlens.db.repositories import (
-    get_resume_extraction,
-    get_resume_text,
     get_user_career_profile,
     list_learning_roadmap_items,
-    list_user_recommendations,
     list_user_resumes,
+    load_resume_bundle,
     save_learning_roadmap_items,
     upsert_user_career_profile,
 )
@@ -423,16 +421,21 @@ def render_recommendations_page() -> None:
             key="cl_rec_blend_profile",
         )
 
-    extraction_dict = (
-        get_resume_extraction(db_target, actor=user, resume_id=selected_resume_id)
-        if selected_resume_id is not None
-        else None
-    )
-    resume_text = (
-        get_resume_text(db_target, actor=user, resume_id=selected_resume_id)
-        if selected_resume_id is not None
-        else None
-    ) or ""
+    need_stored_recs = not (blend_profile or selected_resume_id is None)
+    if selected_resume_id is not None:
+        resume_bundle = load_resume_bundle(
+            db_target,
+            actor=user,
+            resume_id=int(selected_resume_id),
+            include_recommendations=need_stored_recs,
+        )
+        extraction_dict = resume_bundle["extraction"]
+        resume_text = resume_bundle["resume_text"] or ""
+        stored_recommendations: list[dict[str, Any]] = resume_bundle["recommendations"]
+    else:
+        extraction_dict = None
+        resume_text = ""
+        stored_recommendations = []
 
     if blend_profile or selected_resume_id is None:
         with wifi_loading_overlay():
@@ -486,11 +489,7 @@ def render_recommendations_page() -> None:
             }
             effective_resume_text = effective_text
     else:
-        recommendations = list_user_recommendations(
-            db_target,
-            actor=user,
-            resume_id=int(selected_resume_id),
-        )
+        recommendations = stored_recommendations
         effective_ext_dict = extraction_dict or {}
         effective_resume_text = resume_text
 

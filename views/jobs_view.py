@@ -24,8 +24,8 @@ from careerlens.db.repositories import (
     list_job_applications,
     list_learning_roadmap_items,
     list_saved_jobs,
-    list_user_recommendations,
     list_user_resumes,
+    load_resume_bundle,
     remove_saved_job,
     save_user_job,
     update_job_application_status,
@@ -150,8 +150,16 @@ def _build_candidate_match_context(
     for res in resumes:
         if res["extraction_status"] == "success":
             rid = int(res["id"])
-            ext_data = get_resume_extraction(db_path, actor=user, resume_id=rid)
-            recs = list_user_recommendations(db_path, actor=user, resume_id=rid)
+            bundle = load_resume_bundle(
+                db_path,
+                actor=user,
+                resume_id=rid,
+                include_text=False,
+                include_extraction=True,
+                include_recommendations=True,
+            )
+            ext_data = bundle["extraction"]
+            recs = bundle["recommendations"]
             top_roles = [str(r["occupation_title"]) for r in recs[:3]]
             pref_cats = [str(r["category_name"]) for r in recs[:3]]
             break

@@ -13,11 +13,9 @@ import streamlit as st
 from careerlens.db.repositories import (
     delete_user_resume,
     download_user_resume,
-    get_resume_extraction,
-    get_resume_text,
     get_user_career_profile,
-    list_user_recommendations,
     list_user_resumes,
+    load_resume_bundle,
     update_resume_extracted_skills,
     upsert_user_career_profile,
 )
@@ -1016,18 +1014,22 @@ def render_resume_page() -> None:
     selected_ok = (
         selected_meta is not None and selected_meta.get("extraction_status") == "success"
     )
-    recs_preview = (
-        list_user_recommendations(
-            get_db_target(settings), actor=user, resume_id=selected_id
+    if selected_id is not None:
+        resume_bundle = load_resume_bundle(
+            get_db_target(settings),
+            actor=user,
+            resume_id=selected_id,
+            include_text=selected_ok,
+            include_extraction=selected_ok,
+            include_recommendations=True,
         )
-        if selected_id is not None
-        else []
-    )
-    ext_preview = (
-        get_resume_extraction(get_db_target(settings), actor=user, resume_id=selected_id)
-        if selected_ok and selected_id is not None
-        else None
-    )
+        recs_preview = resume_bundle["recommendations"]
+        ext_preview = resume_bundle["extraction"] if selected_ok else None
+        text_preview = (resume_bundle["resume_text"] or "") if selected_ok else ""
+    else:
+        recs_preview = []
+        ext_preview = None
+        text_preview = ""
     has_confirmed_skill = bool(
         ext_preview
         and any(
@@ -1243,12 +1245,8 @@ def render_resume_page() -> None:
         )
         return
 
-    resume_text = (
-        get_resume_text(get_db_target(settings), actor=user, resume_id=int(selected_meta["id"])) or ""
-    )
-    ext = ext_preview or get_resume_extraction(
-        get_db_target(settings), actor=user, resume_id=int(selected_meta["id"])
-    )
+    resume_text = text_preview
+    ext = ext_preview
     if ext is None:
         _render_file_strip_and_history()
         st.warning("No structured analysis record found for this resume.")
