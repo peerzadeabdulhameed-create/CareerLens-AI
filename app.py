@@ -51,6 +51,7 @@ from views.recommendations_view import render_recommendations_page  # noqa: E402
 from views.resume_view import render_resume_page  # noqa: E402
 from views.roadmap_view import render_roadmap_page  # noqa: E402
 
+from careerlens.db.connection import is_db_unavailable_error  # noqa: E402
 from careerlens.db.repositories import get_user_career_profile  # noqa: E402
 from careerlens.ui.components import (  # noqa: E402
     inject_global_styles,
@@ -59,8 +60,10 @@ from careerlens.ui.components import (  # noqa: E402
     render_post_login_brand_reveal,
 )
 from careerlens.ui.runtime import (  # noqa: E402
+    DB_ERROR_SESSION_KEY,
     clear_authenticated_motion_chrome,
     db_target_cache_key,
+    format_db_unavailable_message,
     get_current_user,
     get_db_target,
     get_runtime_settings,
@@ -78,8 +81,20 @@ def main() -> None:
     db_target = get_db_target(settings)
     inject_global_styles(settings.project_root / "assets" / "styles.css")
 
-    user = get_current_user(db_target)
-    dataset = load_active_dataset_cached(db_target_cache_key(settings))
+    db_error = str(st.session_state.get(DB_ERROR_SESSION_KEY) or "").strip()
+    if db_error:
+        user = None
+        dataset = None
+    else:
+        user = get_current_user(db_target)
+        try:
+            dataset = load_active_dataset_cached(db_target_cache_key(settings))
+        except Exception as exc:
+            if not is_db_unavailable_error(exc):
+                raise
+            st.session_state[DB_ERROR_SESSION_KEY] = format_db_unavailable_message(settings, exc)
+            user = None
+            dataset = None
 
     showing_onboarding = False
     if user is None:

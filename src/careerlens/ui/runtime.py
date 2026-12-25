@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,7 @@ from careerlens.db.connection import (
     DbContext,
     DbTarget,
     database_exists,
+    is_db_unavailable_error,
     is_operational_error,
     rls_context,
     transaction,
@@ -44,7 +46,7 @@ from careerlens.security.auth import (
     record_auth_event,
     require_role,
 )
-from careerlens.security.logging_utils import setup_logging
+from careerlens.security.logging_utils import redact_sensitive_text, setup_logging
 from careerlens.ui.components import (
     build_careerlens_logo_svg,
     build_wifi_loader_overlay_html,
@@ -110,18 +112,54 @@ def _bootstrap_public_dataset_if_empty(settings: AppSettings) -> None:
     )
 
 
+DB_ERROR_SESSION_KEY = "_cl_db_error"
+
+
+def format_db_unavailable_message(settings: AppSettings, exc: BaseException) -> str:
+    """Return a clean, secret-free user message describing a backend database outage."""
+    safe_detail = redact_sensitive_text(str(exc), extra_secrets=settings.secret_values())
+    lowered = safe_detail.lower()
+    if "missing required tables" in lowered or "migrations require" in lowered or "untracked" in lowered:
+        return (
+            "Database schema is not initialized yet. Please apply PostgreSQL migrations "
+            "and reload the page."
+        )
+    if settings.has_postgres_config:
+        return (
+            "Database connection is temporarily unavailable (PostgreSQL). "
+            "Please verify database configuration and retry in a moment."
+        )
+    return (
+        "Database is temporarily unavailable. Please check local storage permissions "
+        "and retry in a moment."
+    )
+
+
 @st.cache_resource(show_spinner=False)
-def _init_runtime_for_target(
+def _init_settings_for_target(
     db_override: str,
     env_override: str,
     uploads_override: str,
     backups_override: str,
     secrets_fingerprint: str = "",
 ) -> AppSettings:
-    """Load settings, ensure directories/schema/dataset exist, and attach redacted file logging."""
+    """Load validated settings, ensure runtime directories exist, and attach redacted logging."""
     del db_override, env_override, uploads_override, backups_override, secrets_fingerprint
     settings = load_settings()
     settings.ensure_runtime_directories()
+    setup_logging(settings)
+    return settings
+
+
+@st.cache_resource(show_spinner=False)
+def _init_db_for_target(
+    db_cache_key: str,
+    env_override: str,
+    secrets_fingerprint: str = "",
+) -> bool:
+    """Initialize database schema and taxonomy once per target; exceptions are not cached."""
+    del db_cache_key, env_override, secrets_fingerprint
+    settings = load_settings()
     db_target = get_db_target(settings)
     init_database(db_target)
     if settings.env != "testing":
@@ -132,24 +170,72 @@ def _init_runtime_for_target(
         )
         if loaded is None:
             _bootstrap_public_dataset_if_empty(settings)
-    setup_logging(settings)
+    return True
+
+
+def ensure_runtime_database_ready(
+    settings: AppSettings,
+    *,
+    clear_existing_error: bool = True,
+) -> str | None:
+    """Ensure the active database schema/dataset is ready; return a safe error message if down."""
+    env_override = os.environ.get("CAREERLENS_ENV", "")
+    secrets_fp = compute_runtime_secrets_fingerprint()
+    try:
+        _init_db_for_target(db_target_cache_key(settings), env_override, secrets_fp)
+    except Exception as exc:
+        if not is_db_unavailable_error(exc):
+            raise
+        safe_err = redact_sensitive_text(str(exc), extra_secrets=settings.secret_values())
+        logging.getLogger(__name__).warning(
+            "Database initialization unavailable (%s): %s",
+            type(exc).__name__,
+            safe_err[:300],
+        )
+        msg = format_db_unavailable_message(settings, exc)
+        st.session_state[DB_ERROR_SESSION_KEY] = msg
+        return msg
+    if clear_existing_error:
+        st.session_state.pop(DB_ERROR_SESSION_KEY, None)
+    return None
+
+
+@st.cache_resource(show_spinner=False)
+def _init_runtime_for_target(
+    db_override: str,
+    env_override: str,
+    uploads_override: str,
+    backups_override: str,
+    secrets_fingerprint: str = "",
+) -> AppSettings:
+    """Load settings, ensure directories/schema/dataset exist, and attach redacted file logging."""
+    settings = _init_settings_for_target(
+        db_override,
+        env_override,
+        uploads_override,
+        backups_override,
+        secrets_fingerprint,
+    )
+    _init_db_for_target(db_target_cache_key(settings), env_override, secrets_fingerprint)
     return settings
 
 
-def get_runtime_settings() -> AppSettings:
-    """Return validated runtime settings scoped by active environment overrides."""
+def get_runtime_settings(*, clear_db_error: bool = True) -> AppSettings:
+    """Return validated runtime settings; degrades gracefully to login UI if DB is unreachable."""
     db_override = os.environ.get("CAREERLENS_DB_PATH", "")
     env_override = os.environ.get("CAREERLENS_ENV", "")
     uploads_override = os.environ.get("CAREERLENS_UPLOADS_DIR", "")
     backups_override = os.environ.get("CAREERLENS_BACKUPS_DIR", "")
     secrets_fp = compute_runtime_secrets_fingerprint()
-    return _init_runtime_for_target(
+    settings = _init_settings_for_target(
         db_override,
         env_override,
         uploads_override,
         backups_override,
         secrets_fp,
     )
+    ensure_runtime_database_ready(settings, clear_existing_error=clear_db_error)
+    return settings
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -344,7 +430,19 @@ def get_current_user(db_path: DbTarget) -> AuthenticatedUser | None:
         except ValueError:
             pass
 
-    user = get_user_by_id(db_path, raw_id)
+    try:
+        user = get_user_by_id(db_path, raw_id)
+    except Exception as exc:
+        if is_db_unavailable_error(exc):
+            logging.getLogger(__name__).warning(
+                "Session user lookup failed because database is unavailable (%s).",
+                type(exc).__name__,
+            )
+            st.session_state[DB_ERROR_SESSION_KEY] = (
+                "Database connection is temporarily unavailable. Please sign in again once connectivity recovers."
+            )
+            return None
+        raise
     if user is None or not user.is_active or user.approval_status != "approved":
         sign_out_session()
         return None

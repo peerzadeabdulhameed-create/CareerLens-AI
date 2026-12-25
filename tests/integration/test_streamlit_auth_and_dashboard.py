@@ -507,3 +507,241 @@ def test_auth_postgres_empty_db_and_count_error_handling(
     )
     assert res_err.authenticated is False
     assert res_err.status_message == "Invalid credentials."
+
+
+def test_login_page_renders_first_even_when_database_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """App cold-start and auth submissions render the login UI cleanly if DB is down."""
+    import psycopg
+    import streamlit as st
+
+    from careerlens.config import load_settings
+    from careerlens.ui import runtime as runtime_mod
+    from views import auth_view
+
+    st.cache_resource.clear()
+    st.cache_data.clear()
+
+    secret_pw = "SuperSecretPgPass99!"
+    monkeypatch.setenv("CAREERLENS_ENV", "testing")
+    monkeypatch.setenv("CAREERLENS_DB_BACKEND", "postgres")
+    monkeypatch.setenv(
+        "CAREERLENS_DB_URL",
+        f"postgresql://careerlens_app_user:{secret_pw}@127.0.0.1:59999/postgres",
+    )
+    monkeypatch.setenv("CAREERLENS_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("CAREERLENS_BACKUPS_DIR", str(tmp_path / "backups"))
+
+    monkeypatch.setattr(
+        runtime_mod,
+        "init_database",
+        lambda _target: (_ for _ in ()).throw(
+            psycopg.OperationalError(f"connection failed password={secret_pw}")
+        ),
+    )
+
+    try:
+        at = AppTest.from_file(APP_FILE, default_timeout=20)
+        at.run()
+        assert not at.exception
+        db_err = str(at.session_state["_cl_db_error"] or "")
+        assert "temporarily unavailable" in db_err.lower()
+        assert secret_pw not in db_err
+        assert len(at.tabs) == 0
+
+        # Submitting login during DB outage returns clean error result instead of crashing
+        pg_settings = load_settings(project_root=tmp_path)
+        monkeypatch.setattr(
+            auth_view,
+            "authenticate_user",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                psycopg.OperationalError(f"timeout password={secret_pw}")
+            ),
+        )
+        out = auth_view.dispatch_auth_submission(
+            pg_settings,
+            {"action": "login", "identifier": "student", "password": "SomePassword123!"},
+            session={},
+            settings=pg_settings,
+        )
+        assert out.authenticated is False
+        assert out.status_kind == "error"
+        assert "temporarily unavailable" in out.status_message.lower()
+        assert secret_pw not in out.status_message
+    finally:
+        st.cache_resource.clear()
+        st.cache_data.clear()
+
+
+def test_db_error_banner_preserved_and_recovers_after_init_succeeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DB_ERROR_SESSION_KEY survives into render_auth_page and clears on recovery rerun."""
+    import psycopg
+    import streamlit as st
+
+    from careerlens.db.schema import init_database
+    from careerlens.ui import runtime as runtime_mod
+    from views import auth_view
+
+    st.cache_resource.clear()
+    st.cache_data.clear()
+
+    db_path = tmp_path / "recover_after_outage.db"
+    monkeypatch.setenv("CAREERLENS_DB_PATH", str(db_path))
+    monkeypatch.setenv("CAREERLENS_ENV", "testing")
+    monkeypatch.setenv("CAREERLENS_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("CAREERLENS_BACKUPS_DIR", str(tmp_path / "backups"))
+
+    # 1. Transient failure in load_active_dataset_cached after init succeeds must reach login UI
+    captured_props: dict[str, Any] = {}
+    monkeypatch.setattr(
+        auth_view,
+        "_careerlens_auth_component",
+        lambda **kwargs: (captured_props.update(kwargs), None)[1],
+    )
+    monkeypatch.setattr(
+        runtime_mod,
+        "get_active_dataset_metadata",
+        lambda _target: (_ for _ in ()).throw(
+            psycopg.OperationalError("transient dataset query failure")
+        ),
+    )
+
+    try:
+        at_transient = AppTest.from_file(APP_FILE, default_timeout=20)
+        at_transient.run()
+        assert not at_transient.exception
+        assert str(at_transient.session_state["_cl_db_error"] or "") != ""
+        assert captured_props.get("status_kind") == "error"
+        assert "temporarily unavailable" in str(captured_props.get("status_message") or "").lower()
+
+        # 2. Failed init_database must not be cached; subsequent rerun clears _cl_db_error cleanly
+        st.cache_resource.clear()
+        st.cache_data.clear()
+        captured_props.clear()
+
+        should_fail = {"flag": True}
+        real_init = init_database
+
+        def _flaky_init(target: Any) -> None:
+            if should_fail["flag"]:
+                raise psycopg.OperationalError("startup outage")
+            real_init(target)
+
+        monkeypatch.setattr(runtime_mod, "init_database", _flaky_init)
+        monkeypatch.setattr(runtime_mod, "get_active_dataset_metadata", lambda _target: None)
+
+        at_recover = AppTest.from_file(APP_FILE, default_timeout=20)
+        at_recover.run()
+        assert not at_recover.exception
+        assert "temporarily unavailable" in str(at_recover.session_state["_cl_db_error"]).lower()
+        assert captured_props.get("status_kind") == "error"
+
+        should_fail["flag"] = False
+        captured_props.clear()
+        at_recover.run()
+        assert not at_recover.exception
+        assert "_cl_db_error" not in at_recover.session_state
+        assert captured_props.get("status_kind") == "info"
+        assert "No user accounts exist" in str(captured_props.get("status_message") or "")
+    finally:
+        st.cache_resource.clear()
+        st.cache_data.clear()
+
+
+def test_registration_and_recovery_handle_database_outage_gracefully(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Registration and password-recovery submissions fail cleanly without leaking secrets."""
+    import psycopg
+
+    from careerlens.config import load_settings
+    from views import auth_view
+
+    secret_pw = "SuperSecretPgPass99!"
+    pg_settings = load_settings(
+        project_root=tmp_path,
+        environ={
+            "CAREERLENS_ENV": "testing",
+            "CAREERLENS_DB_BACKEND": "postgres",
+            "CAREERLENS_DB_URL": (
+                f"postgresql://careerlens_app_user:{secret_pw}@127.0.0.1:59999/postgres"
+            ),
+        },
+    )
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise psycopg.OperationalError(f"db down password={secret_pw}")
+
+    monkeypatch.setattr(auth_view, "register_user", _boom)
+    monkeypatch.setattr(auth_view, "get_system_settings_map", _boom)
+    monkeypatch.setattr(auth_view, "request_password_reset_otp", _boom)
+    monkeypatch.setattr(auth_view, "verify_password_reset_otp", _boom)
+    monkeypatch.setattr(auth_view, "complete_otp_password_reset", _boom)
+    monkeypatch.setattr(auth_view, "redeem_password_reset_token", _boom)
+
+    cases = (
+        (
+            "register",
+            {
+                "action": "register",
+                "full_name": "Test Student",
+                "username": "teststudent",
+                "email": "teststudent@example.in",
+                "password": "ValidPassword123!",
+                "confirm_password": "ValidPassword123!",
+                "terms_accepted": True,
+            },
+            "register",
+        ),
+        (
+            "recover",
+            {"action": "recover_request_otp", "email": "teststudent@example.in"},
+            "recover",
+        ),
+        (
+            "recover",
+            {"action": "recover_verify_otp", "otp_code": "123456"},
+            "recover",
+        ),
+        (
+            "recover",
+            {
+                "action": "recover_complete_otp",
+                "new_password": "NewPassword456!",
+                "confirm_password": "NewPassword456!",
+            },
+            "recover",
+        ),
+        (
+            "recover",
+            {
+                "action": "recover",
+                "identifier": "teststudent",
+                "token": "tok_dummy",
+                "new_password": "NewPassword456!",
+                "confirm_password": "NewPassword456!",
+            },
+            "recover",
+        ),
+    )
+
+    for start_mode, payload, expected_mode in cases:
+        state: dict[str, Any] = {"cl_auth_view_mode": start_mode}
+        res = auth_view.dispatch_auth_submission(
+            pg_settings,
+            payload,
+            session=state,
+            settings=pg_settings,
+        )
+        assert res.authenticated is False
+        assert res.mode == expected_mode
+        assert res.status_kind == "error"
+        assert "temporarily unavailable" in res.status_message.lower()
+        assert secret_pw not in res.status_message
+        assert state["_cl_db_error"] == res.status_message

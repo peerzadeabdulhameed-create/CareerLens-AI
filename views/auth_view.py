@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ from careerlens.constants import (
     PASSWORD_RESET_OTP_RESEND_COOLDOWN_SECONDS,
 )
 from careerlens.db.admin_ops import get_system_settings_map
-from careerlens.db.connection import DbTarget
+from careerlens.db.connection import DbTarget, is_db_unavailable_error
 from careerlens.security.auth import (
     AccountLockedError,
     AccountRejectedError,
@@ -41,9 +42,12 @@ from careerlens.security.auth import (
     verify_password_reset_otp,
 )
 from careerlens.security.email_provider import EmailDeliveryProvider
+from careerlens.security.logging_utils import redact_sensitive_text
 from careerlens.ui.components import esc, render_hero
 from careerlens.ui.runtime import (
+    DB_ERROR_SESSION_KEY,
     consume_flash_message,
+    format_db_unavailable_message,
     get_current_user,
     get_db_target,
     get_runtime_settings,
@@ -117,6 +121,50 @@ def dispatch_auth_submission(
     resolved_settings = settings or (
         db_path if isinstance(db_path, AppSettings) else load_settings()
     )
+    try:
+        return _dispatch_auth_submission_inner(
+            db_path,
+            payload,
+            state=state,
+            resolved_settings=resolved_settings,
+            session=session,
+            email_provider=email_provider,
+        )
+    except Exception as exc:
+        if not is_db_unavailable_error(exc):
+            raise
+        safe_err = redact_sensitive_text(str(exc), extra_secrets=resolved_settings.secret_values())
+        logging.getLogger(__name__).warning(
+            "Auth submission failed because database is unavailable (%s): %s",
+            type(exc).__name__,
+            safe_err[:300],
+        )
+        cur_mode = str(state.get(_AUTH_MODE_KEY) or "login")
+        if cur_mode not in {"login", "register", "recover"}:
+            cur_mode = "login"
+        msg = format_db_unavailable_message(resolved_settings, exc)
+        state[DB_ERROR_SESSION_KEY] = msg
+        res = AuthDispatchResult(
+            mode=cur_mode,
+            status_kind="error",
+            status_message=msg,
+            mfa_required=bool(state.get(_MFA_CHALLENGE_KEY)),
+            should_rerun=True,
+        )
+        state[_AUTH_STATUS_KEY] = (res.status_kind, res.status_message)
+        return res
+
+
+def _dispatch_auth_submission_inner(
+    db_path: DbTarget,
+    payload: dict[str, Any],
+    *,
+    state: Any,
+    resolved_settings: AppSettings,
+    session: Any | None = None,
+    email_provider: EmailDeliveryProvider | None = None,
+) -> AuthDispatchResult:
+    """Execute validated auth submission against SQLite or PostgreSQL."""
     action = str(payload.get("action") or "").strip().lower()
 
     if action == "mode":
@@ -546,10 +594,22 @@ def dispatch_auth_submission(
 
 def render_auth_page() -> None:
     """Render full-viewport unified split-screen CareerLens AI authentication experience."""
-    settings = get_runtime_settings()
+    pre_existing_db_error = str(st.session_state.get(DB_ERROR_SESSION_KEY) or "").strip()
+    settings = get_runtime_settings(clear_db_error=not pre_existing_db_error)
     db_target = get_db_target(settings)
 
-    existing_user = get_current_user(db_target)
+    db_error = (
+        str(st.session_state.get(DB_ERROR_SESSION_KEY) or "").strip() or pre_existing_db_error
+    )
+    existing_user = None
+    if not db_error:
+        try:
+            existing_user = get_current_user(db_target)
+        except Exception as exc:
+            if not is_db_unavailable_error(exc):
+                raise
+            db_error = format_db_unavailable_message(settings, exc)
+            st.session_state[DB_ERROR_SESSION_KEY] = db_error
     if existing_user is not None:
         st.success(f"Signed in as {existing_user.full_name} (@{existing_user.username}).")
         return
@@ -572,7 +632,32 @@ def render_auth_page() -> None:
     else:
         status_kind, status_message = "", ""
 
-    sys_cfg = get_system_settings_map(db_target)
+    sys_cfg: dict[str, str] = {}
+    if not db_error:
+        try:
+            sys_cfg = get_system_settings_map(db_target)
+        except Exception as exc:
+            if not is_db_unavailable_error(exc):
+                raise
+            db_error = format_db_unavailable_message(settings, exc)
+            st.session_state[DB_ERROR_SESSION_KEY] = db_error
+
+    if db_error:
+        status_kind, status_message = "error", db_error
+    elif not status_message and mode == "login":
+        user_count = count_registered_users(db_target)
+        if user_count == 0:
+            status_kind = "info"
+            status_message = (
+                "No user accounts exist in this deployment's database yet. "
+                "Click 'Create account' below to register your first account."
+            )
+        elif user_count < 0:
+            status_kind = "error"
+            status_message = (
+                "Database connection is temporarily unavailable. "
+                "Please verify database settings and retry in a moment."
+            )
     recover_step = str(st.session_state.get(_OTP_STEP_KEY) or "email")
     if recover_step not in {"email", "verify", "reset"}:
         recover_step = "email"

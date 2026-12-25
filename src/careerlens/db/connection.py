@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -33,6 +34,7 @@ __all__ = [
     "get_connection",
     "get_table_columns",
     "is_db_connection",
+    "is_db_unavailable_error",
     "is_integrity_error",
     "is_operational_error",
     "is_postgres_connection",
@@ -72,6 +74,24 @@ def is_operational_error(exc: BaseException) -> bool:
         return True
     _, _, pg_op = get_pg_exception_types()
     return isinstance(exc, pg_op)
+
+
+def is_db_unavailable_error(exc: BaseException) -> bool:
+    """Return True when exc indicates the database backend is unreachable or uninitialized."""
+    if is_integrity_error(exc):
+        return False
+    if is_operational_error(exc) or isinstance(exc, (sqlite3.DatabaseError, OSError, TimeoutError)):
+        return True
+    try:
+        psycopg = importlib.import_module("psycopg")
+        if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+            return True
+    except ImportError:
+        pass
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return "postgresql" in msg or "psycopg" in msg or "supabase" in msg or "migration" in msg
+    return False
 
 
 def database_exists(target: DbTarget) -> bool:
