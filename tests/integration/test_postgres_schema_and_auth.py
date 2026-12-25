@@ -10,7 +10,7 @@ import pytest
 
 from careerlens.config import load_settings
 from careerlens.data_pipeline.ingestor import get_active_dataset_summary
-from careerlens.db.repositories import get_privacy_preferences
+from careerlens.db.repositories import get_privacy_preferences, list_active_occupations
 from careerlens.db.schema import EXPECTED_TABLES, init_database
 from careerlens.nlp.matcher import load_active_occupation_profiles
 from careerlens.security.auth import (
@@ -138,3 +138,28 @@ def test_postgres_schema_auth_and_otp_reset() -> None:
         get_active_dataset_summary(settings), dict
     )
     assert isinstance(load_active_occupation_profiles(settings), tuple)
+
+
+def test_postgres_list_active_occupations_filters_and_grouping() -> None:
+    """Verify list_active_occupations satisfies strict PostgreSQL GROUP BY across filters."""
+    settings = _pg_settings_or_skip()
+
+    unfiltered = list_active_occupations(settings)
+    assert isinstance(unfiltered, list)
+    for row in unfiltered:
+        assert "category_name" in row
+        assert "category_slug" in row
+        assert "version_tag" in row
+        assert isinstance(int(row["essential_skill_count"]), int)
+        assert isinstance(int(row["optional_skill_count"]), int)
+
+    cat_name = unfiltered[0]["category_name"] if unfiltered else "Software Engineering"
+    by_category = list_active_occupations(settings, category_name=cat_name)
+    assert isinstance(by_category, list)
+    assert all(r["category_name"] == cat_name for r in by_category)
+
+    search_term = unfiltered[0]["title"].split()[0] if unfiltered else "developer"
+    by_search = list_active_occupations(settings, search_query=search_term)
+    assert isinstance(by_search, list)
+    if unfiltered:
+        assert len(by_search) >= 1

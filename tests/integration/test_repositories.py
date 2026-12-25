@@ -341,3 +341,56 @@ def test_admin_repositories_and_create_admin_cli(tmp_path: Path) -> None:
     set_user_active_status(db_path, actor=admin, target_user_id=user.id, is_active=False)
     with pytest.raises(AuthenticationError):
         authenticate_user(db_path, identifier="regular_user", password="UserPass1")
+
+
+def test_list_active_occupations_pg_group_by_and_ordering_regression(tmp_path: Path) -> None:
+    """Ensure list_active_occupations preserves metadata/counts/order and strict PG GROUP BY."""
+    import inspect
+
+    db_path = tmp_path / "repo_occ_groupby.db"
+    init_database(db_path)
+    _seed_sample_taxonomy(db_path)
+
+    # Confirm exact SQL clause includes joined non-aggregated columns (no bare GROUP BY o.id)
+    src = inspect.getsource(list_active_occupations)
+    assert "GROUP BY o.id, c.id, c.name, c.slug, c.display_order, dv.id, dv.version_tag" in src
+    assert "GROUP BY o.id\n" not in src
+
+    categories = list_it_categories(db_path)
+    cat_by_name = {c["name"]: c for c in categories}
+
+    all_occs = list_active_occupations(db_path)
+    assert len(all_occs) == 2
+
+    # Verify ordering matches (display_order ASC, title ASC)
+    sort_keys = [(cat_by_name[o["category_name"]]["display_order"], o["title"]) for o in all_occs]
+    assert sort_keys == sorted(sort_keys)
+
+    by_title = {o["title"]: o for o in all_occs}
+    py_dev = by_title["Python Developer"]
+    assert py_dev["category_name"] == "Python Development"
+    assert py_dev["category_slug"] == cat_by_name["Python Development"]["slug"]
+    assert py_dev["version_tag"] == "v1"
+    assert py_dev["essential_skill_count"] == 1
+    assert py_dev["optional_skill_count"] == 1
+
+    cyber = by_title["Cyber Incident Responder"]
+    assert cyber["category_name"] == "Cybersecurity"
+    assert cyber["category_slug"] == cat_by_name["Cybersecurity"]["slug"]
+    assert cyber["version_tag"] == "v1"
+    assert cyber["essential_skill_count"] == 1
+    assert cyber["optional_skill_count"] == 0
+
+    # Category-only filter
+    cat_filtered = list_active_occupations(db_path, category_name="Cybersecurity")
+    assert [o["title"] for o in cat_filtered] == ["Cyber Incident Responder"]
+
+    # Search-only filter
+    search_filtered = list_active_occupations(db_path, search_query="python")
+    assert [o["title"] for o in search_filtered] == ["Python Developer"]
+
+    # Combined category + search filter
+    combined = list_active_occupations(
+        db_path, category_name="Python Development", search_query="api"
+    )
+    assert [o["title"] for o in combined] == ["Python Developer"]

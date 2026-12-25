@@ -314,7 +314,7 @@ def list_active_occupations(
             INNER JOIN it_categories c ON c.id = o.category_id
             LEFT JOIN occupation_skill_map osm ON osm.occupation_id = o.id
             WHERE {where_sql}
-            GROUP BY o.id
+            GROUP BY o.id, c.id, c.name, c.slug, c.display_order, dv.id, dv.version_tag
             ORDER BY c.display_order ASC, o.title ASC;
             """,  # noqa: S608 - clauses composed exclusively of static SQL predicates
             params,
