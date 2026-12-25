@@ -180,10 +180,15 @@ def ensure_runtime_database_ready(
     settings: AppSettings,
     *,
     clear_existing_error: bool = True,
+    secrets_fingerprint: str | None = None,
 ) -> str | None:
     """Ensure the active database schema/dataset is ready; return a safe error message if down."""
     env_override = os.environ.get("CAREERLENS_ENV", "")
-    secrets_fp = compute_runtime_secrets_fingerprint()
+    secrets_fp = (
+        secrets_fingerprint
+        if secrets_fingerprint is not None
+        else compute_runtime_secrets_fingerprint()
+    )
     try:
         _init_db_for_target(db_target_cache_key(settings), env_override, secrets_fp)
     except Exception as exc:
@@ -237,7 +242,11 @@ def get_runtime_settings(*, clear_db_error: bool = True) -> AppSettings:
         backups_override,
         secrets_fp,
     )
-    ensure_runtime_database_ready(settings, clear_existing_error=clear_db_error)
+    ensure_runtime_database_ready(
+        settings,
+        clear_existing_error=clear_db_error,
+        secrets_fingerprint=secrets_fp,
+    )
     return settings
 
 
@@ -464,6 +473,7 @@ def sign_out_session(
         "cl_otp_reset_step",
         "cl_otp_reset_mode",
         "cl_resume_dl_cache",
+        "_cl_privacy_export_bundle",
     ):
         st.session_state.pop(key, None)
 

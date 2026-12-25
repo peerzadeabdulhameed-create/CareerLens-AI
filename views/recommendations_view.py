@@ -43,7 +43,10 @@ from careerlens.nlp.skill_extractor import (
     merge_self_assessed_skills,
     segment_resume_lines,
 )
-from careerlens.providers.manager import get_vacancy_analytics_summary, list_cached_vacancies
+from careerlens.providers.manager import (
+    get_vacancy_analytics_summary_cached,
+    list_cached_vacancies,
+)
 from careerlens.ui.components import (
     KpiCardSpec,
     build_recommendation_card_html,
@@ -653,7 +656,7 @@ def render_recommendations_page() -> None:
                     str(s.get("canonical_label") or s.get("display_name"))
                     for s in (effective_ext_dict.get("extracted_skills") or [])
                 ]
-                sal_summary = get_vacancy_analytics_summary(db_target).get(
+                sal_summary = get_vacancy_analytics_summary_cached(db_target).get(
                     "verified_salary_stats"
                 )
                 cmp_rows = build_career_comparison_table(

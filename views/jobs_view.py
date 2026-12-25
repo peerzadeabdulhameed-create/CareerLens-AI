@@ -49,7 +49,7 @@ from careerlens.providers.manager import (
     JobSearchManager,
     JobSearchOutcome,
     deduplicate_vacancies,
-    get_vacancy_analytics_summary,
+    get_vacancy_analytics_summary_cached,
     list_cached_vacancies,
     prune_expired_vacancies,
     score_vacancy_skill_gaps,
@@ -546,10 +546,15 @@ def _render_recommended_jobs_tab(
     settings: AppSettings,
     user: AuthenticatedUser,
     reference_skills: Sequence[str],
+    candidate_context: tuple[VacancyMatchInput, dict[str, Any]] | None = None,
 ) -> None:
     """Resume-driven personalized India IT vacancy discovery & hard-eligibility ranking."""
     db_path = get_db_target(settings)
-    cand_base, meta = _build_candidate_match_context(db_path, user)
+    cand_base, meta = (
+        candidate_context
+        if candidate_context is not None
+        else _build_candidate_match_context(db_path, user)
+    )
 
     if not meta["has_resume"]:
         st.info(
@@ -737,10 +742,15 @@ def _render_internships_fresher_tab(
     settings: AppSettings,
     user: AuthenticatedUser,
     reference_skills: Sequence[str],
+    candidate_context: tuple[VacancyMatchInput, dict[str, Any]] | None = None,
 ) -> None:
     """Dedicated Internship & Entry-Level (0-2 yrs) discovery view."""
     db_path = get_db_target(settings)
-    cand, _ = _build_candidate_match_context(db_path, user)
+    cand, _ = (
+        candidate_context
+        if candidate_context is not None
+        else _build_candidate_match_context(db_path, user)
+    )
 
     st.info(
         "Student & Fresher Eligibility Rule: Academic projects and coursework strengthen your "
@@ -1192,7 +1202,7 @@ def _render_top_companies_tab(
 def _render_india_market_tab(*, db_path: Path, reference_skills: Sequence[str]) -> None:
     """Interactive India Job Market Dashboard derived strictly from observed SQLite records."""
     prune_expired_vacancies(db_path)
-    summary = get_vacancy_analytics_summary(db_path, reference_skills=reference_skills)
+    summary = get_vacancy_analytics_summary_cached(db_path, reference_skills=reference_skills)
     total_vacs = int(summary["total_active_vacancies"])
 
     st.info(
@@ -1644,6 +1654,7 @@ def render_jobs_page() -> None:
             settings=settings,
             user=user,
             reference_skills=ref_skills,
+            candidate_context=(cand_input, cand_meta),
         )
 
     with tab_intern:
@@ -1651,6 +1662,7 @@ def render_jobs_page() -> None:
             settings=settings,
             user=user,
             reference_skills=ref_skills,
+            candidate_context=(cand_input, cand_meta),
         )
 
     with tab_companies:

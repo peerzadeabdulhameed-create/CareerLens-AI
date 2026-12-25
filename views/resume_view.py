@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
+import re
 from typing import Any
 
 import streamlit as st
@@ -44,12 +46,15 @@ from careerlens.ui.components import (
 )
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
+    active_dataset_version_tag,
     consume_flash_message,
     db_target_cache_key,
     get_career_matcher_cached,
     get_db_target,
     get_runtime_settings,
     get_skill_vocabulary_cached,
+    load_active_dataset_cached,
+    load_active_skills_cached,
     require_page_access,
     set_flash_message,
 )
@@ -500,7 +505,8 @@ def _render_skills_tab(
     resume_id: int,
     ext: dict[str, Any],
     ext_model: ResumeExtractionResult,
-    vocabulary: tuple[SkillMatchRule, ...],
+    vocabulary_loader: Callable[[], tuple[SkillMatchRule, ...]],
+    skill_option_labels: Sequence[str],
 ) -> None:
     """Tab 2: Searchable categorized skills manager with evidence & skill confirmation."""
     st.markdown("### Manage & Confirm Your Skills")
@@ -587,15 +593,7 @@ def _render_skills_tab(
         str(item.get("display_name") or item.get("canonical_label"))
         for item in stored_skills
     ]
-    vocab_by_disp: dict[str, SkillMatchRule] = {
-        r.display_name: r for r in vocabulary
-    }
-    vocab_by_low: dict[str, SkillMatchRule] = {}
-    for r in vocabulary:
-        vocab_by_low.setdefault(r.display_name.casefold(), r)
-        vocab_by_low.setdefault(r.canonical_label.casefold(), r)
-
-    all_options = sorted(set(cur_labels) | set(vocab_by_disp.keys()))
+    all_options = sorted(set(cur_labels) | set(skill_option_labels))
     selected_labels = st.multiselect(
         "Keep or add standard skills (uncheck any false positive to remove it)",
         options=all_options,
@@ -613,6 +611,11 @@ def _render_skills_tab(
         type="primary",
         key="cl_confirm_skills_btn",
     ):
+        vocabulary = vocabulary_loader()
+        vocab_by_low: dict[str, SkillMatchRule] = {}
+        for r in vocabulary:
+            vocab_by_low.setdefault(r.display_name.casefold(), r)
+            vocab_by_low.setdefault(r.canonical_label.casefold(), r)
         existing_by_disp = {
             str(item.get("display_name") or item.get("canonical_label")).casefold(): item
             for item in stored_skills
@@ -694,7 +697,7 @@ def _render_improve_tab(
     ext_model: ResumeExtractionResult,
     report: Any,
     recs: list[dict[str, Any]],
-    vocabulary: tuple[SkillMatchRule, ...],
+    vocabulary_loader: Callable[[], tuple[SkillMatchRule, ...]],
 ) -> None:
     """Tab 3: Checklist, prioritized improvement cards, optional AI rewrite, and JD checker."""
     st.markdown("### Resume Verification Checklist")
@@ -829,7 +832,7 @@ def _render_improve_tab(
                     resume_text=resume_text,
                     extraction=ext_model,
                     job_description=jd_text,
-                    vocabulary=vocabulary,
+                    vocabulary=vocabulary_loader(),
                 )
                 k1, k2 = st.columns(2)
                 k1.metric("JD Skill Overlap", f"{jd_rep.keyword_match_pct:.0f}%")
@@ -993,7 +996,14 @@ def render_resume_page() -> None:
     if user is None:
         return
     resumes = list_user_resumes(get_db_target(settings), actor=user, target_user_id=user.id)
-    vocabulary = get_skill_vocabulary_cached(db_target_cache_key(settings), "active")
+    db_str = db_target_cache_key(settings)
+    version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
+    _vocab_memo: dict[str, tuple[SkillMatchRule, ...]] = {}
+
+    def _load_vocabulary() -> tuple[SkillMatchRule, ...]:
+        if "rules" not in _vocab_memo:
+            _vocab_memo["rules"] = get_skill_vocabulary_cached(db_str, version_key)
+        return _vocab_memo["rules"]
 
     selected_id = st.session_state.get(SESSION_SELECTED_RESUME_ID)
     valid_ids = [int(r["id"]) for r in resumes]
@@ -1128,7 +1138,7 @@ def render_resume_page() -> None:
                                 filename=uploaded_file.name,
                                 content=uploaded_file.getvalue(),
                                 matcher=matcher,
-                                vocabulary=vocabulary,
+                                vocabulary=_load_vocabulary(),
                             )
                         st.session_state[SESSION_SELECTED_RESUME_ID] = result.resume_id
                         st.session_state["cl_resume_replace_mode"] = False
@@ -1274,13 +1284,25 @@ def render_resume_page() -> None:
                 user=user,
             )
         with tab2:
+            from careerlens.nlp.skill_extractor import _SAFE_STEM_LABELS
+
+            ref_skill_rows = load_active_skills_cached(db_str, version_key, limit=1500)
+            option_labels: list[str] = []
+            for s_row in ref_skill_rows:
+                pref = " ".join(str(s_row.get("preferred_label") or "").split())
+                if not pref:
+                    continue
+                if pref.casefold() in _SAFE_STEM_LABELS:
+                    pref = re.sub(r"\s*\([^)]*\)$", "", pref).strip()
+                option_labels.append(pref)
             _render_skills_tab(
                 settings=settings,
                 user=user,
                 resume_id=int(selected_meta["id"]),
                 ext=ext,
                 ext_model=ext_model,
-                vocabulary=vocabulary,
+                vocabulary_loader=_load_vocabulary,
+                skill_option_labels=option_labels,
             )
         with tab3:
             _render_improve_tab(
@@ -1291,7 +1313,7 @@ def render_resume_page() -> None:
                 ext_model=ext_model,
                 report=report,
                 recs=recs_preview,
-                vocabulary=vocabulary,
+                vocabulary_loader=_load_vocabulary,
             )
         with tab4:
             _render_career_matches_tab(

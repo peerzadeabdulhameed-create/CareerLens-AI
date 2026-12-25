@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,6 +31,7 @@ __all__ = [
     "DbContext",
     "DbTarget",
     "PostgresConnectionAdapter",
+    "clear_table_columns_cache",
     "database_exists",
     "get_connection",
     "get_table_columns",
@@ -109,9 +111,44 @@ def sql_iso_date_expr(conn: DbConnection, column_expr: str) -> str:
     return f"SUBSTR({column_expr}, 1, 10)"
 
 
-def get_table_columns(conn: DbConnection, table_name: str) -> set[str]:
-    """Return column names for a public table across SQLite and PostgreSQL."""
+_TABLE_COLUMNS_LOCK = threading.Lock()
+_TABLE_COLUMNS_CACHE: dict[tuple[bool, str, str], frozenset[str]] = {}
+
+
+def clear_table_columns_cache() -> None:
+    """Clear cached public table column metadata after schema initialization or migrations."""
+    with _TABLE_COLUMNS_LOCK:
+        _TABLE_COLUMNS_CACHE.clear()
+
+
+def _table_columns_db_key(conn: DbConnection) -> tuple[bool, str]:
+    """Return a secret-free cache key identifying backend and database target."""
     if is_postgres_connection(conn):
+        pool = getattr(conn, "_pool", None)
+        pool_key = f"pool:{id(pool)}" if pool is not None else f"direct:{id(conn)}"
+        return True, pool_key
+    db_rows = conn.execute("PRAGMA database_list;").fetchall()
+    main_file = ""
+    for row in db_rows:
+        if str(row[1]) == "main":
+            main_file = str(row[2] or "")
+            break
+    return False, f"sqlite:{main_file or id(conn)}"
+
+
+def get_table_columns(conn: DbConnection, table_name: str) -> set[str]:
+    """Return cached column names for a public table across SQLite and PostgreSQL."""
+    is_pg, db_key = _table_columns_db_key(conn)
+    # Never cache unnamed/in-memory SQLite connections keyed only by object id.
+    cacheable = is_pg or db_key != f"sqlite:{id(conn)}"
+    cache_key = (is_pg, db_key, table_name)
+    if cacheable:
+        with _TABLE_COLUMNS_LOCK:
+            cached = _TABLE_COLUMNS_CACHE.get(cache_key)
+            if cached is not None:
+                return set(cached)
+
+    if is_pg:
         rows = conn.execute(
             """
             SELECT column_name
@@ -120,9 +157,15 @@ def get_table_columns(conn: DbConnection, table_name: str) -> set[str]:
             """,
             (table_name,),
         ).fetchall()
-        return {str(r["column_name"]) for r in rows}
-    rows = conn.execute(f"PRAGMA table_info({table_name});").fetchall()
-    return {str(r["name"]) for r in rows}
+        cols = frozenset(str(r["column_name"]) for r in rows)
+    else:
+        rows = conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+        cols = frozenset(str(r["name"]) for r in rows)
+
+    if cacheable and cols:
+        with _TABLE_COLUMNS_LOCK:
+            _TABLE_COLUMNS_CACHE[cache_key] = cols
+    return set(cols)
 
 
 def _resolve_sqlite_path(target: DbTarget) -> Path:

@@ -110,20 +110,44 @@ def render_privacy_page(*, show_hero: bool = True) -> None:
             "Download a machine-readable JSON bundle containing your account metadata, "
             "privacy consent settings, uploaded resume records, extractions, and career matches."
         )
-        exported_payload = export_user_data(
-            db_target,
-            actor=user,
-            target_user_id=user.id,
-        )
-        exported_json = json.dumps(exported_payload, indent=2, ensure_ascii=False, default=str)
-        st.download_button(
-            label="Download My Data (JSON)",
-            data=exported_json.encode("utf-8"),
-            file_name=f"careerlens_export_{user.username}.json",
-            mime="application/json",
+        export_key = "_cl_privacy_export_bundle"
+        existing_bundle = st.session_state.get(export_key)
+        if not (
+            isinstance(existing_bundle, dict)
+            and existing_bundle.get("user_id") == user.id
+        ):
+            existing_bundle = None
+
+        if st.button(
+            "Prepare JSON Export",
             use_container_width=True,
-            key="cl_priv_download_json",
-        )
+            key="cl_priv_prepare_export_btn",
+        ):
+            exported_payload = export_user_data(
+                db_target,
+                actor=user,
+                target_user_id=user.id,
+            )
+            exported_json = json.dumps(
+                exported_payload, indent=2, ensure_ascii=False, default=str
+            )
+            existing_bundle = {
+                "user_id": user.id,
+                "filename": f"careerlens_export_{user.username}.json",
+                "data": exported_json.encode("utf-8"),
+            }
+            st.session_state[export_key] = existing_bundle
+            st.success("Personal data export is ready to download.")
+
+        if existing_bundle is not None:
+            st.download_button(
+                label="Download My Data (JSON)",
+                data=existing_bundle["data"],
+                file_name=existing_bundle["filename"],
+                mime="application/json",
+                use_container_width=True,
+                key="cl_priv_download_json",
+            )
 
     with col_del:
         st.subheader("Delete Account & All Personal Files")

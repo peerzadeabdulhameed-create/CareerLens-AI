@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
@@ -508,6 +511,7 @@ class JobSearchManager:
                     expires_iso,
                 ),
             )
+        invalidate_vacancy_analytics_cache()
         return now_iso
 
     def search_jobs(
@@ -819,7 +823,10 @@ def prune_expired_vacancies(db_path: DbTarget) -> int:
             """,
             (now_iso, today_date),
         )
-        return int(cur.rowcount)
+        removed = int(cur.rowcount)
+    if removed > 0:
+        invalidate_vacancy_analytics_cache()
+    return removed
 
 
 def verify_vacancy_application_url(
@@ -1057,12 +1064,30 @@ def get_internship_source_metrics(db_path: DbTarget) -> dict[str, dict[str, Any]
         }
 
 
+_VACANCY_SUMMARY_LOCK = threading.Lock()
+_VACANCY_SUMMARY_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
+
+
+def _vacancy_summary_db_key(db_path: DbTarget) -> str:
+    """Return a secret-free cache key for public vacancy aggregate caching."""
+    if hasattr(db_path, "has_postgres_config") and getattr(db_path, "has_postgres_config"):
+        return f"postgres:{db_path.redacted_database_target()}"  # type: ignore[union-attr]
+    resolved = db_path.resolve() if hasattr(db_path, "resolve") else db_path
+    return f"sqlite:{resolved}"
+
+
+def invalidate_vacancy_analytics_cache() -> None:
+    """Clear short-TTL public vacancy analytics aggregate caches after feed sync or pruning."""
+    with _VACANCY_SUMMARY_LOCK:
+        _VACANCY_SUMMARY_CACHE.clear()
+
+
 def get_vacancy_analytics_summary(
     db_path: DbTarget,
     *,
     reference_skills: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Return observed provider coverage metrics strictly from active vacancies."""
+    """Return observed provider coverage metrics strictly from active vacancies in one scan."""
     now_iso = utc_now_iso()
     today_date = now_iso[:10]
     active_where = (
@@ -1071,189 +1096,185 @@ def get_vacancy_analytics_summary(
         "AND (valid_through IS NULL OR valid_through = '' OR SUBSTR(valid_through, 1, 10) >= ?)"
     )
     with transaction(db_path, read_only=True) as conn:
-        total_active = conn.execute(
-            f"SELECT COUNT(*) FROM job_vacancies WHERE {active_where};",  # noqa: S608
-            (now_iso, today_date),
-        ).fetchone()[0]
-
-        by_city = [
-            dict(r)
-            for r in conn.execute(
-                f"""
-                SELECT COALESCE(city, 'Unspecified India') AS city, COUNT(*) AS vacancy_count
-                FROM job_vacancies
-                WHERE {active_where}
-                GROUP BY COALESCE(city, 'Unspecified India')
-                ORDER BY vacancy_count DESC, city ASC;
-                """,  # noqa: S608
-                (now_iso, today_date),
-            ).fetchall()
-        ]
-
-        by_provider = [
-            dict(r)
-            for r in conn.execute(
-                f"""
-                SELECT provider_name, COUNT(*) AS vacancy_count
-                FROM job_vacancies
-                WHERE {active_where}
-                GROUP BY provider_name
-                ORDER BY vacancy_count DESC;
-                """,  # noqa: S608
-                (now_iso, today_date),
-            ).fetchall()
-        ]
-
-        by_company = [
-            dict(r)
-            for r in conn.execute(
-                f"""
-                SELECT company_name, COUNT(*) AS vacancy_count
-                FROM job_vacancies
-                WHERE {active_where}
-                GROUP BY company_name
-                ORDER BY vacancy_count DESC, company_name ASC
-                LIMIT 15;
-                """,  # noqa: S608
-                (now_iso, today_date),
-            ).fetchall()
-        ]
-
-        by_work_mode = [
-            dict(r)
-            for r in conn.execute(
-                f"""
-                SELECT COALESCE(work_mode, 'unspecified') AS work_mode, COUNT(*) AS vacancy_count
-                FROM job_vacancies
-                WHERE {active_where}
-                GROUP BY COALESCE(work_mode, 'unspecified')
-                ORDER BY vacancy_count DESC;
-                """,  # noqa: S608
-                (now_iso, today_date),
-            ).fetchall()
-        ]
-
-        by_employment_type = [
-            dict(r)
-            for r in conn.execute(
-                f"""
-                SELECT COALESCE(employment_type, 'unspecified') AS employment_type, COUNT(*) AS vacancy_count
-                FROM job_vacancies
-                WHERE {active_where}
-                GROUP BY COALESCE(employment_type, 'unspecified')
-                ORDER BY vacancy_count DESC;
-                """,  # noqa: S608
-                (now_iso, today_date),
-            ).fetchall()
-        ]
-
-        by_experience_tier = [
-            dict(r)
-            for r in conn.execute(
-                f"""
-                SELECT COALESCE(experience_tier, 'unspecified') AS experience_tier, COUNT(*) AS vacancy_count
-                FROM job_vacancies
-                WHERE {active_where}
-                GROUP BY COALESCE(experience_tier, 'unspecified')
-                ORDER BY vacancy_count DESC;
-                """,  # noqa: S608
-                (now_iso, today_date),
-            ).fetchall()
-        ]
-
         snapshot_expr = sql_iso_date_expr(conn, "fetched_at")
-        by_snapshot_date = [
-            dict(r)
-            for r in conn.execute(
-                f"""
-                SELECT {snapshot_expr} AS snapshot_date, COUNT(*) AS vacancy_count
-                FROM job_vacancies
-                WHERE {active_where}
-                GROUP BY {snapshot_expr}
-                ORDER BY snapshot_date ASC;
-                """,  # noqa: S608
-                (now_iso, today_date),
-            ).fetchall()
-        ]
-
         active_rows = conn.execute(
-            f"SELECT title, description_snippet, required_skills_json, preferred_skills_json FROM job_vacancies WHERE {active_where};",  # noqa: S608
+            f"""
+            SELECT
+                city,
+                provider_name,
+                company_name,
+                work_mode,
+                employment_type,
+                experience_tier,
+                {snapshot_expr} AS snapshot_date,
+                title,
+                description_snippet,
+                required_skills_json,
+                preferred_skills_json,
+                salary_verified,
+                salary_currency,
+                salary_period,
+                salary_min,
+                salary_max
+            FROM job_vacancies
+            WHERE {active_where};
+            """,  # noqa: S608
             (now_iso, today_date),
         ).fetchall()
 
-        skill_counts: dict[str, int] = {}
-        ref_list = [str(s).strip() for s in reference_skills if str(s).strip()]
-        for r in active_rows:
-            matched_row_skills: set[str] = set()
-            for col in ("required_skills_json", "preferred_skills_json"):
-                if col in r.keys():
-                    for sk in json.loads(r[col] or "[]"):
-                        if sk:
-                            matched_row_skills.add(str(sk))
-            if not matched_row_skills and ref_list:
-                hay = f"{r['title']} {r['description_snippet']}"
-                hay_low = hay.lower()
-                for sk in ref_list:
-                    core = re.sub(r"\s*\([^)]*\)$", "", sk).strip()
-                    low = core.casefold()
-                    if len(core) >= 2 and low in hay_low and re.search(rf"(?<![A-Za-z0-9]){re.escape(core)}(?![A-Za-z0-9])", hay, 0 if len(core) <= 2 else re.IGNORECASE):
-                        matched_row_skills.add(core)
-            for sk in matched_row_skills:
-                skill_counts[sk] = skill_counts.get(sk, 0) + 1
+    city_counts: dict[str, int] = {}
+    provider_counts: dict[str, int] = {}
+    company_counts: dict[str, int] = {}
+    work_mode_counts: dict[str, int] = {}
+    emp_type_counts: dict[str, int] = {}
+    exp_tier_counts: dict[str, int] = {}
+    snapshot_counts: dict[str, int] = {}
+    skill_counts: dict[str, int] = {}
+    ref_list = [str(s).strip() for s in reference_skills if str(s).strip()]
 
-        top_requested_skills = [
-            {"skill_name": k, "vacancy_count": v}
-            for k, v in sorted(skill_counts.items(), key=lambda kv: (-kv[1], kv[0].casefold()))[:18]
-        ]
+    sal_count = 0
+    sal_min_vals: list[float] = []
+    sal_max_vals: list[float] = []
 
-        sal_row = conn.execute(
-            f"""
-            SELECT
-                COUNT(*) AS verified_count,
-                AVG(salary_min) AS avg_min_inr,
-                AVG(salary_max) AS avg_max_inr,
-                MIN(salary_min) AS min_inr,
-                MAX(salary_max) AS max_inr
-            FROM job_vacancies
-            WHERE {active_where}
-              AND salary_verified = TRUE
-              AND salary_currency = 'INR'
-              AND salary_period = 'annual';
-            """,  # noqa: S608
-            (now_iso, today_date),
-        ).fetchone()
+    for r in active_rows:
+        city_val = str(r["city"]) if r["city"] is not None else "Unspecified India"
+        city_counts[city_val] = city_counts.get(city_val, 0) + 1
 
-        verified_sal_count = int(sal_row["verified_count"]) if sal_row else 0
-        salary_stats = (
-            {
-                "verified_count": verified_sal_count,
-                "currency": "INR",
-                "period": "annual",
-                "avg_min_inr": round(float(sal_row["avg_min_inr"]), 2)
-                if sal_row["avg_min_inr"] is not None
-                else None,
-                "avg_max_inr": round(float(sal_row["avg_max_inr"]), 2)
-                if sal_row["avg_max_inr"] is not None
-                else None,
-                "min_inr": float(sal_row["min_inr"]) if sal_row["min_inr"] is not None else None,
-                "max_inr": float(sal_row["max_inr"]) if sal_row["max_inr"] is not None else None,
-            }
-            if verified_sal_count > 0
-            else None
-        )
+        prov_val = str(r["provider_name"])
+        provider_counts[prov_val] = provider_counts.get(prov_val, 0) + 1
 
-        return {
-            "total_active_vacancies": int(total_active),
-            "by_city": by_city,
-            "by_provider": by_provider,
-            "by_company": by_company,
-            "by_work_mode": by_work_mode,
-            "by_employment_type": by_employment_type,
-            "by_experience_tier": by_experience_tier,
-            "by_snapshot_date": by_snapshot_date,
-            "top_requested_skills": top_requested_skills,
-            "verified_salary_stats": salary_stats,
+        comp_val = str(r["company_name"])
+        company_counts[comp_val] = company_counts.get(comp_val, 0) + 1
+
+        wm_val = str(r["work_mode"]) if r["work_mode"] is not None else "unspecified"
+        work_mode_counts[wm_val] = work_mode_counts.get(wm_val, 0) + 1
+
+        et_val = str(r["employment_type"]) if r["employment_type"] is not None else "unspecified"
+        emp_type_counts[et_val] = emp_type_counts.get(et_val, 0) + 1
+
+        ex_val = str(r["experience_tier"]) if r["experience_tier"] is not None else "unspecified"
+        exp_tier_counts[ex_val] = exp_tier_counts.get(ex_val, 0) + 1
+
+        sn_val = str(r["snapshot_date"]) if r["snapshot_date"] is not None else ""
+        snapshot_counts[sn_val] = snapshot_counts.get(sn_val, 0) + 1
+
+        matched_row_skills: set[str] = set()
+        for col in ("required_skills_json", "preferred_skills_json"):
+            for sk in json.loads(r[col] or "[]"):
+                if sk:
+                    matched_row_skills.add(str(sk))
+        if not matched_row_skills and ref_list:
+            hay = f"{r['title']} {r['description_snippet']}"
+            hay_low = hay.lower()
+            for sk in ref_list:
+                core = re.sub(r"\s*\([^)]*\)$", "", sk).strip()
+                low = core.casefold()
+                if (
+                    len(core) >= 2
+                    and low in hay_low
+                    and re.search(
+                        rf"(?<![A-Za-z0-9]){re.escape(core)}(?![A-Za-z0-9])",
+                        hay,
+                        0 if len(core) <= 2 else re.IGNORECASE,
+                    )
+                ):
+                    matched_row_skills.add(core)
+        for sk in matched_row_skills:
+            skill_counts[sk] = skill_counts.get(sk, 0) + 1
+
+        if (
+            bool(r["salary_verified"])
+            and str(r["salary_currency"] or "") == "INR"
+            and str(r["salary_period"] or "") == "annual"
+        ):
+            sal_count += 1
+            if r["salary_min"] is not None:
+                sal_min_vals.append(float(r["salary_min"]))
+            if r["salary_max"] is not None:
+                sal_max_vals.append(float(r["salary_max"]))
+
+    by_city = [
+        {"city": k, "vacancy_count": v}
+        for k, v in sorted(city_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    by_provider = [
+        {"provider_name": k, "vacancy_count": v}
+        for k, v in sorted(provider_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    by_company = [
+        {"company_name": k, "vacancy_count": v}
+        for k, v in sorted(company_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
+    ]
+    by_work_mode = [
+        {"work_mode": k, "vacancy_count": v}
+        for k, v in sorted(work_mode_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    by_employment_type = [
+        {"employment_type": k, "vacancy_count": v}
+        for k, v in sorted(emp_type_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    by_experience_tier = [
+        {"experience_tier": k, "vacancy_count": v}
+        for k, v in sorted(exp_tier_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    by_snapshot_date = [
+        {"snapshot_date": k, "vacancy_count": v}
+        for k, v in sorted(snapshot_counts.items(), key=lambda kv: kv[0])
+    ]
+    top_requested_skills = [
+        {"skill_name": k, "vacancy_count": v}
+        for k, v in sorted(skill_counts.items(), key=lambda kv: (-kv[1], kv[0].casefold()))[:18]
+    ]
+    salary_stats = (
+        {
+            "verified_count": sal_count,
+            "currency": "INR",
+            "period": "annual",
+            "avg_min_inr": round(sum(sal_min_vals) / len(sal_min_vals), 2)
+            if sal_min_vals
+            else None,
+            "avg_max_inr": round(sum(sal_max_vals) / len(sal_max_vals), 2)
+            if sal_max_vals
+            else None,
+            "min_inr": min(sal_min_vals) if sal_min_vals else None,
+            "max_inr": max(sal_max_vals) if sal_max_vals else None,
         }
+        if sal_count > 0
+        else None
+    )
+
+    return {
+        "total_active_vacancies": len(active_rows),
+        "by_city": by_city,
+        "by_provider": by_provider,
+        "by_company": by_company,
+        "by_work_mode": by_work_mode,
+        "by_employment_type": by_employment_type,
+        "by_experience_tier": by_experience_tier,
+        "by_snapshot_date": by_snapshot_date,
+        "top_requested_skills": top_requested_skills,
+        "verified_salary_stats": salary_stats,
+    }
+
+
+def get_vacancy_analytics_summary_cached(
+    db_path: DbTarget,
+    *,
+    reference_skills: Sequence[str] = (),
+    ttl_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """Return short-TTL cached public vacancy analytics summary, invalidated on feed sync."""
+    key = (_vacancy_summary_db_key(db_path), tuple(str(s).strip() for s in reference_skills if str(s).strip()))
+    now_mono = time.monotonic()
+    with _VACANCY_SUMMARY_LOCK:
+        hit = _VACANCY_SUMMARY_CACHE.get(key)
+        if hit is not None and (now_mono - hit[0]) < max(1.0, float(ttl_seconds)):
+            return copy.deepcopy(hit[1])
+
+    fresh = get_vacancy_analytics_summary(db_path, reference_skills=reference_skills)
+    with _VACANCY_SUMMARY_LOCK:
+        _VACANCY_SUMMARY_CACHE[key] = (now_mono, copy.deepcopy(fresh))
+    return fresh
 
 
 def get_api_usage_summary(db_path: DbTarget) -> list[dict[str, Any]]:
@@ -1283,10 +1304,14 @@ def clear_vacancy_cache(db_path: DbTarget, *, expired_only: bool = False) -> int
         if expired_only:
             conn.execute("DELETE FROM job_search_cache WHERE expires_at <= ?;", (now_iso,))
             cur = conn.execute("DELETE FROM job_vacancies WHERE expires_at <= ?;", (now_iso,))
-            return int(cur.rowcount)
-        conn.execute("DELETE FROM job_search_cache;")
-        cur = conn.execute("DELETE FROM job_vacancies;")
-        return int(cur.rowcount)
+            removed = int(cur.rowcount)
+        else:
+            conn.execute("DELETE FROM job_search_cache;")
+            cur = conn.execute("DELETE FROM job_vacancies;")
+            removed = int(cur.rowcount)
+    if removed > 0:
+        invalidate_vacancy_analytics_cache()
+    return removed
 
 
 def score_vacancy_skill_overlap(

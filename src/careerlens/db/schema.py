@@ -8,6 +8,7 @@ from careerlens.constants import IT_CATEGORIES
 from careerlens.db.connection import (
     DbConnection,
     DbTarget,
+    clear_table_columns_cache,
     is_postgres_connection,
     is_postgres_target,
     transaction,
@@ -1106,6 +1107,7 @@ def init_database(target: DbTarget) -> None:
             expected_tables=EXPECTED_TABLES,
             seed_fn=_seed_all_defaults,
         )
+        clear_table_columns_cache()
         return
 
     with transaction(target) as conn:
@@ -1115,3 +1117,4 @@ def init_database(target: DbTarget) -> None:
         _upgrade_additive_columns(conn)
         _upgrade_provider_check_constraints(conn)
         _seed_all_defaults(conn)
+    clear_table_columns_cache()
