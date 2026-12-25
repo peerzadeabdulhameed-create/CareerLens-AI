@@ -647,6 +647,49 @@ def build_careerlens_logo_svg(size: int = 44) -> str:
     )
 
 
+def build_skeleton_cards_html(count: int = 4) -> str:
+    """Return lightweight static shimmer skeleton cards (never contains private user data)."""
+    n = max(1, min(int(count), 6))
+    items = "".join(
+        '<div style="background:linear-gradient(90deg,#f3f0ff 25%,#ebe5ff 50%,#f3f0ff 75%);'
+        'border:1px solid #e5e0f3;border-radius:14px;padding:1rem;min-height:74px;">'
+        '<div style="height:10px;width:48%;border-radius:6px;background:#dfd6fb;margin-bottom:10px;"></div>'
+        '<div style="height:18px;width:62%;border-radius:6px;background:#d2c5f9;"></div>'
+        "</div>"
+        for _ in range(n)
+    )
+    return (
+        f'<div class="cl-skeleton-grid" role="status" aria-label="Loading section" '
+        f'style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));'
+        f'gap:0.85rem;margin:0.5rem 0 0.9rem 0;">{items}</div>'
+    )
+
+
+def render_lazy_tabs(
+    options: Sequence[str],
+    *,
+    key: str,
+    default: str | None = None,
+    format_func: Any | None = None,
+    label: str = "Section",
+) -> str:
+    """Render a native Streamlit segmented control so only the active tab executes."""
+    opts = list(options)
+    if not opts:
+        raise ValueError("render_lazy_tabs requires at least one option.")
+    fallback = default if (default in opts) else opts[0]
+    kwargs: dict[str, Any] = {
+        "options": opts,
+        "default": fallback,
+        "key": key,
+        "label_visibility": "collapsed",
+    }
+    if format_func is not None:
+        kwargs["format_func"] = format_func
+    selected = st.segmented_control(label, **kwargs)
+    return selected if selected in opts else fallback
+
+
 def build_inline_loader_html(label: str, *, compact: bool = False) -> str:
     """Return a lightweight CareerLens-branded inline indeterminate loader pill."""
     compact_cls = " cl-inline-loader--compact" if compact else ""

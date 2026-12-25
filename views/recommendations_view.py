@@ -51,6 +51,7 @@ from careerlens.ui.components import (
     esc,
     render_hero,
     render_kpi_grid,
+    render_lazy_tabs,
     wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
@@ -509,16 +510,18 @@ def render_recommendations_page() -> None:
             "completed — manage items inside **Profile & Roadmap**."
         )
 
-    tab_recs, tab_gap, tab_prio, tab_cmp = st.tabs(
+    active_rec_tab = render_lazy_tabs(
         [
             "Ranked IT Recommendations",
             "Side-by-Side Skill Gap Analysis",
             "Missing Skill Priority Engine",
             "Side-by-Side Career Comparison",
-        ]
+        ],
+        key="cl_recommendations_active_tab",
+        label="Recommendation sections",
     )
 
-    with tab_recs:
+    if active_rec_tab == "Ranked IT Recommendations":
         if not recommendations:
             st.warning("No recommendations were stored for this profile.")
         else:
@@ -529,7 +532,7 @@ def render_recommendations_page() -> None:
                 profile=profile,
             )
 
-    with tab_gap:
+    elif active_rec_tab == "Side-by-Side Skill Gap Analysis":
         if not effective_ext_dict or not effective_resume_text:
             st.warning("Extracted text and skills are unavailable for this resume.")
         else:
@@ -541,7 +544,7 @@ def render_recommendations_page() -> None:
                 recommendations=recommendations,
             )
 
-    with tab_prio:
+    elif active_rec_tab == "Missing Skill Priority Engine":
         if not recommendations:
             st.info("Generate recommendations first to inspect prioritized missing skills.")
         else:
@@ -629,7 +632,7 @@ def render_recommendations_page() -> None:
                     )
                     st.success(f"Added '{item.skill_name}' to your Profile & Roadmap plan.")
 
-    with tab_cmp:
+    elif active_rec_tab == "Side-by-Side Career Comparison":
         import pandas as pd
 
         all_occs = load_occupations_by_category_cached(db_str, None, version_key)

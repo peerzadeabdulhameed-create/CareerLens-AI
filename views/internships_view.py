@@ -42,7 +42,7 @@ from careerlens.providers.manager import (
     prune_expired_vacancies,
 )
 from careerlens.security.auth import AuthenticatedUser
-from careerlens.ui.components import render_hero, wifi_loading_overlay
+from careerlens.ui.components import render_hero, render_lazy_tabs, wifi_loading_overlay
 from careerlens.ui.runtime import get_db_target, get_runtime_settings, require_page_access
 from views.jobs_view import (
     _build_candidate_match_context,
@@ -691,27 +691,23 @@ def render_internships_page() -> None:
     m3.metric("Other No-Fee Opportunities", len(other_ranked))
     m4.metric("Total Active Internships", len(filtered_pool))
 
-    (
-        tab_paid,
-        tab_rec,
-        tab_top_co,
-        tab_govt,
-        tab_remote,
-        tab_other,
-        tab_saved,
-    ) = st.tabs(
-        [
-            f"Paid Internships ({len(paid_ranked)})",
-            f"Recommended For You ({len(recommended_ranked)})",
-            "Top Company Internships",
-            "Government Internships",
-            f"Remote Paid Internships ({len(remote_paid_ranked)})",
-            f"Other No-Fee Opportunities ({len(other_ranked)})",
-            "Saved Internships",
-        ]
+    intern_tab_labels = {
+        "paid": f"Paid Internships ({len(paid_ranked)})",
+        "rec": f"Recommended For You ({len(recommended_ranked)})",
+        "top_co": "Top Company Internships",
+        "govt": "Government Internships",
+        "remote": f"Remote Paid Internships ({len(remote_paid_ranked)})",
+        "other": f"Other No-Fee Opportunities ({len(other_ranked)})",
+        "saved": "Saved Internships",
+    }
+    active_intern_tab = render_lazy_tabs(
+        list(intern_tab_labels.keys()),
+        key="cl_internships_active_tab",
+        format_func=lambda k: intern_tab_labels[k],
+        label="Internship sections",
     )
 
-    with tab_paid:
+    if active_intern_tab == "paid":
         if not paid_ranked:
             st.info(
                 "No confirmed paid internships matched the current filters right now. "
@@ -727,7 +723,7 @@ def render_internships_page() -> None:
                 candidate_skills=skills,
             )
 
-    with tab_rec:
+    elif active_intern_tab == "rec":
         if not recommended_ranked:
             st.info(
                 "Upload a resume in **Resume & Skills** or broaden filters to see personalized "
@@ -742,7 +738,7 @@ def render_internships_page() -> None:
                 candidate_skills=skills,
             )
 
-    with tab_top_co:
+    elif active_intern_tab == "top_co":
         _render_top_companies_internships_section(
             all_internships=filtered_pool,
             cand_input=eff_cand,
@@ -751,10 +747,10 @@ def render_internships_page() -> None:
             user=user,
         )
 
-    with tab_govt:
+    elif active_intern_tab == "govt":
         _render_government_portals_section()
 
-    with tab_remote:
+    elif active_intern_tab == "remote":
         if not remote_paid_ranked:
             st.info(
                 "No remote paid internships matched the active domain/batch/stipend filters right now."
@@ -768,7 +764,7 @@ def render_internships_page() -> None:
                 candidate_skills=skills,
             )
 
-    with tab_other:
+    elif active_intern_tab == "other":
         st.caption(
             "Verified student-safe internships where stipend is not published in the JSON feed, "
             "performance-based, or unpaid (never fee-charging roles). Also verify Student Platforms:"
@@ -789,7 +785,7 @@ def render_internships_page() -> None:
                 candidate_skills=skills,
             )
 
-    with tab_saved:
+    elif active_intern_tab == "saved":
         _render_saved_internships_section(db_path=get_db_target(settings), user=user)
 
     with st.expander("Source Research & Data Transparency Matrix", expanded=False):

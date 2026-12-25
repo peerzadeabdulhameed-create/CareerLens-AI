@@ -17,7 +17,7 @@ from careerlens.db.repositories import (
     update_privacy_preferences,
     upsert_user_career_profile,
 )
-from careerlens.ui.components import esc, render_hero
+from careerlens.ui.components import esc, render_hero, render_lazy_tabs
 from careerlens.ui.runtime import (
     get_db_target,
     get_runtime_settings,
@@ -203,11 +203,13 @@ def render_settings_privacy_page() -> None:
         badge_text=f"Account · @{user.username}",
     )
 
-    tab_prof, tab_sec, tab_priv = st.tabs(
-        ["Profile & Notifications", "Password & Security", "Privacy & Data Export"]
+    active_settings_tab = render_lazy_tabs(
+        ["Profile & Notifications", "Password & Security", "Privacy & Data Export"],
+        key="cl_settings_active_tab",
+        label="Settings sections",
     )
 
-    with tab_prof:
+    if active_settings_tab == "Profile & Notifications":
         if user.role == "admin":
             st.info(
                 "Administrator profile settings are managed through your portal identity. "
@@ -293,8 +295,8 @@ def render_settings_privacy_page() -> None:
                         )
                         st.rerun()
 
-    with tab_sec:
+    elif active_settings_tab == "Password & Security":
         render_account_page(show_hero=False)
 
-    with tab_priv:
+    elif active_settings_tab == "Privacy & Data Export":
         render_privacy_page(show_hero=False)

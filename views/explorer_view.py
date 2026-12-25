@@ -16,6 +16,7 @@ from careerlens.ui.components import (
     esc,
     render_hero,
     render_kpi_grid,
+    render_lazy_tabs,
 )
 from careerlens.ui.runtime import (
     active_dataset_version_tag,
@@ -385,16 +386,18 @@ def render_explorer_page() -> None:
     counts = load_taxonomy_counts_cached(db_str, version_key)
     st.markdown(build_reference_dataset_badge_html(dataset, counts), unsafe_allow_html=True)
 
-    tab_occ, tab_sk, tab_val = st.tabs(
+    active_exp_tab = render_lazy_tabs(
         [
             "IT Occupations (ESCO + NCO-2015)",
             "Standardized IT Skills",
             "Dataset Quality & Validation",
-        ]
+        ],
+        key="cl_explorer_active_tab",
+        label="Explorer sections",
     )
-    with tab_occ:
+    if active_exp_tab == "IT Occupations (ESCO + NCO-2015)":
         _render_occupation_explorer_fragment(db_str, version_key)
-    with tab_sk:
+    elif active_exp_tab == "Standardized IT Skills":
         _render_skill_explorer_fragment(db_str, version_key)
-    with tab_val:
+    elif active_exp_tab == "Dataset Quality & Validation":
         _render_quality_validation_fragment(db_str, version_key)

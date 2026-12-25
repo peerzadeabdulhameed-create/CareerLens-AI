@@ -671,16 +671,39 @@ def render_sidebar_chrome(
     render_sidebar_footer(settings, user, dataset)
 
 
+def populate_topbar_notifications(
+    bell_slot: Any,
+    settings: AppSettings,
+    user: AuthenticatedUser | None,
+) -> None:
+    """Populate the topbar notifications popover for non-admin users after main heading renders."""
+    if bell_slot is None or user is None or user.role == "admin":
+        return
+    from careerlens.db.repositories import list_user_notifications
+
+    db_target = get_db_target(settings)
+    notifs = list_user_notifications(db_target, actor=user, target_user_id=user.id)
+    unread = [n for n in notifs if not n["is_read"]]
+    with bell_slot.container():
+        with st.popover(f"🔔 {len(unread)}" if unread else "🔔", use_container_width=True):
+            if not notifs:
+                st.caption("All workspace notifications are clear.")
+            for n in notifs[:4]:
+                st.markdown(f"**{n['title']}** — {n['message']}")
+
+
 def render_workspace_topbar(
     settings: AppSettings,
     user: AuthenticatedUser | None,
     *,
     pending_approval_count: int | None = None,
-) -> None:
+    defer_user_notifications: bool = False,
+) -> Any | None:
     """Render functional top search, notifications bell, and user initials menu cleanly."""
     if user is None:
-        return
+        return None
 
+    bell_slot: Any | None = None
     c_search, c_bell, c_prof = st.columns([4.4, 0.85, 0.95], vertical_alignment="center")
     with c_search:
         placeholder = (
@@ -721,15 +744,12 @@ def render_workspace_topbar(
                 else:
                     st.caption("No pending approval alerts.")
         else:
-            from careerlens.db.repositories import list_user_notifications
-
-            notifs = list_user_notifications(db_target, actor=user, target_user_id=user.id)
-            unread = [n for n in notifs if not n["is_read"]]
-            with st.popover(f"🔔 {len(unread)}" if unread else "🔔", use_container_width=True):
-                if not notifs:
-                    st.caption("All workspace notifications are clear.")
-                for n in notifs[:4]:
-                    st.markdown(f"**{n['title']}** — {n['message']}")
+            bell_slot = st.empty()
+            if defer_user_notifications:
+                with bell_slot.container():
+                    st.button("🔔", disabled=True, use_container_width=True, key="cl_bell_placeholder")
+            else:
+                populate_topbar_notifications(bell_slot, settings, user)
 
     with c_prof:
         initials = _initials_for_name(user.full_name)
@@ -744,6 +764,7 @@ def render_workspace_topbar(
                     use_container_width=True,
                 ):
                     st.switch_page(pages["settings"])
+    return bell_slot
 
 
 def clear_authenticated_motion_chrome() -> None:

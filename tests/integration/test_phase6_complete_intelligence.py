@@ -494,6 +494,7 @@ def test_phase6_new_views_apptest_e2e(tmp_path: Path, monkeypatch: pytest.Monkey
     # 3. Interview Prep logs question
     at_int = AppTest.from_file(str(view_dir / "interview_view.py"), default_timeout=15)
     at_int.session_state["careerlens_user_id"] = user.id
+    at_int.session_state["cl_interview_active_tab"] = "Question Bank (6 Categories)"
     at_int.run()
     assert not at_int.exception
     [b for b in at_int.button if b.label == "Mark Practiced"][0].click().run()

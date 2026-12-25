@@ -44,6 +44,7 @@ from careerlens.ui.components import (
     load_asset_data_uri,
     render_hero,
     render_kpi_grid,
+    render_lazy_tabs,
     wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
@@ -672,23 +673,26 @@ def render_roadmap_page() -> None:
         ext_dict = None
         resume_text = ""
         recs = []
-    vocab = get_skill_vocabulary_cached(db_str, version_key)
-    merged_ext = merge_self_assessed_skills(
-        _rebuild_extraction(ext_dict),
-        profile.get("self_assessed_skills") or (),
-        vocab,
-    )
-
-    tab_profile, tab_roadmap, tab_graph, tab_assess = st.tabs(
+    active_rm_tab = render_lazy_tabs(
         [
             "Career Profile & Self-Assessment",
             "Personalized Learning Roadmap",
             "Interactive Career Knowledge Graph",
             "Structured Skill Assessment",
-        ]
+        ],
+        key="cl_roadmap_active_tab",
+        label="Roadmap sections",
     )
 
-    with tab_profile:
+    def _build_merged_ext() -> ResumeExtractionResult:
+        vocab = get_skill_vocabulary_cached(db_str, version_key)
+        return merge_self_assessed_skills(
+            _rebuild_extraction(ext_dict),
+            profile.get("self_assessed_skills") or (),
+            vocab,
+        )
+
+    if active_rm_tab == "Career Profile & Self-Assessment":
         active_skills = load_active_skills_cached(db_str, version_key, limit=500)
         skill_options = sorted({str(s["preferred_label"]) for s in active_skills})
         existing_assessed = [
@@ -793,10 +797,11 @@ def render_roadmap_page() -> None:
                 set_flash_message("Career profile and self-assessment saved cleanly.")
                 st.rerun()
 
-    with tab_roadmap:
+    elif active_rm_tab == "Personalized Learning Roadmap":
         if not all_occs:
             st.warning("No active India IT reference occupations loaded.")
         else:
+            merged_ext = _build_merged_ext()
             # Order roles cleanly by persisted recommendation scores first, then category match
             score_map = {int(r["occupation_id"]): float(r["overall_match_score"]) for r in recs}
             pref_cat = profile.get("target_category_name")
@@ -820,7 +825,8 @@ def render_roadmap_page() -> None:
                 db_cache_key=db_str,
             )
 
-    with tab_graph:
+    elif active_rm_tab == "Interactive Career Knowledge Graph":
+        merged_ext = _build_merged_ext()
         _render_knowledge_graph_section(
             settings_db=db_target,
             all_occs=all_occs,
@@ -833,7 +839,7 @@ def render_roadmap_page() -> None:
             recommendations=recs,
         )
 
-    with tab_assess:
+    elif active_rm_tab == "Structured Skill Assessment":
         _render_structured_assessment_section(
             settings_db=db_target,
             user=user,

@@ -65,6 +65,7 @@ from careerlens.ui.components import (
     format_verified_salary,
     render_hero,
     render_kpi_grid,
+    render_lazy_tabs,
     wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
@@ -1485,14 +1486,7 @@ def render_jobs_page() -> None:
     prof_exp = str(profile.get("experience_level") or "").strip().title()
     default_exp_idx = exp_options.index(prof_exp) if prof_exp in exp_options else 0
 
-    (
-        tab_search,
-        tab_rec,
-        tab_intern,
-        tab_companies,
-        tab_market,
-        tab_tracker,
-    ) = st.tabs(
+    active_job_tab = render_lazy_tabs(
         [
             "Search Jobs",
             "Recommended For You",
@@ -1500,10 +1494,12 @@ def render_jobs_page() -> None:
             "Top Companies",
             "India Job Market",
             "Saved Jobs & Applications",
-        ]
+        ],
+        key="cl_jobs_active_tab",
+        label="Jobs sections",
     )
 
-    with tab_search:
+    if active_job_tab == "Search Jobs":
         with st.form("cl_job_search_form", clear_on_submit=False):
             c1, c2, c3 = st.columns([2, 1, 1])
             with c1:
@@ -1670,7 +1666,7 @@ def render_jobs_page() -> None:
         else:
             st.info("Choose your career role, skills, and city above, then click **Search Jobs**.")
 
-    with tab_rec:
+    elif active_job_tab == "Recommended For You":
         _render_recommended_jobs_tab(
             settings=settings,
             user=user,
@@ -1679,7 +1675,7 @@ def render_jobs_page() -> None:
             prune_already_done=True,
         )
 
-    with tab_intern:
+    elif active_job_tab == "Internships & Fresher Jobs":
         _render_internships_fresher_tab(
             settings=settings,
             user=user,
@@ -1687,7 +1683,7 @@ def render_jobs_page() -> None:
             candidate_context=(cand_input, cand_meta),
         )
 
-    with tab_companies:
+    elif active_job_tab == "Top Companies":
         _render_top_companies_tab(
             settings=settings,
             user=user,
@@ -1696,12 +1692,12 @@ def render_jobs_page() -> None:
             prune_already_done=True,
         )
 
-    with tab_market:
+    elif active_job_tab == "India Job Market":
         _render_india_market_tab(
             db_path=get_db_target(settings),
             reference_skills=ref_skills,
             prune_already_done=True,
         )
 
-    with tab_tracker:
+    elif active_job_tab == "Saved Jobs & Applications":
         _render_application_tracker_fragment(db_target_cache_key(settings), user)

@@ -38,8 +38,10 @@ from careerlens.nlp.skill_extractor import (
 )
 from careerlens.ui.components import (
     build_resume_completeness_svg,
+    build_skeleton_cards_html,
     esc,
     load_asset_data_uri,
+    render_lazy_tabs,
     wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
@@ -993,6 +995,22 @@ def render_resume_page() -> None:
     user = require_page_access(get_db_target(settings), resource="resume_view")
     if user is None:
         return
+
+    # Paint static heading & skeleton immediately before DB reads.
+    st.markdown(
+        '<div style="display:flex;align-items:flex-start;gap:0.85rem;margin-bottom:0.25rem;">'
+        '<div style="width:42px;height:42px;border-radius:12px;background:#efeaff;color:#6d28d9;'
+        f'display:flex;align-items:center;justify-content:center;flex-shrink:0;">{_ICON_DOC_SVG}</div>'
+        '<div><h1 class="cl-hero-title" style="margin:0;padding:0;font-size:1.75rem;'
+        'line-height:1.18;">Resume & Skills</h1>'
+        '<div style="font-size:0.95rem;color:#5b5978;margin-top:0.15rem;">'
+        "Upload your resume, understand your skills, and improve it for better career "
+        "opportunities.</div></div></div>",
+        unsafe_allow_html=True,
+    )
+    resume_loading_slot = st.empty()
+    resume_loading_slot.markdown(build_skeleton_cards_html(3), unsafe_allow_html=True)
+
     resumes = list_user_resumes(get_db_target(settings), actor=user, target_user_id=user.id)
     db_str = db_target_cache_key(settings)
     version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
@@ -1038,18 +1056,7 @@ def render_resume_page() -> None:
         )
     )
 
-    # Clean Hero Header (matches reference)
-    st.markdown(
-        '<div style="display:flex;align-items:flex-start;gap:0.85rem;margin-bottom:0.25rem;">'
-        '<div style="width:42px;height:42px;border-radius:12px;background:#efeaff;color:#6d28d9;'
-        f'display:flex;align-items:center;justify-content:center;flex-shrink:0;">{_ICON_DOC_SVG}</div>'
-        '<div><h1 class="cl-hero-title" style="margin:0;padding:0;font-size:1.75rem;'
-        'line-height:1.18;">Resume & Skills</h1>'
-        '<div style="font-size:0.95rem;color:#5b5978;margin-top:0.15rem;">'
-        "Upload your resume, understand your skills, and improve it for better career "
-        "opportunities.</div></div></div>",
-        unsafe_allow_html=True,
-    )
+    resume_loading_slot.empty()
     if flash := consume_flash_message():
         st.success(flash)
     st.markdown(
@@ -1267,10 +1274,12 @@ def render_resume_page() -> None:
 
     with left_col:
         _render_file_strip_and_history()
-        tab1, tab2, tab3, tab4 = st.tabs(
-            ["Resume Overview", "My Skills", "Improve Resume", "Career Matches"]
+        active_res_tab = render_lazy_tabs(
+            ["Resume Overview", "My Skills", "Improve Resume", "Career Matches"],
+            key="cl_resume_active_tab",
+            label="Resume sections",
         )
-        with tab1:
+        if active_res_tab == "Resume Overview":
             _render_overview_tab(
                 resume_text=resume_text,
                 ext=ext,
@@ -1281,7 +1290,7 @@ def render_resume_page() -> None:
                 settings=settings,
                 user=user,
             )
-        with tab2:
+        elif active_res_tab == "My Skills":
             from careerlens.nlp.skill_extractor import _SAFE_STEM_LABELS
 
             ref_skill_rows = load_active_skills_cached(db_str, version_key, limit=1500)
@@ -1302,7 +1311,7 @@ def render_resume_page() -> None:
                 vocabulary_loader=_load_vocabulary,
                 skill_option_labels=option_labels,
             )
-        with tab3:
+        elif active_res_tab == "Improve Resume":
             _render_improve_tab(
                 settings=settings,
                 user=user,
@@ -1313,7 +1322,7 @@ def render_resume_page() -> None:
                 recs=recs_preview,
                 vocabulary_loader=_load_vocabulary,
             )
-        with tab4:
+        elif active_res_tab == "Career Matches":
             _render_career_matches_tab(
                 recs=recs_preview,
                 career_profile=career_profile,

@@ -25,7 +25,7 @@ from careerlens.db.repositories import (
 )
 from careerlens.nlp.intelligence import compute_career_readiness
 from careerlens.nlp.matcher import SCORE_DISCLAIMER
-from careerlens.ui.components import esc
+from careerlens.ui.components import build_skeleton_cards_html, esc
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
     active_dataset_version_tag,
@@ -168,6 +168,8 @@ def render_analytics_page() -> None:
         "</header>",
         unsafe_allow_html=True,
     )
+    loading_slot = st.empty()
+    loading_slot.markdown(build_skeleton_cards_html(3), unsafe_allow_html=True)
 
     resumes = [
         r
@@ -192,6 +194,7 @@ def render_analytics_page() -> None:
     resume_text = ""
 
     # Compact selector controls
+    loading_slot.empty()
     if resumes:
         ids = [int(r["id"]) for r in resumes]
         labels = {

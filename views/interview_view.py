@@ -49,7 +49,13 @@ from careerlens.nlp.interview_prep import (
     generate_interview_prep_pack,
     generate_mock_interview_question,
 )
-from careerlens.ui.components import KpiCardSpec, esc, render_hero, render_kpi_grid
+from careerlens.ui.components import (
+    KpiCardSpec,
+    esc,
+    render_hero,
+    render_kpi_grid,
+    render_lazy_tabs,
+)
 from careerlens.ui.runtime import (
     active_dataset_version_tag,
     db_target_cache_key,
@@ -1379,16 +1385,18 @@ def render_interview_page() -> None:
         ),
     )
 
-    tab_mock, tab_code, tab_bank, tab_perf = st.tabs(
+    active_int_tab = render_lazy_tabs(
         [
             "AI Mock Interview",
             "Coding Practice",
             "Question Bank (6 Categories)",
             "Performance Report",
-        ]
+        ],
+        key="cl_interview_active_tab",
+        label="Interview sections",
     )
 
-    with tab_mock:
+    if active_int_tab == "AI Mock Interview":
         _render_mock_interview_tab(
             settings=settings,
             user=user,
@@ -1400,10 +1408,10 @@ def render_interview_page() -> None:
             consent_external_ai=consent_external_ai,
         )
 
-    with tab_code:
+    elif active_int_tab == "Coding Practice":
         _render_coding_practice_tab(settings=settings, user=user)
 
-    with tab_bank:
+    elif active_int_tab == "Question Bank (6 Categories)":
         _render_question_bank_tab(
             settings=settings,
             user=user,
@@ -1414,7 +1422,7 @@ def render_interview_page() -> None:
             logs=logs,
         )
 
-    with tab_perf:
+    elif active_int_tab == "Performance Report":
         gap_list = tuple(recs[0].get("missing_essential_skills") or ()) if recs else ()
         _render_performance_report_tab(perf=perf, ctx_skills_gaps=gap_list)
 

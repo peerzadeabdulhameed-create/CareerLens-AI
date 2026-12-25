@@ -612,12 +612,18 @@ def test_upgraded_interview_view_apptest_workflow(
     assert not at.exception
     assert any("Final Mock Interview Report" in m.value for m in at.markdown)
 
-    # 4. Question bank "Mark Practiced" works cleanly
+    # 4. Question bank "Mark Practiced" works cleanly (switch lazy tab first)
+    at.session_state["cl_interview_active_tab"] = "Question Bank (6 Categories)"
+    at.run()
+    assert not at.exception
     next(b for b in at.button if b.label == "Mark Practiced").click().run()
     assert not at.exception
     assert any("Logged practice progress" in s.value for s in at.success)
 
     # 5. Coding practice default Python returns honest unavailable state without crash
+    at.session_state["cl_interview_active_tab"] = "Coding Practice"
+    at.run()
+    assert not at.exception
     next(b for b in at.button if b.label == "Run Code").click().run()
     assert not at.exception
     assert any("sandbox service is not configured" in w.value.lower() for w in at.warning)

@@ -31,6 +31,7 @@ from careerlens.ui.components import (
     KpiCardSpec,
     build_circular_progress_svg,
     build_kpi_grid_html,
+    build_skeleton_cards_html,
     build_skill_bar_list_html,
     build_top_matches_list_html,
     build_vacancy_card_html,
@@ -197,36 +198,7 @@ def render_dashboard_page() -> None:
     if flash:
         st.success(flash)
 
-    db_str = db_target_cache_key(settings)
-    dataset = load_active_dataset_cached(db_str)
-    version_key = active_dataset_version_tag(dataset)
-    counts = load_taxonomy_counts_cached(db_str, version_key)
-    resumes = list_user_resumes(db_target, actor=user, target_user_id=user.id)
-    career_profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
-    roadmap_items = list_learning_roadmap_items(
-        db_target, actor=user, target_user_id=user.id
-    )
-    assessments = list_skill_assessments(db_target, actor=user, target_user_id=user.id)
-    applications = list_job_applications(db_target, actor=user, target_user_id=user.id)
-
-    latest_resume = resumes[0] if resumes else None
-    if latest_resume:
-        resume_bundle = load_resume_bundle(
-            db_target,
-            actor=user,
-            resume_id=int(latest_resume["id"]),
-        )
-        extraction = resume_bundle["extraction"]
-        resume_text = resume_bundle["resume_text"] or ""
-        recommendations = resume_bundle["recommendations"]
-    else:
-        extraction = None
-        resume_text = ""
-        recommendations = []
-    cached_vacancies = list_cached_vacancies(db_target, limit=25)
-    top_rec = recommendations[0] if recommendations else None
-
-    # 1. Strict Reference Welcome Banner ("Welcome back" ONLY — no name or waving hand emoji)
+    # Render static welcome shell & skeleton immediately before DB reads (no private user data).
     with st.container(key="cl_welcome_card"):
         col_w_left, col_w_right = st.columns([1.22, 0.98], vertical_alignment="center")
         with col_w_left:
@@ -255,6 +227,39 @@ def render_dashboard_page() -> None:
                     _navigate_to("recommendations")
         with col_w_right:
             _careerlens_welcome_stage(key="cl_welcome_3d_stage", default=None)
+
+    loading_slot = st.empty()
+    loading_slot.markdown(build_skeleton_cards_html(4), unsafe_allow_html=True)
+
+    db_str = db_target_cache_key(settings)
+    dataset = load_active_dataset_cached(db_str)
+    version_key = active_dataset_version_tag(dataset)
+    counts = load_taxonomy_counts_cached(db_str, version_key)
+    resumes = list_user_resumes(db_target, actor=user, target_user_id=user.id)
+    career_profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
+    roadmap_items = list_learning_roadmap_items(
+        db_target, actor=user, target_user_id=user.id
+    )
+    assessments = list_skill_assessments(db_target, actor=user, target_user_id=user.id)
+    applications = list_job_applications(db_target, actor=user, target_user_id=user.id)
+
+    latest_resume = resumes[0] if resumes else None
+    if latest_resume:
+        resume_bundle = load_resume_bundle(
+            db_target,
+            actor=user,
+            resume_id=int(latest_resume["id"]),
+        )
+        extraction = resume_bundle["extraction"]
+        resume_text = resume_bundle["resume_text"] or ""
+        recommendations = resume_bundle["recommendations"]
+    else:
+        extraction = None
+        resume_text = ""
+        recommendations = []
+    cached_vacancies = list_cached_vacancies(db_target, limit=25)
+    top_rec = recommendations[0] if recommendations else None
+    loading_slot.empty()
 
     # Compute real readiness, matches & progress
     ext_model = (

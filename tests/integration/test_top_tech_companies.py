@@ -440,6 +440,7 @@ render_jobs_page()
         default_timeout=25,
     )
     at.session_state["careerlens_user_id"] = user.id
+    at.session_state["cl_jobs_active_tab"] = "Top Companies"
     at.session_state["cl_selected_company_explorer"] = "Amazon"
     at.run()
     assert len(at.exception) == 0

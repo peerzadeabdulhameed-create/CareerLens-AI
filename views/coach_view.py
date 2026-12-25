@@ -395,6 +395,18 @@ def render_coach_page() -> None:
     if user is None:
         return
 
+    # Paint static Coach marker & skeleton immediately before DB reads.
+    st.markdown(
+        '<div class="cl-coach-page-marker" aria-hidden="true"></div>',
+        unsafe_allow_html=True,
+    )
+    coach_loading_slot = st.empty()
+    coach_loading_slot.markdown(
+        '<h2 style="margin:0 0 0.4rem 0;font-size:1.35rem;color:#17143D;">AI Career Coach</h2>'
+        '<div style="height:14px;width:46%;border-radius:6px;background:#ebe5ff;margin-bottom:0.8rem;"></div>',
+        unsafe_allow_html=True,
+    )
+
     prefs = get_privacy_preferences(get_db_target(settings), actor=user, target_user_id=user.id)
     share_workspace_ai = bool(prefs.get("consent_external_ai", False))
     last_unavail = bool(st.session_state.get("cl_coach_last_unavailable", False))
@@ -451,11 +463,7 @@ def render_coach_page() -> None:
         str(settings.project_root / "assets" / "coach_robot_mascot.webp")
     )
     user_initials = _initials_for_name(user.full_name or user.username)
-
-    st.markdown(
-        '<div class="cl-coach-page-marker" aria-hidden="true"></div>',
-        unsafe_allow_html=True,
-    )
+    coach_loading_slot.empty()
 
     c_main, c_ctx = st.columns([2.35, 0.95], gap="large")
 

@@ -145,6 +145,9 @@ render_roadmap_page()
     at_rm.selectbox(key="cl_prof_cat").set_value("Python Development")
     at_rm.selectbox(key="cl_prof_city").set_value("Pune")
     at_rm.number_input(key="cl_prof_hours").set_value(12)
+    at_rm.session_state["cl_roadmap_active_tab"] = "Personalized Learning Roadmap"
+    at_rm.run()
+    assert len(at_rm.exception) == 0
     at_rm.button(key="cl_roadmap_generate_btn").click().run()
     assert len(at_rm.exception) == 0
     assert any("Saved" in s.value for s in at_rm.success)

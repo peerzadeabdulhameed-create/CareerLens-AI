@@ -71,6 +71,7 @@ from careerlens.ui.runtime import (  # noqa: E402
     get_runtime_settings,
     load_active_dataset_cached,
     mount_authenticated_motion_and_fab,
+    populate_topbar_notifications,
     render_sidebar_brand,
     render_sidebar_footer,
     render_workspace_topbar,
@@ -360,13 +361,15 @@ def main() -> None:
             st.session_state["_cl_dash_boot_done"] = True
             if not st.session_state.get("_cl_seen_auth_splash"):
                 render_dashboard_boot_splash()
-        render_workspace_topbar(
+        bell_slot = render_workspace_topbar(
             settings,
             user,
             pending_approval_count=admin_pending_count,
+            defer_user_notifications=True,
         )
         mount_authenticated_motion_and_fab(user)
         nav.run()
+        populate_topbar_notifications(bell_slot, settings, user)
     else:
         clear_authenticated_motion_chrome()
         nav.run()
