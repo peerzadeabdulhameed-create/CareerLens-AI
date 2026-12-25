@@ -12,19 +12,12 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from careerlens.db.repositories import (
-    compute_interview_performance_summary,
     create_interview_session,
     get_interview_session,
-    get_privacy_preferences,
-    get_resume_extraction,
-    get_user_career_profile,
     list_coding_submissions,
-    list_interview_practice_logs,
     list_interview_sessions,
     list_interview_turns,
-    list_learning_roadmap_items,
-    list_user_recommendations,
-    list_user_resumes,
+    load_user_workspace_bundle,
     log_coding_submission,
     log_interview_practice,
     record_interview_turn,
@@ -247,6 +240,7 @@ def _render_mock_interview_tab(
     recs: list[dict[str, Any]],
     roadmap_items: list[dict[str, Any]],
     consent_external_ai: bool,
+    recent_sessions: list[dict[str, Any]] | None = None,
 ) -> None:
     """Feature 1, 2 & 4: Interactive Timed AI Mock Interview + Evaluation + Report."""
     # Clear stale cross-user session pointer if different account logged in
@@ -395,8 +389,12 @@ def _render_mock_interview_tab(
             st.session_state.pop("cl_int_timer_state", None)
             st.rerun()
 
-        recent_sess = list_interview_sessions(
-            get_db_target(settings), actor=user, target_user_id=user.id, limit=5
+        recent_sess = (
+            recent_sessions
+            if recent_sessions is not None
+            else list_interview_sessions(
+                get_db_target(settings), actor=user, target_user_id=user.id, limit=5
+            )
         )
         resumable = [s for s in recent_sess if s["status"] in {"active", "paused"}]
         if resumable:
@@ -1312,32 +1310,32 @@ def render_interview_page() -> None:
     if flash_msg:
         st.success(str(flash_msg))
 
-    profile = get_user_career_profile(get_db_target(settings), actor=user, target_user_id=user.id)
-    prefs = get_privacy_preferences(get_db_target(settings), actor=user, target_user_id=user.id)
+    workspace = load_user_workspace_bundle(
+        get_db_target(settings),
+        actor=user,
+        target_user_id=user.id,
+        include_profile=True,
+        include_privacy_prefs=True,
+        include_resumes=True,
+        include_resume_bundle=True,
+        only_successful_resume=True,
+        include_resume_text=False,
+        include_resume_extraction=True,
+        include_resume_recommendations=True,
+        include_roadmap_items=True,
+        include_interview_logs=True,
+        include_interview_summary=True,
+    )
+    profile = workspace["profile"]
+    prefs = workspace["privacy_prefs"]
     consent_external_ai = bool(prefs.get("consent_external_ai", False))
-    resumes = [
-        r
-        for r in list_user_resumes(get_db_target(settings), actor=user, target_user_id=user.id)
-        if r["extraction_status"] == "success"
-    ]
-    latest_rid = int(resumes[0]["id"]) if resumes else None
-    ext = (
-        get_resume_extraction(get_db_target(settings), actor=user, resume_id=latest_rid)
-        if latest_rid
-        else None
-    )
-    recs = (
-        list_user_recommendations(get_db_target(settings), actor=user, resume_id=latest_rid)
-        if latest_rid
-        else []
-    )
-    roadmap_items = list_learning_roadmap_items(
-        get_db_target(settings), actor=user, target_user_id=user.id
-    )
-    logs = list_interview_practice_logs(get_db_target(settings), actor=user, target_user_id=user.id)
-    perf = compute_interview_performance_summary(
-        get_db_target(settings), actor=user, target_user_id=user.id
-    )
+    resumes = [r for r in workspace["resumes"] if r["extraction_status"] == "success"]
+    resume_bundle = workspace["resume_bundle"]
+    ext = resume_bundle["extraction"]
+    recs = resume_bundle["recommendations"]
+    roadmap_items = workspace["roadmap_items"]
+    logs = workspace["interview_logs"]
+    perf = workspace["interview_summary"]
     db_str = db_target_cache_key(settings)
     version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
     all_occs = load_occupations_by_category_cached(db_str, None, version_key)
@@ -1406,6 +1404,7 @@ def render_interview_page() -> None:
             recs=recs,
             roadmap_items=roadmap_items,
             consent_external_ai=consent_external_ai,
+            recent_sessions=perf["recent_sessions"][:5],
         )
 
     elif active_int_tab == "Coding Practice":

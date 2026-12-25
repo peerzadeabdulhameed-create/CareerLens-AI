@@ -623,6 +623,30 @@ def get_taxonomy_quality_summary(db_path: DbTarget) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _fetch_privacy_preferences_on_conn(conn: Any, target_user_id: int) -> dict[str, Any]:
+    """Fetch user privacy preferences on an existing connection (caller verifies authz)."""
+    row = conn.execute(
+        """
+        SELECT user_id, consent_resume_storage, consent_analytics_aggregation,
+               COALESCE(consent_external_ai, FALSE) AS consent_external_ai,
+               retention_days, updated_at
+        FROM user_privacy_preferences
+        WHERE user_id = ?;
+        """,
+        (target_user_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Privacy preferences not found for user_id={target_user_id}")
+    return {
+        "user_id": int(row["user_id"]),
+        "consent_resume_storage": bool(row["consent_resume_storage"]),
+        "consent_analytics_aggregation": bool(row["consent_analytics_aggregation"]),
+        "consent_external_ai": bool(row["consent_external_ai"]),
+        "retention_days": int(row["retention_days"]),
+        "updated_at": row["updated_at"],
+    }
+
+
 def get_privacy_preferences(
     db_path: Path,
     *,
@@ -635,26 +659,7 @@ def get_privacy_preferences(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        row = conn.execute(
-            """
-            SELECT user_id, consent_resume_storage, consent_analytics_aggregation,
-                   COALESCE(consent_external_ai, FALSE) AS consent_external_ai,
-                   retention_days, updated_at
-            FROM user_privacy_preferences
-            WHERE user_id = ?;
-            """,
-            (target_user_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"Privacy preferences not found for user_id={target_user_id}")
-        return {
-            "user_id": int(row["user_id"]),
-            "consent_resume_storage": bool(row["consent_resume_storage"]),
-            "consent_analytics_aggregation": bool(row["consent_analytics_aggregation"]),
-            "consent_external_ai": bool(row["consent_external_ai"]),
-            "retention_days": int(row["retention_days"]),
-            "updated_at": row["updated_at"],
-        }
+        return _fetch_privacy_preferences_on_conn(conn, target_user_id)
     finally:
         conn.close()
 
@@ -730,6 +735,27 @@ def update_privacy_preferences(
     return get_privacy_preferences(db_path, actor=actor, target_user_id=target_user_id)
 
 
+def _fetch_user_resumes_on_conn(conn: Any, target_user_id: int) -> list[dict[str, Any]]:
+    """Return resumes owned by target_user_id on an existing connection (caller verifies authz)."""
+    rows = conn.execute(
+        """
+        SELECT id, user_id, original_filename, stored_filename, storage_bucket,
+               storage_object_key, file_ext, mime_type, file_size_bytes, sha256_hash,
+               word_count, extraction_status, extraction_warnings_json, uploaded_at
+        FROM resumes
+        WHERE user_id = ?
+        ORDER BY uploaded_at DESC, id DESC;
+        """,
+        (target_user_id,),
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["extraction_warnings"] = json.loads(item.pop("extraction_warnings_json") or "[]")
+        results.append(item)
+    return results
+
+
 def list_user_resumes(
     db_path: Path,
     *,
@@ -742,23 +768,7 @@ def list_user_resumes(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        rows = conn.execute(
-            """
-            SELECT id, user_id, original_filename, stored_filename, storage_bucket,
-                   storage_object_key, file_ext, mime_type, file_size_bytes, sha256_hash,
-                   word_count, extraction_status, extraction_warnings_json, uploaded_at
-            FROM resumes
-            WHERE user_id = ?
-            ORDER BY uploaded_at DESC, id DESC;
-            """,
-            (target_user_id,),
-        ).fetchall()
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            item["extraction_warnings"] = json.loads(item.pop("extraction_warnings_json") or "[]")
-            results.append(item)
-        return results
+        return _fetch_user_resumes_on_conn(conn, target_user_id)
     finally:
         conn.close()
 
@@ -1202,6 +1212,38 @@ def export_user_data(
     }
 
 
+def _fetch_user_career_profile_on_conn(conn: Any, target_user_id: int) -> dict[str, Any]:
+    """Return user's saved career profile on an existing connection (caller verifies authz)."""
+    row = conn.execute(
+        """
+        SELECT user_id, target_category_name, preferred_city, remote_preference,
+               experience_level, weekly_study_hours, self_assessed_skills_json,
+               career_goal_note, onboarding_completed, onboarding_user_type, updated_at
+        FROM user_career_profiles
+        WHERE user_id = ?;
+        """,
+        (target_user_id,),
+    ).fetchone()
+    if row is None:
+        return {
+            "user_id": int(target_user_id),
+            "target_category_name": None,
+            "preferred_city": "Bengaluru",
+            "remote_preference": "hybrid",
+            "experience_level": "fresher",
+            "weekly_study_hours": 10,
+            "self_assessed_skills": [],
+            "career_goal_note": "",
+            "onboarding_completed": False,
+            "onboarding_user_type": None,
+            "updated_at": None,
+        }
+    item = dict(row)
+    item["onboarding_completed"] = bool(item.get("onboarding_completed"))
+    item["self_assessed_skills"] = json.loads(item.pop("self_assessed_skills_json") or "[]")
+    return item
+
+
 def get_user_career_profile(
     db_path: Path,
     *,
@@ -1214,34 +1256,7 @@ def get_user_career_profile(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        row = conn.execute(
-            """
-            SELECT user_id, target_category_name, preferred_city, remote_preference,
-                   experience_level, weekly_study_hours, self_assessed_skills_json,
-                   career_goal_note, onboarding_completed, onboarding_user_type, updated_at
-            FROM user_career_profiles
-            WHERE user_id = ?;
-            """,
-            (target_user_id,),
-        ).fetchone()
-        if row is None:
-            return {
-                "user_id": int(target_user_id),
-                "target_category_name": None,
-                "preferred_city": "Bengaluru",
-                "remote_preference": "hybrid",
-                "experience_level": "fresher",
-                "weekly_study_hours": 10,
-                "self_assessed_skills": [],
-                "career_goal_note": "",
-                "onboarding_completed": False,
-                "onboarding_user_type": None,
-                "updated_at": None,
-            }
-        item = dict(row)
-        item["onboarding_completed"] = bool(item.get("onboarding_completed"))
-        item["self_assessed_skills"] = json.loads(item.pop("self_assessed_skills_json") or "[]")
-        return item
+        return _fetch_user_career_profile_on_conn(conn, target_user_id)
     finally:
         conn.close()
 
@@ -1401,6 +1416,41 @@ def complete_user_onboarding(
     return get_user_career_profile(db_path, actor=actor, target_user_id=target_user_id)
 
 
+def _fetch_learning_roadmap_items_on_conn(
+    conn: Any,
+    target_user_id: int,
+    *,
+    occupation_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return personalized learning roadmap items on an existing connection (caller verifies authz)."""
+    clauses = ["lr.user_id = ?"]
+    params: list[Any] = [target_user_id]
+    if occupation_id is not None:
+        clauses.append("lr.occupation_id = ?")
+        params.append(int(occupation_id))
+    where_sql = " AND ".join(clauses)
+
+    rows = conn.execute(
+        f"""
+        SELECT
+            lr.id, lr.user_id, lr.occupation_id, lr.resume_id,
+            o.title AS occupation_title, c.name AS category_name,
+            lr.skill_code, lr.skill_name, lr.skill_type,
+            lr.priority_tier, lr.phase_order, lr.estimated_hours,
+            lr.guidance_text, lr.status, lr.notes, lr.created_at, lr.updated_at
+        FROM learning_roadmap_items lr
+        INNER JOIN occupations o ON o.id = lr.occupation_id
+        INNER JOIN it_categories c ON c.id = o.category_id
+        WHERE {where_sql}
+        ORDER BY lr.occupation_id ASC, lr.phase_order ASC,
+                 CASE lr.priority_tier WHEN 'essential' THEN 0 ELSE 1 END,
+                 lr.skill_name ASC;
+        """,  # noqa: S608 - static SQL predicates with parameterized bindings
+        params,
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def list_learning_roadmap_items(
     db_path: Path,
     *,
@@ -1412,34 +1462,11 @@ def list_learning_roadmap_items(
     require_owner_or_admin(
         actor, target_user_id, db_path=db_path, resource=f"roadmap:user:{target_user_id}"
     )
-    clauses = ["lr.user_id = ?"]
-    params: list[Any] = [target_user_id]
-    if occupation_id is not None:
-        clauses.append("lr.occupation_id = ?")
-        params.append(int(occupation_id))
-    where_sql = " AND ".join(clauses)
-
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        rows = conn.execute(
-            f"""
-            SELECT
-                lr.id, lr.user_id, lr.occupation_id, lr.resume_id,
-                o.title AS occupation_title, c.name AS category_name,
-                lr.skill_code, lr.skill_name, lr.skill_type,
-                lr.priority_tier, lr.phase_order, lr.estimated_hours,
-                lr.guidance_text, lr.status, lr.notes, lr.created_at, lr.updated_at
-            FROM learning_roadmap_items lr
-            INNER JOIN occupations o ON o.id = lr.occupation_id
-            INNER JOIN it_categories c ON c.id = o.category_id
-            WHERE {where_sql}
-            ORDER BY lr.occupation_id ASC, lr.phase_order ASC,
-                     CASE lr.priority_tier WHEN 'essential' THEN 0 ELSE 1 END,
-                     lr.skill_name ASC;
-            """,  # noqa: S608 - static SQL predicates with parameterized bindings
-            params,
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_learning_roadmap_items_on_conn(
+            conn, target_user_id, occupation_id=occupation_id
+        )
     finally:
         conn.close()
 
@@ -2372,6 +2399,32 @@ def log_interview_practice(
     return list_interview_practice_logs(db_path, actor=actor, target_user_id=target_user_id)[0]
 
 
+def _fetch_interview_practice_logs_on_conn(
+    conn: Any,
+    target_user_id: int,
+    *,
+    limit: int = 50,
+    ascending: bool = False,
+) -> list[dict[str, Any]]:
+    """Fetch user's interview practice logs on an existing connection (caller verifies authz)."""
+    if ascending:
+        rows = conn.execute(
+            "SELECT * FROM interview_practice_logs WHERE user_id = ? ORDER BY id ASC;",
+            (target_user_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    rows = conn.execute(
+        """
+        SELECT * FROM interview_practice_logs
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT ?;
+        """,
+        (target_user_id, max(1, min(int(limit), 200))),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def list_interview_practice_logs(
     db_path: Path,
     *,
@@ -2385,16 +2438,7 @@ def list_interview_practice_logs(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        rows = conn.execute(
-            """
-            SELECT * FROM interview_practice_logs
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT ?;
-            """,
-            (target_user_id, max(1, min(int(limit), 200))),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_interview_practice_logs_on_conn(conn, target_user_id, limit=limit)
     finally:
         conn.close()
 
@@ -3233,36 +3277,31 @@ def list_coding_submissions(
         conn.close()
 
 
-def compute_interview_performance_summary(
-    db_path: Path,
-    *,
-    actor: AuthenticatedUser,
+def _fetch_interview_performance_summary_on_conn(
+    conn: Any,
     target_user_id: int,
+    *,
+    practice_logs_asc: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compute genuine performance analytics strictly from stored DB interview & coding records."""
-    require_owner_or_admin(
-        actor, target_user_id, db_path=db_path, resource=f"interview:{target_user_id}"
-    )
-    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
-    try:
-        sess_rows = conn.execute(
-            "SELECT * FROM interview_sessions WHERE user_id = ? ORDER BY id ASC;",
-            (target_user_id,),
-        ).fetchall()
-        turn_rows = conn.execute(
-            "SELECT * FROM interview_turns WHERE user_id = ? ORDER BY id ASC;",
-            (target_user_id,),
-        ).fetchall()
-        log_rows = conn.execute(
-            "SELECT * FROM interview_practice_logs WHERE user_id = ? ORDER BY id ASC;",
-            (target_user_id,),
-        ).fetchall()
-        code_rows = conn.execute(
-            "SELECT * FROM coding_submissions WHERE user_id = ? ORDER BY id ASC;",
-            (target_user_id,),
-        ).fetchall()
-    finally:
-        conn.close()
+    """Compute genuine interview performance summary on an existing connection."""
+    sess_rows = conn.execute(
+        "SELECT * FROM interview_sessions WHERE user_id = ? ORDER BY id ASC;",
+        (target_user_id,),
+    ).fetchall()
+    turn_rows = conn.execute(
+        "SELECT * FROM interview_turns WHERE user_id = ? ORDER BY id ASC;",
+        (target_user_id,),
+    ).fetchall()
+    if practice_logs_asc is None:
+        practice_logs = _fetch_interview_practice_logs_on_conn(
+            conn, target_user_id, ascending=True
+        )
+    else:
+        practice_logs = practice_logs_asc
+    code_rows = conn.execute(
+        "SELECT * FROM coding_submissions WHERE user_id = ? ORDER BY id ASC;",
+        (target_user_id,),
+    ).fetchall()
 
     sessions = []
     for idx, r in enumerate(sess_rows, start=1):
@@ -3270,7 +3309,6 @@ def compute_interview_performance_summary(
         s_dict["session_number"] = idx
         sessions.append(s_dict)
     turns = [_hydrate_interview_turn(r) for r in turn_rows]
-    practice_logs = [dict(r) for r in log_rows]
     coding_subs = [dict(r) for r in code_rows]
 
     completed_sessions = sum(
@@ -3385,3 +3423,181 @@ def compute_interview_performance_summary(
         "recent_sessions": list(reversed(sessions))[:20],
         "recent_coding": list(reversed(coding_subs))[:15],
     }
+
+
+def compute_interview_performance_summary(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+) -> dict[str, Any]:
+    """Compute genuine performance analytics strictly from stored DB interview & coding records."""
+    require_owner_or_admin(
+        actor, target_user_id, db_path=db_path, resource=f"interview:{target_user_id}"
+    )
+    conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
+    try:
+        return _fetch_interview_performance_summary_on_conn(conn, target_user_id)
+    finally:
+        conn.close()
+
+
+def load_user_workspace_bundle(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+    include_profile: bool = False,
+    include_privacy_prefs: bool = False,
+    include_resumes: bool = False,
+    include_resume_bundle: bool = False,
+    resume_id: int | None = None,
+    only_successful_resume: bool = False,
+    include_resume_text: bool = True,
+    include_resume_extraction: bool = True,
+    include_resume_recommendations: bool = True,
+    include_roadmap_items: bool = False,
+    roadmap_occupation_id: int | None = None,
+    include_interview_logs: bool = False,
+    interview_logs_limit: int = 50,
+    include_interview_summary: bool = False,
+) -> dict[str, Any]:
+    """Load requested user workspace sections in one authorized read-only transaction.
+
+    Security contract:
+    - Verifies owner-or-admin authorization for target_user_id before opening any read tx
+      or querying child tables; denial runs require_owner_or_admin() in its own write tx.
+    - Verifies explicit resume_id ownership inside the same read-only tx; IDOR denial exits
+      the read-only tx before logging the audit event via require_owner_or_admin().
+    - Never performs a second SELECT on resumes when ownership was already verified in the tx.
+    - Never caches user-specific bundles across users or sessions.
+    """
+    if not _is_owner_or_admin_authorized(actor, target_user_id):
+        require_owner_or_admin(
+            actor,
+            target_user_id,
+            db_path=db_path,
+            resource=f"workspace_bundle:{target_user_id}",
+        )
+
+    result: dict[str, Any] = {
+        "profile": None,
+        "privacy_prefs": None,
+        "resumes": [],
+        "selected_resume_id": None,
+        "resume_bundle": {
+            "exists": False,
+            "resume_text": None,
+            "extraction": None,
+            "recommendations": [],
+        },
+        "roadmap_items": [],
+        "interview_logs": [],
+        "interview_summary": None,
+    }
+    denied_resume_owner_id: int | None = None
+    eff_logs_limit = max(1, min(int(interview_logs_limit), 200))
+
+    with transaction(db_path, read_only=True, context=_actor_ctx(actor)) as conn:
+        if include_profile:
+            result["profile"] = _fetch_user_career_profile_on_conn(conn, target_user_id)
+        if include_privacy_prefs:
+            result["privacy_prefs"] = _fetch_privacy_preferences_on_conn(conn, target_user_id)
+
+        resumes_list: list[dict[str, Any]] = []
+        if include_resumes or (include_resume_bundle and resume_id is None):
+            resumes_list = _fetch_user_resumes_on_conn(conn, target_user_id)
+            if include_resumes:
+                result["resumes"] = resumes_list
+
+        if include_resume_bundle:
+            selected_rid: int | None = None
+            verified_in_resumes = False
+            resume_text_val: str | None = None
+
+            if resume_id is not None:
+                cand_rid = int(resume_id)
+                if any(int(r["id"]) == cand_rid for r in resumes_list):
+                    selected_rid = cand_rid
+                    verified_in_resumes = True
+                else:
+                    cols = "user_id, extracted_text" if include_resume_text else "user_id"
+                    owner_row = conn.execute(
+                        f"SELECT {cols} FROM resumes WHERE id = ?;",  # noqa: S608 - static columns
+                        (cand_rid,),
+                    ).fetchone()
+                    if owner_row is not None:
+                        owner_id = int(owner_row["user_id"])
+                        if not _is_owner_or_admin_authorized(actor, owner_id):
+                            denied_resume_owner_id = owner_id
+                        else:
+                            selected_rid = cand_rid
+                            if include_resume_text:
+                                raw_text = owner_row["extracted_text"]
+                                resume_text_val = str(raw_text) if raw_text is not None else None
+            else:
+                candidates = (
+                    [r for r in resumes_list if r["extraction_status"] == "success"]
+                    if only_successful_resume
+                    else resumes_list
+                )
+                if candidates:
+                    selected_rid = int(candidates[0]["id"])
+                    verified_in_resumes = True
+
+            if denied_resume_owner_id is None and selected_rid is not None:
+                if verified_in_resumes and include_resume_text:
+                    text_row = conn.execute(
+                        "SELECT extracted_text FROM resumes WHERE id = ?;",
+                        (selected_rid,),
+                    ).fetchone()
+                    raw_text = text_row["extracted_text"] if text_row is not None else None
+                    resume_text_val = str(raw_text) if raw_text is not None else None
+
+                result["selected_resume_id"] = selected_rid
+                result["resume_bundle"] = {
+                    "exists": True,
+                    "resume_text": resume_text_val if include_resume_text else None,
+                    "extraction": (
+                        _fetch_resume_extraction_on_conn(conn, selected_rid)
+                        if include_resume_extraction
+                        else None
+                    ),
+                    "recommendations": (
+                        _fetch_recommendations_on_conn(conn, selected_rid)
+                        if include_resume_recommendations
+                        else []
+                    ),
+                }
+
+        if denied_resume_owner_id is None:
+            if include_roadmap_items:
+                result["roadmap_items"] = _fetch_learning_roadmap_items_on_conn(
+                    conn, target_user_id, occupation_id=roadmap_occupation_id
+                )
+
+            if include_interview_logs and include_interview_summary:
+                all_logs_asc = _fetch_interview_practice_logs_on_conn(
+                    conn, target_user_id, ascending=True
+                )
+                result["interview_logs"] = list(reversed(all_logs_asc))[:eff_logs_limit]
+                result["interview_summary"] = _fetch_interview_performance_summary_on_conn(
+                    conn, target_user_id, practice_logs_asc=all_logs_asc
+                )
+            elif include_interview_logs:
+                result["interview_logs"] = _fetch_interview_practice_logs_on_conn(
+                    conn, target_user_id, limit=eff_logs_limit
+                )
+            elif include_interview_summary:
+                result["interview_summary"] = _fetch_interview_performance_summary_on_conn(
+                    conn, target_user_id
+                )
+
+    if denied_resume_owner_id is not None:
+        require_owner_or_admin(
+            actor,
+            denied_resume_owner_id,
+            db_path=db_path,
+            resource=f"resume_bundle:{resume_id}",
+        )
+    return result
