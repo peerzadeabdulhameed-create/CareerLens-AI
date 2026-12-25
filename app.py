@@ -62,6 +62,7 @@ from careerlens.ui.components import (  # noqa: E402
 from careerlens.ui.runtime import (  # noqa: E402
     DB_ERROR_SESSION_KEY,
     SESSION_ONBOARDING_DONE_USER_ID,
+    begin_auth_request_scope,
     clear_authenticated_motion_chrome,
     db_target_cache_key,
     fetch_admin_pending_approval_count,
@@ -100,6 +101,12 @@ def _is_onboarding_completed_for_session(db_target: object, user: object) -> boo
 
 def main() -> None:
     """Initialize runtime environment, enforce navigation RBAC, and dispatch active page."""
+    with begin_auth_request_scope():
+        _run_app()
+
+
+def _run_app() -> None:
+    """Execute one Streamlit script run inside a fresh per-rerun auth scope."""
     settings = get_runtime_settings()
     db_target = get_db_target(settings)
     inject_global_styles(settings.project_root / "assets" / "styles.css")

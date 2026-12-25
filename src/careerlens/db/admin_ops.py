@@ -6,6 +6,8 @@ import csv
 import io
 import json
 import re
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +27,7 @@ from careerlens.db.connection import (
     DbTarget,
     database_exists,
     get_connection,
+    is_operational_error,
     is_postgres_connection,
     is_postgres_target,
     sql_iso_date_expr,
@@ -52,6 +55,60 @@ def _dir_size_bytes(path: Path) -> int:
 # ---------------------------------------------------------------------------
 # System Configuration Settings (RBAC-Protected for Writes)
 # ---------------------------------------------------------------------------
+
+
+_SESSION_TIMEOUT_TTL_SECONDS = 60.0
+_SESSION_TIMEOUT_LOCK = threading.Lock()
+_SESSION_TIMEOUT_CACHE: dict[str, tuple[float, int]] = {}
+
+
+def _session_timeout_cache_key(db_path: DbTarget) -> str:
+    """Return a secret-free key identifying the active database target for timeout caching."""
+    if isinstance(db_path, Path):
+        return f"sqlite:{db_path.resolve()}"
+    if getattr(db_path, "has_postgres_config", False):
+        return f"postgres:{db_path.redacted_database_target()}"
+    return f"sqlite:{db_path.db_path.resolve()}"
+
+
+def clear_session_timeout_cache(db_path: DbTarget | None = None) -> None:
+    """Invalidate cached non-secret session_timeout_minutes value(s)."""
+    with _SESSION_TIMEOUT_LOCK:
+        if db_path is None:
+            _SESSION_TIMEOUT_CACHE.clear()
+        else:
+            _SESSION_TIMEOUT_CACHE.pop(_session_timeout_cache_key(db_path), None)
+
+
+def get_session_timeout_minutes(db_path: DbTarget) -> int:
+    """Return validated session_timeout_minutes with a short TTL cache (non-secret setting)."""
+    if not database_exists(db_path):
+        return DEFAULT_SESSION_TIMEOUT_MINUTES
+    cache_key = _session_timeout_cache_key(db_path)
+    now_mono = time.monotonic()
+    with _SESSION_TIMEOUT_LOCK:
+        cached = _SESSION_TIMEOUT_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now_mono:
+            return cached[1]
+    try:
+        with transaction(db_path, read_only=True) as conn:
+            row = conn.execute(
+                "SELECT setting_value FROM system_settings WHERE setting_key = ?;",
+                ("session_timeout_minutes",),
+            ).fetchone()
+            if row and str(row["setting_value"]).isdigit():
+                val = max(5, min(1440, int(row["setting_value"])))
+                with _SESSION_TIMEOUT_LOCK:
+                    _SESSION_TIMEOUT_CACHE[cache_key] = (
+                        time.monotonic() + _SESSION_TIMEOUT_TTL_SECONDS,
+                        val,
+                    )
+                return val
+    except Exception as exc:
+        if is_operational_error(exc) or isinstance(exc, ValueError):
+            return DEFAULT_SESSION_TIMEOUT_MINUTES
+        raise
+    return DEFAULT_SESSION_TIMEOUT_MINUTES
 
 
 def get_system_settings_map(db_path: DbTarget) -> dict[str, str]:
@@ -126,6 +183,8 @@ def update_system_setting(
             status="success",
             details={"setting_value": cleaned_val},
         )
+    if setting_key == "session_timeout_minutes":
+        clear_session_timeout_cache(db_path)
     return get_system_settings_map(db_path)
 
 

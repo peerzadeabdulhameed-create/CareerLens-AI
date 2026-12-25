@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,14 +20,16 @@ from careerlens.config import (
     compute_runtime_secrets_fingerprint,
     load_settings,
 )
-from careerlens.constants import DEFAULT_SESSION_TIMEOUT_MINUTES
 from careerlens.data_pipeline.ingestor import ensure_active_dataset_loaded
+from careerlens.db.admin_ops import (
+    clear_session_timeout_cache,
+    get_session_timeout_minutes,
+)
 from careerlens.db.connection import (
     DbContext,
     DbTarget,
     database_exists,
     is_db_unavailable_error,
-    is_operational_error,
     rls_context,
     transaction,
 )
@@ -385,28 +390,47 @@ def clear_taxonomy_caches() -> None:
     get_career_matcher_cached.clear()
     get_skill_vocabulary_cached.clear()
     load_skill_metadata_cached.clear()
+    clear_session_timeout_cache()
+
+
+_AUTH_REQUEST_SCOPE: contextvars.ContextVar[
+    dict[tuple[str, int, str], AuthenticatedUser] | None
+] = contextvars.ContextVar("careerlens_auth_request_scope", default=None)
+
+
+def _auth_scope_db_key(db_path: DbTarget) -> str:
+    """Return a secret-free key identifying the DB target for same-rerun user reuse."""
+    if isinstance(db_path, Path):
+        return f"sqlite:{db_path.resolve()}"
+    if getattr(db_path, "has_postgres_config", False):
+        return f"postgres:{db_path.redacted_database_target()}"
+    return f"sqlite:{db_path.db_path.resolve()}"
+
+
+@contextmanager
+def begin_auth_request_scope() -> Iterator[None]:
+    """Scope validated AuthenticatedUser reuse strictly to a single Streamlit script run."""
+    token = _AUTH_REQUEST_SCOPE.set({})
+    try:
+        yield
+    finally:
+        _AUTH_REQUEST_SCOPE.reset(token)
+
+
+def clear_auth_request_scope() -> None:
+    """Immediately drop any request-scoped validated user (e.g., on sign-in or sign-out)."""
+    scope = _AUTH_REQUEST_SCOPE.get()
+    if scope is not None:
+        scope.clear()
 
 
 def _get_session_timeout_minutes(db_path: DbTarget) -> int:
-    if not database_exists(db_path):
-        return DEFAULT_SESSION_TIMEOUT_MINUTES
-    try:
-        with transaction(db_path, read_only=True) as conn:
-            row = conn.execute(
-                "SELECT setting_value FROM system_settings WHERE setting_key = ?;",
-                ("session_timeout_minutes",),
-            ).fetchone()
-            if row and str(row["setting_value"]).isdigit():
-                return max(5, min(1440, int(row["setting_value"])))
-    except Exception as exc:
-        if is_operational_error(exc) or isinstance(exc, ValueError):
-            return DEFAULT_SESSION_TIMEOUT_MINUTES
-        raise
-    return DEFAULT_SESSION_TIMEOUT_MINUTES
+    return get_session_timeout_minutes(db_path)
 
 
 def sign_in_session(user: AuthenticatedUser, *, portal: str | None = None) -> None:
     """Persist only the authenticated user ID, active portal, and fresh activity timestamp."""
+    clear_auth_request_scope()
     st.session_state[SESSION_USER_ID_KEY] = int(user.id)
     st.session_state[SESSION_PORTAL_KEY] = portal or ("admin" if user.role == "admin" else "user")
     st.session_state[SESSION_LAST_ACTIVITY_KEY] = datetime.now(UTC).isoformat(timespec="seconds")
@@ -419,6 +443,7 @@ def sign_out_session(
     user: AuthenticatedUser | None = None,
 ) -> None:
     """Clear current authenticated session state safely and optionally audit logout."""
+    clear_auth_request_scope()
     if db_path is not None and user is not None and database_exists(db_path):
         portal_val = str(st.session_state.get(SESSION_PORTAL_KEY) or user.role)
         safe_portal = "admin" if portal_val == "admin" else "user"
@@ -494,8 +519,17 @@ def consume_flash_message() -> str | None:
 def get_current_user(db_path: DbTarget) -> AuthenticatedUser | None:
     """Resolve active authenticated user from database, checking timeout & approval status."""
     raw_id = st.session_state.get(SESSION_USER_ID_KEY)
-    if not isinstance(raw_id, int) or raw_id <= 0:
+    if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
         return None
+
+    sess_portal = st.session_state.get(SESSION_PORTAL_KEY)
+    sess_portal_key = str(sess_portal) if sess_portal is not None else ""
+    scope = _AUTH_REQUEST_SCOPE.get()
+    scope_key = (_auth_scope_db_key(db_path), raw_id, sess_portal_key)
+    if scope is not None:
+        cached_user = scope.get(scope_key)
+        if cached_user is not None:
+            return cached_user
 
     last_ts = st.session_state.get(SESSION_LAST_ACTIVITY_KEY)
     if isinstance(last_ts, str) and last_ts:
@@ -550,6 +584,8 @@ def get_current_user(db_path: DbTarget) -> AuthenticatedUser | None:
         return None
 
     st.session_state[SESSION_LAST_ACTIVITY_KEY] = datetime.now(UTC).isoformat(timespec="seconds")
+    if scope is not None:
+        scope[scope_key] = user
     return user
 
 
