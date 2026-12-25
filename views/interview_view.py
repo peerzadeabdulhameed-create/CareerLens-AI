@@ -18,7 +18,6 @@ from careerlens.db.repositories import (
     get_privacy_preferences,
     get_resume_extraction,
     get_user_career_profile,
-    list_active_occupations,
     list_coding_submissions,
     list_interview_practice_logs,
     list_interview_sessions,
@@ -51,7 +50,15 @@ from careerlens.nlp.interview_prep import (
     generate_mock_interview_question,
 )
 from careerlens.ui.components import KpiCardSpec, esc, render_hero, render_kpi_grid
-from careerlens.ui.runtime import get_db_target, get_runtime_settings, require_page_access
+from careerlens.ui.runtime import (
+    active_dataset_version_tag,
+    db_target_cache_key,
+    get_db_target,
+    get_runtime_settings,
+    load_active_dataset_cached,
+    load_occupations_by_category_cached,
+    require_page_access,
+)
 
 _TIMER_WIDGET_DIR = (
     Path(__file__).resolve().parents[1] / "src" / "careerlens" / "ui" / "interview_timer"
@@ -1325,7 +1332,9 @@ def render_interview_page() -> None:
     perf = compute_interview_performance_summary(
         get_db_target(settings), actor=user, target_user_id=user.id
     )
-    all_occs = list_active_occupations(get_db_target(settings))
+    db_str = db_target_cache_key(settings)
+    version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
+    all_occs = load_occupations_by_category_cached(db_str, None, version_key)
 
     render_kpi_grid(
         [

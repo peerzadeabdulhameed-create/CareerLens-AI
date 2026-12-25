@@ -11,11 +11,9 @@ from careerlens.analytics.charts import (
     build_skill_category_radar_figure,
 )
 from careerlens.db.repositories import (
-    get_occupation_detail,
     get_resume_extraction,
     get_resume_text,
     get_user_career_profile,
-    list_active_occupations,
     list_learning_roadmap_items,
     list_user_recommendations,
     list_user_resumes,
@@ -56,12 +54,15 @@ from careerlens.ui.components import (
 )
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
+    active_dataset_version_tag,
     db_target_cache_key,
     get_career_matcher_cached,
     get_db_target,
     get_runtime_settings,
     get_skill_vocabulary_cached,
     load_active_dataset_cached,
+    load_occupation_detail_cached,
+    load_occupations_by_category_cached,
     require_page_access,
     resolve_cached_db_target,
 )
@@ -225,8 +226,7 @@ def _render_skill_gap_fragment(
     recommendations: list[dict[str, Any]],
 ) -> None:
     """Module 6 side-by-side target occupation skill gap comparison."""
-    db_path = resolve_cached_db_target(db_path_str)
-    all_occupations = list_active_occupations(db_path)
+    all_occupations = load_occupations_by_category_cached(db_path_str, None, version_tag)
     if not all_occupations:
         st.info("No active IT occupations found in reference database.")
         return
@@ -266,7 +266,7 @@ def _render_skill_gap_fragment(
         resume_text=resume_text,
         extraction=ext_model,
     )
-    occ_detail = get_occupation_detail(db_path, target_occ_id)
+    occ_detail = load_occupation_detail_cached(db_path_str, target_occ_id, version_tag)
 
     if gap is None:
         st.warning("Unable to compute skill gap for selected occupation.")
@@ -380,7 +380,7 @@ def render_recommendations_page() -> None:
 
     db_str = db_target_cache_key(settings)
     dataset = load_active_dataset_cached(db_str)
-    version_key = f"{dataset['version_tag']}_{dataset.get('activated_at')}" if dataset else "none"
+    version_key = active_dataset_version_tag(dataset)
     profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
     assessed_skills = list(profile.get("self_assessed_skills") or ())
 
@@ -630,7 +630,7 @@ def render_recommendations_page() -> None:
     with tab_cmp:
         import pandas as pd
 
-        all_occs = list_active_occupations(db_target)
+        all_occs = load_occupations_by_category_cached(db_str, None, version_key)
         if len(all_occs) < 2:
             st.info("At least two active IT occupations are needed for comparison.")
         else:

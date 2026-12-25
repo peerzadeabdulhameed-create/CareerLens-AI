@@ -16,8 +16,6 @@ from careerlens.db.repositories import (
     get_resume_extraction,
     get_resume_text,
     get_user_career_profile,
-    list_active_occupations,
-    list_active_skills,
     list_learning_roadmap_items,
     list_skill_assessments,
     list_user_recommendations,
@@ -51,6 +49,7 @@ from careerlens.ui.components import (
 )
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
+    active_dataset_version_tag,
     consume_flash_message,
     db_target_cache_key,
     get_career_matcher_cached,
@@ -58,6 +57,9 @@ from careerlens.ui.runtime import (
     get_runtime_settings,
     get_skill_vocabulary_cached,
     load_active_dataset_cached,
+    load_active_skills_cached,
+    load_occupation_detail_cached,
+    load_occupations_by_category_cached,
     load_skill_metadata_cached,
     require_page_access,
     set_flash_message,
@@ -99,6 +101,7 @@ def _render_roadmap_progress_section(
     resume_text: str,
     selected_resume_id: int | None,
     version_key: str,
+    db_cache_key: str = "",
 ) -> list[dict[str, Any]]:
     """Generate and interactively update phased personalized learning roadmaps."""
     rm_flash = st.session_state.pop("careerlens_rm_flash", None)
@@ -135,7 +138,8 @@ def _render_roadmap_progress_section(
 
     if gen_clicked:
         with wifi_loading_overlay():
-            matcher = get_career_matcher_cached(str(settings_db), version_key)
+            cache_key = db_cache_key or str(settings_db)
+            matcher = get_career_matcher_cached(cache_key, version_key)
             gap = matcher.analyze_skill_gap(
                 occupation_id=target_occ_id,
                 resume_text=resume_text or "IT candidate career roadmap evaluation",
@@ -144,7 +148,7 @@ def _render_roadmap_progress_section(
             if gap is None:
                 st.error("Unable to locate selected IT occupation profile.")
             else:
-                skill_meta = load_skill_metadata_cached(str(settings_db), version_key)
+                skill_meta = load_skill_metadata_cached(cache_key, version_key)
                 known = [s.canonical_label for s in merged_ext.skills]
                 plan = generate_roadmap_plan(
                     target_gap=gap,
@@ -417,6 +421,9 @@ def _render_knowledge_graph_section(
     selected_rid: int | None,
     user: Any,
     merged_ext: ResumeExtractionResult,
+    db_cache_key: str = "",
+    version_key: str = "",
+    recommendations: list[dict[str, Any]] | None = None,
 ) -> None:
     """Render interactive ESCO + India IT Career Knowledge Graph inside its tab."""
     if not all_occs:
@@ -430,7 +437,11 @@ def _render_knowledge_graph_section(
         if cand in g_ids:
             default_gid = cand
     elif selected_rid is not None:
-        recs = list_user_recommendations(settings_db, actor=user, resume_id=selected_rid)
+        recs = (
+            recommendations
+            if recommendations is not None
+            else list_user_recommendations(settings_db, actor=user, resume_id=selected_rid)
+        )
         if recs and int(recs[0]["occupation_id"]) in g_ids:
             default_gid = int(recs[0]["occupation_id"])
 
@@ -441,7 +452,11 @@ def _render_knowledge_graph_section(
         format_func=lambda oid: g_labels[oid],
         key="cl_graph_occ_select",
     )
-    occ_detail = get_occupation_detail(settings_db, chosen_gid)
+    occ_detail = (
+        load_occupation_detail_cached(db_cache_key, chosen_gid, version_key)
+        if db_cache_key
+        else get_occupation_detail(settings_db, chosen_gid)
+    )
     occ_rm = [it for it in all_roadmap_items if int(it["occupation_id"]) == chosen_gid]
     matched_names = [s.canonical_label for s in merged_ext.skills]
     in_prog = [it["skill_name"] for it in occ_rm if it["status"] == "in_progress"]
@@ -595,7 +610,7 @@ def render_roadmap_page() -> None:
 
     db_str = db_target_cache_key(settings)
     dataset = load_active_dataset_cached(db_str)
-    version_key = f"{dataset['version_tag']}_{dataset.get('activated_at')}" if dataset else "none"
+    version_key = active_dataset_version_tag(dataset)
 
     profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
     all_roadmap_items = list_learning_roadmap_items(
@@ -606,7 +621,7 @@ def render_roadmap_page() -> None:
         for r in list_user_resumes(db_target, actor=user, target_user_id=user.id)
         if r["extraction_status"] == "success"
     ]
-    all_occs = list_active_occupations(db_target)
+    all_occs = load_occupations_by_category_cached(db_str, None, version_key)
 
     total_tracked = len(all_roadmap_items)
     completed_tracked = sum(1 for r in all_roadmap_items if r["status"] == "completed")
@@ -671,7 +686,7 @@ def render_roadmap_page() -> None:
     )
 
     with tab_profile:
-        active_skills = list_active_skills(db_target, limit=500)
+        active_skills = load_active_skills_cached(db_str, version_key, limit=500)
         skill_options = sorted({str(s["preferred_label"]) for s in active_skills})
         existing_assessed = [
             s for s in (profile.get("self_assessed_skills") or []) if s in skill_options
@@ -775,16 +790,15 @@ def render_roadmap_page() -> None:
                 set_flash_message("Career profile and self-assessment saved cleanly.")
                 st.rerun()
 
+    recs: list[dict[str, Any]] = []
+    if all_occs and selected_rid is not None:
+        recs = list_user_recommendations(db_target, actor=user, resume_id=selected_rid)
+
     with tab_roadmap:
         if not all_occs:
             st.warning("No active India IT reference occupations loaded.")
         else:
             # Order roles cleanly by persisted recommendation scores first, then category match
-            recs = (
-                list_user_recommendations(db_target, actor=user, resume_id=selected_rid)
-                if selected_rid is not None
-                else []
-            )
             score_map = {int(r["occupation_id"]): float(r["overall_match_score"]) for r in recs}
             pref_cat = profile.get("target_category_name")
             ordered = sorted(
@@ -804,6 +818,7 @@ def render_roadmap_page() -> None:
                 resume_text=resume_text,
                 selected_resume_id=selected_rid,
                 version_key=version_key,
+                db_cache_key=db_str,
             )
 
     with tab_graph:
@@ -814,6 +829,9 @@ def render_roadmap_page() -> None:
             selected_rid=selected_rid,
             user=user,
             merged_ext=merged_ext,
+            db_cache_key=db_str,
+            version_key=version_key,
+            recommendations=recs,
         )
 
     with tab_assess:

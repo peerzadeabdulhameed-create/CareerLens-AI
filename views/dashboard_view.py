@@ -40,11 +40,13 @@ from careerlens.ui.components import (
     load_asset_data_uri,
 )
 from careerlens.ui.runtime import (
+    active_dataset_version_tag,
     consume_flash_message,
     db_target_cache_key,
     get_db_target,
     get_runtime_settings,
     load_active_dataset_cached,
+    load_occupation_detail_cached,
     load_taxonomy_counts_cached,
     require_page_access,
 )
@@ -72,6 +74,9 @@ def _compute_skill_coverage_bars(
     db_path: Path,
     top_rec: dict[str, Any] | None,
     extracted_skills: list[dict[str, Any]],
+    *,
+    db_cache_key: str = "",
+    version_tag: str = "",
 ) -> list[tuple[str, float]]:
     """Compute real IT skill-category coverage ratios against target role or taxonomy baseline."""
     if top_rec is None and not extracted_skills:
@@ -90,7 +95,11 @@ def _compute_skill_coverage_bars(
 
     req_cats: dict[str, int] = {}
     if top_rec is not None:
-        occ_detail = get_occupation_detail(db_path, int(top_rec["occupation_id"]))
+        occ_detail = (
+            load_occupation_detail_cached(db_cache_key, int(top_rec["occupation_id"]), version_tag)
+            if db_cache_key
+            else get_occupation_detail(db_path, int(top_rec["occupation_id"]))
+        )
         if occ_detail:
             for s_item in (occ_detail.get("essential_skills") or []) + (
                 occ_detail.get("optional_skills") or []
@@ -191,8 +200,9 @@ def render_dashboard_page() -> None:
         st.success(flash)
 
     db_str = db_target_cache_key(settings)
-    load_active_dataset_cached(db_str)
-    counts = load_taxonomy_counts_cached(db_str)
+    dataset = load_active_dataset_cached(db_str)
+    version_key = active_dataset_version_tag(dataset)
+    counts = load_taxonomy_counts_cached(db_str, version_key)
     resumes = list_user_resumes(db_target, actor=user, target_user_id=user.id)
     career_profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
     roadmap_items = list_learning_roadmap_items(
@@ -380,7 +390,13 @@ def render_dashboard_page() -> None:
             )
 
     with c_bars:
-        coverage_items = _compute_skill_coverage_bars(db_target, top_rec, extracted_skills)
+        coverage_items = _compute_skill_coverage_bars(
+            db_target,
+            top_rec,
+            extracted_skills,
+            db_cache_key=db_str,
+            version_tag=version_key,
+        )
         st.markdown(
             '<div class="cl-card">'
             '<div class="cl-card-header"><h3 class="cl-card-title">Skill Coverage</h3>'

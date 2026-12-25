@@ -21,7 +21,6 @@ from careerlens.constants import INDIAN_IT_HUBS, IT_CATEGORY_NAMES
 from careerlens.db.repositories import (
     get_resume_extraction,
     get_user_career_profile,
-    list_active_skills,
     list_job_applications,
     list_learning_roadmap_items,
     list_saved_jobs,
@@ -70,9 +69,12 @@ from careerlens.ui.components import (
 )
 from careerlens.ui.runtime import (
     SESSION_LAST_JOB_OUTCOME,
+    active_dataset_version_tag,
     db_target_cache_key,
     get_db_target,
     get_runtime_settings,
+    load_active_dataset_cached,
+    load_active_skills_cached,
     require_page_access,
     resolve_cached_db_target,
 )
@@ -83,7 +85,15 @@ def _get_job_search_manager(settings: AppSettings) -> JobSearchManager:
     return JobSearchManager(settings)
 
 
-def _gather_candidate_skills(db_path: Path, user: AuthenticatedUser) -> list[str]:
+def _gather_candidate_skills(
+    db_path: Path,
+    user: AuthenticatedUser,
+    *,
+    profile: dict[str, Any] | None = None,
+    resumes: list[dict[str, Any]] | None = None,
+    latest_ext: dict[str, Any] | None = None,
+    has_loaded_ext: bool = False,
+) -> list[str]:
     """Collect normalized user skills from latest resume, profile, and completed roadmap."""
     collected: list[str] = []
     seen_low: set[str] = set()
@@ -94,17 +104,29 @@ def _gather_candidate_skills(db_path: Path, user: AuthenticatedUser) -> list[str
             seen_low.add(cleaned.casefold())
             collected.append(cleaned)
 
-    resumes = list_user_resumes(db_path, actor=user, target_user_id=user.id)
-    for res in resumes:
-        if res["extraction_status"] == "success":
-            ext = get_resume_extraction(db_path, actor=user, resume_id=int(res["id"]))
-            if ext:
-                for sk in ext.get("extracted_skills") or []:
-                    _add(sk.get("display_name") or sk.get("canonical_label"))
-            break
+    resolved_resumes = (
+        resumes
+        if resumes is not None
+        else list_user_resumes(db_path, actor=user, target_user_id=user.id)
+    )
+    if has_loaded_ext:
+        ext = latest_ext
+    else:
+        ext = None
+        for res in resolved_resumes:
+            if res["extraction_status"] == "success":
+                ext = get_resume_extraction(db_path, actor=user, resume_id=int(res["id"]))
+                break
+    if ext:
+        for sk in ext.get("extracted_skills") or []:
+            _add(sk.get("display_name") or sk.get("canonical_label"))
 
-    profile = get_user_career_profile(db_path, actor=user, target_user_id=user.id)
-    for sk in profile.get("self_assessed_skills") or []:
+    resolved_profile = (
+        profile
+        if profile is not None
+        else get_user_career_profile(db_path, actor=user, target_user_id=user.id)
+    )
+    for sk in resolved_profile.get("self_assessed_skills") or []:
         _add(sk)
 
     for item in list_learning_roadmap_items(db_path, actor=user, target_user_id=user.id):
@@ -120,7 +142,6 @@ def _build_candidate_match_context(
 ) -> tuple[VacancyMatchInput, dict[str, Any]]:
     """Build verified non-PII candidate matching input (projects excluded from work years)."""
     profile = get_user_career_profile(db_path, actor=user, target_user_id=user.id)
-    skills = _gather_candidate_skills(db_path, user)
     resumes = list_user_resumes(db_path, actor=user, target_user_id=user.id)
 
     ext_data: dict[str, Any] | None = None
@@ -134,6 +155,15 @@ def _build_candidate_match_context(
             top_roles = [str(r["occupation_title"]) for r in recs[:3]]
             pref_cats = [str(r["category_name"]) for r in recs[:3]]
             break
+
+    skills = _gather_candidate_skills(
+        db_path,
+        user,
+        profile=profile,
+        resumes=resumes,
+        latest_ext=ext_data,
+        has_loaded_ext=True,
+    )
 
     exp_obj = (ext_data or {}).get("extracted_experience") or {}
     # Verified professional employment duration only (never projects)
@@ -1405,8 +1435,11 @@ def render_jobs_page() -> None:
         suggested_kw = normalize_job_search_keywords(
             "", confirmed_skills=candidate_skills
         )[0]
+    db_str = db_target_cache_key(settings)
+    version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
     ref_skills = [
-        str(s["preferred_label"]) for s in list_active_skills(get_db_target(settings), limit=1200)
+        str(s["preferred_label"])
+        for s in load_active_skills_cached(db_str, version_key, limit=1200)
     ]
 
     location_options = ["All India", *INDIAN_IT_HUBS, "Remote"]

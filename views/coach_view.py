@@ -141,6 +141,7 @@ def _build_workspace_context(
     selected_resume_id: int | None = None,
     use_resume: bool = True,
     include_profile: bool = True,
+    resumes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble strictly non-PII career intelligence context from SQLite repositories."""
     profile = (
@@ -148,18 +149,22 @@ def _build_workspace_context(
         if include_profile
         else {}
     )
-    resumes = [
-        r
-        for r in list_user_resumes(db_path, actor=user, target_user_id=user.id)
-        if r["extraction_status"] == "success"
-    ]
+    resolved_resumes = (
+        resumes
+        if resumes is not None
+        else [
+            r
+            for r in list_user_resumes(db_path, actor=user, target_user_id=user.id)
+            if r["extraction_status"] == "success"
+        ]
+    )
     latest_rid: int | None = None
-    if use_resume and resumes:
-        valid_ids = {int(r["id"]) for r in resumes}
+    if use_resume and resolved_resumes:
+        valid_ids = {int(r["id"]) for r in resolved_resumes}
         if selected_resume_id is not None and int(selected_resume_id) in valid_ids:
             latest_rid = int(selected_resume_id)
         else:
-            latest_rid = int(resumes[0]["id"])
+            latest_rid = int(resolved_resumes[0]["id"])
     ext = get_resume_extraction(db_path, actor=user, resume_id=latest_rid) if latest_rid else None
     recs = (
         list_user_recommendations(db_path, actor=user, resume_id=latest_rid) if latest_rid else []
@@ -440,6 +445,7 @@ def render_coach_page() -> None:
         selected_resume_id=selected_rid,
         use_resume=use_resume,
         include_profile=include_profile,
+        resumes=saved_resumes,
     )
     char_uri = load_asset_data_uri(
         str(settings.project_root / "assets" / "coach_robot_mascot.webp")

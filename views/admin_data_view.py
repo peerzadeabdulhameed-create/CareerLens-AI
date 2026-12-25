@@ -22,11 +22,6 @@ from careerlens.db.admin_ops import (
     upsert_learning_resource_admin,
     upsert_occupation_skill_link,
 )
-from careerlens.db.repositories import (
-    get_occupation_detail,
-    list_active_occupations,
-    list_active_skills,
-)
 from careerlens.security.audit import list_audit_events
 from careerlens.security.auth import (
     AuthenticationError,
@@ -38,16 +33,16 @@ from careerlens.security.auth import (
 )
 from careerlens.ui.components import KpiCardSpec, render_hero, render_kpi_grid
 from careerlens.ui.runtime import (
+    active_dataset_version_tag,
+    clear_taxonomy_caches,
     consume_flash_message,
     db_target_cache_key,
-    get_career_matcher_cached,
     get_db_target,
     get_runtime_settings,
-    get_skill_vocabulary_cached,
     load_active_dataset_cached,
-    load_it_categories_cached,
+    load_active_skills_cached,
+    load_occupation_detail_cached,
     load_occupations_by_category_cached,
-    load_skill_metadata_cached,
     load_taxonomy_counts_cached,
     require_page_access,
     set_flash_message,
@@ -55,13 +50,7 @@ from careerlens.ui.runtime import (
 
 
 def _invalidate_taxonomy_caches() -> None:
-    load_active_dataset_cached.clear()
-    load_taxonomy_counts_cached.clear()
-    load_it_categories_cached.clear()
-    load_occupations_by_category_cached.clear()
-    get_career_matcher_cached.clear()
-    get_skill_vocabulary_cached.clear()
-    load_skill_metadata_cached.clear()
+    clear_taxonomy_caches()
 
 
 def render_admin_taxonomy_page() -> None:
@@ -88,7 +77,9 @@ def render_admin_taxonomy_page() -> None:
         badge_text="Module 7 · Taxonomy Governance",
     )
 
-    counts = load_taxonomy_counts_cached(db_target_cache_key(settings))
+    db_str = db_target_cache_key(settings)
+    version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
+    counts = load_taxonomy_counts_cached(db_str, version_key)
     render_kpi_grid(
         [
             KpiCardSpec(
@@ -128,8 +119,8 @@ def render_admin_taxonomy_page() -> None:
         ]
     )
 
-    all_occs = list_active_occupations(get_db_target(settings))
-    all_skills = list_active_skills(get_db_target(settings), limit=1500)
+    all_occs = load_occupations_by_category_cached(db_str, None, version_key)
+    all_skills = load_active_skills_cached(db_str, version_key, limit=1500)
 
     with t_roles:
         if all_occs:
@@ -298,7 +289,7 @@ def render_admin_taxonomy_page() -> None:
                         _invalidate_taxonomy_caches()
                         set_flash_message("Removed skill link from role.")
                         st.rerun()
-                det = get_occupation_detail(get_db_target(settings), m_oid)
+                det = load_occupation_detail_cached(db_str, m_oid, version_key)
                 if det:
                     st.caption(
                         f"Current mappings for {det['title']}: "

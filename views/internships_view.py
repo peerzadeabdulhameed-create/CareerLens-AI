@@ -492,25 +492,17 @@ def render_internships_page() -> None:
             f"Projects count toward skill fit; eligibility checks verify batch, degree & CGPA gates."
         )
 
-    # Auto-hydrate once per session if local SQLite has zero cached internships
-    initial_cached = [
-        v
-        for v in list_cached_vacancies(get_db_target(settings), employment_type="internship", limit=30)
-        if _is_true_internship_vacancy(v)
-    ]
-    if not initial_cached and not st.session_state.get(_SESSION_INTERN_AUTO_BOOTED):
-        st.session_state[_SESSION_INTERN_AUTO_BOOTED] = True
-        with wifi_loading_overlay():
-            outcome = _run_live_internship_search(
-                settings=settings,
-                domain="All",
-                keyword_text="",
-                city_filter="All India",
-                remote_only=False,
-                bypass_cache=False,
-                skills=skills,
-            )
-            st.session_state[_SESSION_LAST_INTERN_OUTCOME] = outcome.model_dump()
+    # Load cached/database internships first; external provider calls only run on explicit user action.
+    raw_pool = list_cached_vacancies(
+        get_db_target(settings),
+        employment_type="internship",
+        limit=250,
+    )
+    if not raw_pool and not isinstance(st.session_state.get(_SESSION_LAST_INTERN_OUTCOME), dict):
+        st.info(
+            "No cached paid IT internships are loaded yet. Click **Search Paid IT Internships** "
+            "or **Refresh Live Feeds** below to query live student-safe providers."
+        )
 
     with st.container(border=True):
         f1, f2, f3, f4 = st.columns([1.4, 1.3, 1.1, 1.1])
@@ -609,12 +601,6 @@ def render_internships_page() -> None:
 
     grad_year_val = None if sel_batch == "All Batches" else int(sel_batch)
     min_stipend_inr = _MIN_STIPEND_LABELS.get(sel_stipend_lbl, 0)
-
-    raw_pool = list_cached_vacancies(
-        get_db_target(settings),
-        employment_type="internship",
-        limit=250,
-    )
     filtered_pool: list[NormalizedVacancy] = []
     ineligible_skipped = 0
     for vac in raw_pool:

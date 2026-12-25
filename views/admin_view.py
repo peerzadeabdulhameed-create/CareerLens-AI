@@ -47,29 +47,17 @@ from careerlens.ui.components import (
     wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
+    clear_taxonomy_caches,
     consume_flash_message,
-    get_career_matcher_cached,
     get_db_target,
     get_runtime_settings,
-    get_skill_vocabulary_cached,
-    load_active_dataset_cached,
-    load_it_categories_cached,
-    load_occupations_by_category_cached,
-    load_skill_metadata_cached,
-    load_taxonomy_counts_cached,
     require_page_access,
     set_flash_message,
 )
 
 
 def _clear_taxonomy_caches() -> None:
-    load_active_dataset_cached.clear()
-    load_taxonomy_counts_cached.clear()
-    load_it_categories_cached.clear()
-    load_occupations_by_category_cached.clear()
-    get_career_matcher_cached.clear()
-    get_skill_vocabulary_cached.clear()
-    load_skill_metadata_cached.clear()
+    clear_taxonomy_caches()
 
 
 def render_admin_dashboard_page() -> None:

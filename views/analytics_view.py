@@ -17,7 +17,6 @@ from careerlens.analytics.career_analytics_charts import (
 )
 from careerlens.constants import IT_CATEGORY_NAMES
 from careerlens.db.repositories import (
-    get_occupation_detail,
     get_resume_extraction,
     get_resume_text,
     get_user_career_profile,
@@ -31,9 +30,12 @@ from careerlens.nlp.matcher import SCORE_DISCLAIMER
 from careerlens.ui.components import esc
 from careerlens.ui.runtime import (
     SESSION_SELECTED_RESUME_ID,
+    active_dataset_version_tag,
     db_target_cache_key,
     get_db_target,
     get_runtime_settings,
+    load_active_dataset_cached,
+    load_occupation_detail_cached,
     load_occupations_by_category_cached,
     require_page_access,
 )
@@ -174,7 +176,9 @@ def render_analytics_page() -> None:
         for r in list_user_resumes(db_target, actor=user, target_user_id=user.id)
         if r["extraction_status"] == "success"
     ]
-    occupations = load_occupations_by_category_cached(db_target_cache_key(settings), None)
+    db_str = db_target_cache_key(settings)
+    version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
+    occupations = load_occupations_by_category_cached(db_str, None, version_key)
     profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
     roadmap_items = list_learning_roadmap_items(
         db_target, actor=user, target_user_id=user.id
@@ -264,7 +268,7 @@ def render_analytics_page() -> None:
         )
 
     occ_detail = (
-        get_occupation_detail(db_target, selected_occ_id)
+        load_occupation_detail_cached(db_str, selected_occ_id, version_key)
         if selected_occ_id is not None
         else None
     )

@@ -88,11 +88,19 @@ def esc(value: object) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
+@st.cache_data(show_spinner=False)
+def _read_css_cached(path_str: str, mtime_ns: int, size_bytes: int) -> str:
+    """Cache static stylesheet text, keyed by path, mtime, and file size."""
+    del mtime_ns, size_bytes
+    return Path(path_str).read_text(encoding="utf-8")
+
+
 def inject_global_styles(css_path: Path) -> None:
     """Load and inject modular stylesheet safely into the current Streamlit page."""
     if not css_path.is_file():
         return
-    css_text = css_path.read_text(encoding="utf-8")
+    stat = css_path.stat()
+    css_text = _read_css_cached(str(css_path.resolve()), stat.st_mtime_ns, stat.st_size)
     st.markdown(f"<style>\n{css_text}\n</style>", unsafe_allow_html=True)
 
 

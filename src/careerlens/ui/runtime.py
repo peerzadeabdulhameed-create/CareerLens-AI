@@ -31,7 +31,10 @@ from careerlens.db.connection import (
 from careerlens.db.repositories import (
     get_active_dataset_metadata,
     get_active_taxonomy_counts,
+    get_occupation_detail,
+    get_taxonomy_quality_summary,
     list_active_occupations,
+    list_active_skills,
     list_it_categories,
 )
 from careerlens.db.schema import init_database
@@ -238,6 +241,18 @@ def get_runtime_settings(*, clear_db_error: bool = True) -> AppSettings:
     return settings
 
 
+def active_dataset_version_tag(dataset: dict[str, Any] | None) -> str:
+    """Return a deterministic cache-key token for the active taxonomy dataset version."""
+    if not dataset:
+        return "none"
+    return (
+        f"{dataset.get('id', '')}:"
+        f"{dataset.get('version_tag', '')}:"
+        f"{dataset.get('checksum_sha256') or ''}:"
+        f"{dataset.get('activated_at') or ''}"
+    )
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def load_active_dataset_cached(db_path_str: str) -> dict[str, Any] | None:
     """Return cached metadata for the currently active taxonomy dataset."""
@@ -245,14 +260,22 @@ def load_active_dataset_cached(db_path_str: str) -> dict[str, Any] | None:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def load_taxonomy_counts_cached(db_path_str: str) -> dict[str, int]:
+def load_taxonomy_counts_cached(
+    db_path_str: str,
+    dataset_version_tag: str = "",
+) -> dict[str, int]:
     """Return cached counts for IT categories, active occupations, and skills."""
+    del dataset_version_tag
     return get_active_taxonomy_counts(_resolve_cached_db_target(db_path_str))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def load_it_categories_cached(db_path_str: str) -> list[dict[str, Any]]:
+def load_it_categories_cached(
+    db_path_str: str,
+    dataset_version_tag: str = "",
+) -> list[dict[str, Any]]:
     """Return cached list of the 18 strict India IT categories."""
+    del dataset_version_tag
     return list_it_categories(_resolve_cached_db_target(db_path_str))
 
 
@@ -260,12 +283,57 @@ def load_it_categories_cached(db_path_str: str) -> list[dict[str, Any]]:
 def load_occupations_by_category_cached(
     db_path_str: str,
     category_name: str | None = None,
+    dataset_version_tag: str = "",
 ) -> list[dict[str, Any]]:
     """Return cached active IT occupations filtered by category name."""
+    del dataset_version_tag
     return list_active_occupations(
         _resolve_cached_db_target(db_path_str),
         category_name=category_name,
     )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_active_skills_cached(
+    db_path_str: str,
+    dataset_version_tag: str = "",
+    *,
+    search_query: str | None = None,
+    skill_type: str | None = None,
+    limit: int = 1500,
+) -> list[dict[str, Any]]:
+    """Return cached public reference skills keyed by DB target and active dataset version."""
+    del dataset_version_tag
+    return list_active_skills(
+        _resolve_cached_db_target(db_path_str),
+        search_query=search_query,
+        skill_type=skill_type,
+        limit=limit,
+    )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_occupation_detail_cached(
+    db_path_str: str,
+    occupation_id: int,
+    dataset_version_tag: str = "",
+) -> dict[str, Any] | None:
+    """Return cached public occupation detail keyed by DB target, role ID, and dataset version."""
+    del dataset_version_tag
+    return get_occupation_detail(
+        _resolve_cached_db_target(db_path_str),
+        int(occupation_id),
+    )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_taxonomy_quality_cached(
+    db_path_str: str,
+    dataset_version_tag: str = "",
+) -> dict[str, int]:
+    """Return cached taxonomy quality summary keyed by DB target and active dataset version."""
+    del dataset_version_tag
+    return get_taxonomy_quality_summary(_resolve_cached_db_target(db_path_str))
 
 
 @st.cache_resource(show_spinner=False)
@@ -293,6 +361,20 @@ def load_skill_metadata_cached(
     """Return cached active ESCO skill descriptions and types for roadmap generation."""
     del dataset_version_tag
     return load_skill_metadata_map(_resolve_cached_db_target(db_path_str))
+
+
+def clear_taxonomy_caches() -> None:
+    """Clear all public reference taxonomy caches after dataset activation or admin edits."""
+    load_active_dataset_cached.clear()
+    load_taxonomy_counts_cached.clear()
+    load_it_categories_cached.clear()
+    load_occupations_by_category_cached.clear()
+    load_active_skills_cached.clear()
+    load_occupation_detail_cached.clear()
+    load_taxonomy_quality_cached.clear()
+    get_career_matcher_cached.clear()
+    get_skill_vocabulary_cached.clear()
+    load_skill_metadata_cached.clear()
 
 
 def _get_session_timeout_minutes(db_path: DbTarget) -> int:

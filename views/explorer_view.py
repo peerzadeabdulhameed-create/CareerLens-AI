@@ -7,8 +7,6 @@ import streamlit as st
 
 from careerlens.analytics.charts import build_career_knowledge_graph_figure
 from careerlens.db.repositories import (
-    get_occupation_detail,
-    get_taxonomy_quality_summary,
     list_active_occupations,
     list_active_skills,
 )
@@ -20,21 +18,26 @@ from careerlens.ui.components import (
     render_kpi_grid,
 )
 from careerlens.ui.runtime import (
+    active_dataset_version_tag,
     db_target_cache_key,
     get_db_target,
     get_runtime_settings,
     load_active_dataset_cached,
+    load_active_skills_cached,
     load_it_categories_cached,
+    load_occupation_detail_cached,
+    load_occupations_by_category_cached,
     load_taxonomy_counts_cached,
+    load_taxonomy_quality_cached,
     require_page_access,
     resolve_cached_db_target,
 )
 
 
 @st.fragment
-def _render_occupation_explorer_fragment(db_path_str: str) -> None:
+def _render_occupation_explorer_fragment(db_path_str: str, version_key: str = "") -> None:
     db_path = resolve_cached_db_target(db_path_str)
-    categories = load_it_categories_cached(db_path_str)
+    categories = load_it_categories_cached(db_path_str, version_key)
     col1, col2 = st.columns([2, 1])
     with col1:
         prefill = str(st.session_state.pop("cl_global_search_query", "") or "")
@@ -52,11 +55,18 @@ def _render_occupation_explorer_fragment(db_path_str: str) -> None:
             key="cl_exp_occ_cat",
         )
 
-    items = list_active_occupations(
-        db_path,
-        category_name=None if cat_filter == "All" else cat_filter,
-        search_query=search or None,
-    )
+    if search:
+        items = list_active_occupations(
+            db_path,
+            category_name=None if cat_filter == "All" else cat_filter,
+            search_query=search,
+        )
+    else:
+        items = load_occupations_by_category_cached(
+            db_path_str,
+            None if cat_filter == "All" else cat_filter,
+            version_key,
+        )
     if not items:
         st.info("No active reference occupations match your search filters.")
         return
@@ -93,7 +103,7 @@ def _render_occupation_explorer_fragment(db_path_str: str) -> None:
         format_func=lambda oid: occ_names[oid],
         key="cl_exp_occ_detail_sel",
     )
-    detail = get_occupation_detail(db_path, selected_id)
+    detail = load_occupation_detail_cached(db_path_str, selected_id, version_key)
     if detail:
         alt_text = ", ".join(detail.get("alt_labels") or ()) or "None listed"
         role_origin = str(detail.get("role_origin") or "official_occupation")
@@ -196,7 +206,7 @@ def _render_occupation_explorer_fragment(db_path_str: str) -> None:
 
 
 @st.fragment
-def _render_skill_explorer_fragment(db_path_str: str) -> None:
+def _render_skill_explorer_fragment(db_path_str: str, version_key: str = "") -> None:
     db_path = resolve_cached_db_target(db_path_str)
     col1, col2 = st.columns([2, 1])
     with col1:
@@ -212,12 +222,20 @@ def _render_skill_explorer_fragment(db_path_str: str) -> None:
             key="cl_exp_skill_type",
         )
 
-    skills = list_active_skills(
-        db_path,
-        search_query=search or None,
-        skill_type=None if stype == "All" else stype,
-        limit=300,
-    )
+    if search:
+        skills = list_active_skills(
+            db_path,
+            search_query=search,
+            skill_type=None if stype == "All" else stype,
+            limit=300,
+        )
+    else:
+        skills = load_active_skills_cached(
+            db_path_str,
+            version_key,
+            skill_type=None if stype == "All" else stype,
+            limit=300,
+        )
     if not skills:
         st.info("No standardized IT skills match your filter.")
         return
@@ -237,10 +255,9 @@ def _render_skill_explorer_fragment(db_path_str: str) -> None:
 
 
 @st.fragment
-def _render_quality_validation_fragment(db_path_str: str) -> None:
+def _render_quality_validation_fragment(db_path_str: str, version_key: str = "") -> None:
     """Display active taxonomy missing-value, duplicate, and optional read-only CSV inspection."""
-    db_path = resolve_cached_db_target(db_path_str)
-    q = get_taxonomy_quality_summary(db_path)
+    q = load_taxonomy_quality_cached(db_path_str, version_key)
     dataset = load_active_dataset_cached(db_path_str)
 
     render_kpi_grid(
@@ -364,7 +381,8 @@ def render_explorer_page() -> None:
 
     db_str = db_target_cache_key(settings)
     dataset = load_active_dataset_cached(db_str)
-    counts = load_taxonomy_counts_cached(db_str)
+    version_key = active_dataset_version_tag(dataset)
+    counts = load_taxonomy_counts_cached(db_str, version_key)
     st.markdown(build_reference_dataset_badge_html(dataset, counts), unsafe_allow_html=True)
 
     tab_occ, tab_sk, tab_val = st.tabs(
@@ -375,8 +393,8 @@ def render_explorer_page() -> None:
         ]
     )
     with tab_occ:
-        _render_occupation_explorer_fragment(db_str)
+        _render_occupation_explorer_fragment(db_str, version_key)
     with tab_sk:
-        _render_skill_explorer_fragment(db_str)
+        _render_skill_explorer_fragment(db_str, version_key)
     with tab_val:
-        _render_quality_validation_fragment(db_str)
+        _render_quality_validation_fragment(db_str, version_key)
