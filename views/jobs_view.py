@@ -547,6 +547,7 @@ def _render_recommended_jobs_tab(
     user: AuthenticatedUser,
     reference_skills: Sequence[str],
     candidate_context: tuple[VacancyMatchInput, dict[str, Any]] | None = None,
+    prune_already_done: bool = False,
 ) -> None:
     """Resume-driven personalized India IT vacancy discovery & hard-eligibility ranking."""
     db_path = get_db_target(settings)
@@ -633,6 +634,7 @@ def _render_recommended_jobs_tab(
 
     if refresh_live:
         prune_expired_vacancies(db_path)
+        prune_already_done = True
         manager = _get_job_search_manager(settings)
         loc_q = (
             sel_cities[0]
@@ -664,7 +666,9 @@ def _render_recommended_jobs_tab(
         if out.vacancies:
             st.success("Updated matching opportunities below.")
 
-    prune_expired_vacancies(db_path)
+    if not prune_already_done:
+        prune_expired_vacancies(db_path)
+        prune_already_done = True
     filter_cities = [] if (not sel_cities or "All India" in sel_cities) else sel_cities
     cached_pool = list_cached_vacancies(
         db_path,
@@ -826,10 +830,12 @@ def _render_top_companies_tab(
     user: AuthenticatedUser,
     cand_input: VacancyMatchInput,
     reference_skills: Sequence[str],
+    prune_already_done: bool = False,
 ) -> None:
     """Top Technology Companies discovery dashboard with live official feeds + portal transparency."""
     db_path = get_db_target(settings)
-    prune_expired_vacancies(db_path)
+    if not prune_already_done:
+        prune_expired_vacancies(db_path)
 
     c_f1, c_f2, c_f3, c_btn = st.columns([1.4, 1.3, 1.3, 1.0], vertical_alignment="bottom")
     with c_f1:
@@ -1199,9 +1205,15 @@ def _render_top_companies_tab(
 
 
 @st.fragment
-def _render_india_market_tab(*, db_path: Path, reference_skills: Sequence[str]) -> None:
+def _render_india_market_tab(
+    *,
+    db_path: Path,
+    reference_skills: Sequence[str],
+    prune_already_done: bool = False,
+) -> None:
     """Interactive India Job Market Dashboard derived strictly from observed SQLite records."""
-    prune_expired_vacancies(db_path)
+    if not prune_already_done:
+        prune_expired_vacancies(db_path)
     summary = get_vacancy_analytics_summary_cached(db_path, reference_skills=reference_skills)
     total_vacs = int(summary["total_active_vacancies"])
 
@@ -1436,6 +1448,7 @@ def render_jobs_page() -> None:
         badge_text="Opportunities · Live India IT Jobs",
     )
 
+    prune_expired_vacancies(get_db_target(settings))
     cand_input, cand_meta = _build_candidate_match_context(get_db_target(settings), user)
     candidate_skills = cand_meta["skills"]
     profile = cand_meta["profile"]
@@ -1655,6 +1668,7 @@ def render_jobs_page() -> None:
             user=user,
             reference_skills=ref_skills,
             candidate_context=(cand_input, cand_meta),
+            prune_already_done=True,
         )
 
     with tab_intern:
@@ -1671,10 +1685,15 @@ def render_jobs_page() -> None:
             user=user,
             cand_input=cand_input,
             reference_skills=ref_skills,
+            prune_already_done=True,
         )
 
     with tab_market:
-        _render_india_market_tab(db_path=get_db_target(settings), reference_skills=ref_skills)
+        _render_india_market_tab(
+            db_path=get_db_target(settings),
+            reference_skills=ref_skills,
+            prune_already_done=True,
+        )
 
     with tab_tracker:
         _render_application_tracker_fragment(db_target_cache_key(settings), user)

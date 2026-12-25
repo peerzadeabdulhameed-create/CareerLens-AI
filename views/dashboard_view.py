@@ -275,24 +275,51 @@ def render_dashboard_page() -> None:
         assessments=assessments,
         roadmap_items=roadmap_items,
     )
-    if top_rec is not None:
-        save_readiness_snapshot(
-            db_target,
-            actor=user,
-            target_user_id=user.id,
-            resume_id=int(latest_resume["id"]) if latest_resume else None,
-            occupation_id=readiness.target_occupation_id,
-            readiness_score=readiness.score,
-            required_cov=readiness.factors[0].raw_score_pct / 100.0,
-            optional_cov=readiness.factors[1].raw_score_pct / 100.0,
-            project_score=readiness.factors[2].raw_score_pct / 100.0,
-            experience_score=readiness.factors[3].raw_score_pct / 100.0,
-            completeness_score=readiness.factors[4].raw_score_pct / 100.0,
-            explanation={"text": readiness.explanation_text},
-        )
     readiness_history = list_readiness_history(
         db_target, actor=user, target_user_id=user.id, limit=6
     )
+    if top_rec is not None:
+        cur_resume_id = int(latest_resume["id"]) if latest_resume else None
+        cur_occ_id = (
+            int(readiness.target_occupation_id)
+            if readiness.target_occupation_id is not None
+            else None
+        )
+        cur_score_rounded = round(float(readiness.score), 2)
+        latest_snap = readiness_history[0] if readiness_history else None
+        is_duplicate = (
+            latest_snap is not None
+            and int(latest_snap["user_id"]) == int(user.id)
+            and (
+                (int(latest_snap["resume_id"]) if latest_snap["resume_id"] is not None else None)
+                == cur_resume_id
+            )
+            and (
+                (
+                    int(latest_snap["occupation_id"])
+                    if latest_snap["occupation_id"] is not None
+                    else None
+                )
+                == cur_occ_id
+            )
+            and round(float(latest_snap["readiness_score"]), 2) == cur_score_rounded
+        )
+        if not is_duplicate:
+            new_snap = save_readiness_snapshot(
+                db_target,
+                actor=user,
+                target_user_id=user.id,
+                resume_id=cur_resume_id,
+                occupation_id=readiness.target_occupation_id,
+                readiness_score=readiness.score,
+                required_cov=readiness.factors[0].raw_score_pct / 100.0,
+                optional_cov=readiness.factors[1].raw_score_pct / 100.0,
+                project_score=readiness.factors[2].raw_score_pct / 100.0,
+                experience_score=readiness.factors[3].raw_score_pct / 100.0,
+                completeness_score=readiness.factors[4].raw_score_pct / 100.0,
+                explanation={"text": readiness.explanation_text},
+            )
+            readiness_history = [new_snap, *readiness_history][:6]
 
     extracted_skills = (extraction.get("extracted_skills") or []) if extraction else []
     missing_ess_n = len(top_rec.get("missing_essential_skills") or []) if top_rec else 0

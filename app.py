@@ -61,8 +61,10 @@ from careerlens.ui.components import (  # noqa: E402
 )
 from careerlens.ui.runtime import (  # noqa: E402
     DB_ERROR_SESSION_KEY,
+    SESSION_ONBOARDING_DONE_USER_ID,
     clear_authenticated_motion_chrome,
     db_target_cache_key,
+    fetch_admin_pending_approval_count,
     format_db_unavailable_message,
     get_current_user,
     get_db_target,
@@ -73,6 +75,26 @@ from careerlens.ui.runtime import (  # noqa: E402
     render_sidebar_footer,
     render_workspace_topbar,
 )
+
+
+def _is_onboarding_completed_for_session(db_target: object, user: object) -> bool:
+    """Check onboarding completion with a user-ID-scoped session flag (not an auth check)."""
+    uid = int(user.id)  # type: ignore[attr-defined]
+    cached_uid = st.session_state.get(SESSION_ONBOARDING_DONE_USER_ID)
+    if not isinstance(cached_uid, bool) and isinstance(cached_uid, int) and cached_uid == uid:
+        return True
+    if cached_uid is not None:
+        st.session_state.pop(SESSION_ONBOARDING_DONE_USER_ID, None)
+    completed = bool(
+        get_user_career_profile(
+            db_target,  # type: ignore[arg-type]
+            actor=user,  # type: ignore[arg-type]
+            target_user_id=uid,
+        ).get("onboarding_completed")
+    )
+    if completed:
+        st.session_state[SESSION_ONBOARDING_DONE_USER_ID] = uid
+    return completed
 
 
 def main() -> None:
@@ -97,7 +119,9 @@ def main() -> None:
             dataset = None
 
     showing_onboarding = False
+    admin_pending_count: int | None = None
     if user is None:
+        st.session_state.pop(SESSION_ONBOARDING_DONE_USER_ID, None)
         st.session_state["_cl_seen_auth_splash"] = True
         inject_unauthenticated_viewport_css()
         auth_page = st.Page(
@@ -111,9 +135,7 @@ def main() -> None:
     elif user.role != "admin" and (
         (settings.env != "testing" or st.session_state.get("_cl_force_onboarding"))
         and not st.session_state.get("_cl_onboarding_skipped")
-        and not get_user_career_profile(
-            db_target, actor=user, target_user_id=user.id
-        ).get("onboarding_completed")
+        and not _is_onboarding_completed_for_session(db_target, user)
     ):
         showing_onboarding = True
         st.session_state["_cl_seen_auth_splash"] = True
@@ -209,7 +231,13 @@ def main() -> None:
         }
         st.session_state["_cl_nav_pages"] = {"settings": settings_page}
         nav = st.navigation(admin_sections, expanded=True)
-        render_sidebar_footer(settings, user, dataset)
+        admin_pending_count = fetch_admin_pending_approval_count(db_target, user)
+        render_sidebar_footer(
+            settings,
+            user,
+            dataset,
+            pending_approval_count=admin_pending_count,
+        )
     else:
         render_sidebar_brand(user, settings.project_root)
         dashboard_page = st.Page(
@@ -332,7 +360,11 @@ def main() -> None:
             st.session_state["_cl_dash_boot_done"] = True
             if not st.session_state.get("_cl_seen_auth_splash"):
                 render_dashboard_boot_splash()
-        render_workspace_topbar(settings, user)
+        render_workspace_topbar(
+            settings,
+            user,
+            pending_approval_count=admin_pending_count,
+        )
         mount_authenticated_motion_and_fab(user)
         nav.run()
     else:

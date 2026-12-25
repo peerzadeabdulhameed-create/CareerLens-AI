@@ -63,6 +63,7 @@ SESSION_PORTAL_MODE_KEY = "careerlens_portal_mode"
 SESSION_FLASH_KEY = "careerlens_flash_msg"
 SESSION_SELECTED_RESUME_ID = "careerlens_selected_resume_id"
 SESSION_LAST_JOB_OUTCOME = "careerlens_last_job_outcome"
+SESSION_ONBOARDING_DONE_USER_ID = "_cl_onboarding_done_user_id"
 
 
 def get_db_target(settings: AppSettings) -> DbTarget:
@@ -474,6 +475,7 @@ def sign_out_session(
         "cl_otp_reset_mode",
         "cl_resume_dl_cache",
         "_cl_privacy_export_bundle",
+        SESSION_ONBOARDING_DONE_USER_ID,
     ):
         st.session_state.pop(key, None)
 
@@ -602,10 +604,24 @@ def render_sidebar_brand(
         )
 
 
+def fetch_admin_pending_approval_count(db_target: DbTarget, user: AuthenticatedUser) -> int:
+    """Return pending approval count strictly for admin users; returns 0 for non-admins."""
+    if user.role != "admin" or not database_exists(db_target):
+        return 0
+    with transaction(db_target, read_only=True, context=DbContext(role="admin")) as conn:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM users WHERE approval_status = 'pending';"
+            ).fetchone()[0]
+        )
+
+
 def render_sidebar_footer(
     settings: AppSettings,
     user: AuthenticatedUser | None,
     dataset: dict[str, Any] | None,
+    *,
+    pending_approval_count: int | None = None,
 ) -> None:
     """Render user profile initials chip and Sign Out control cleanly below navigation."""
     if user is None:
@@ -626,12 +642,13 @@ def render_sidebar_footer(
 
         db_target = get_db_target(settings)
         if user.role == "admin" and database_exists(db_target):
-            with transaction(db_target, read_only=True, context=DbContext(role="admin")) as conn:
-                p_cnt = conn.execute(
-                    "SELECT COUNT(*) FROM users WHERE approval_status = 'pending';"
-                ).fetchone()[0]
+            p_cnt = (
+                int(pending_approval_count)
+                if pending_approval_count is not None
+                else fetch_admin_pending_approval_count(db_target, user)
+            )
             if p_cnt > 0:
-                st.warning(f"{int(p_cnt)} pending user approval(s) in queue.")
+                st.warning(f"{p_cnt} pending user approval(s) in queue.")
 
         if st.button("Sign Out", key="cl_sidebar_sign_out", use_container_width=True):
             sign_out_session(db_target, user)
@@ -654,7 +671,12 @@ def render_sidebar_chrome(
     render_sidebar_footer(settings, user, dataset)
 
 
-def render_workspace_topbar(settings: AppSettings, user: AuthenticatedUser | None) -> None:
+def render_workspace_topbar(
+    settings: AppSettings,
+    user: AuthenticatedUser | None,
+    *,
+    pending_approval_count: int | None = None,
+) -> None:
     """Render functional top search, notifications bell, and user initials menu cleanly."""
     if user is None:
         return
@@ -688,14 +710,11 @@ def render_workspace_topbar(settings: AppSettings, user: AuthenticatedUser | Non
     with c_bell:
         db_target = get_db_target(settings)
         if user.role == "admin":
-            p_cnt = 0
-            if database_exists(db_target):
-                with transaction(db_target, read_only=True, context=DbContext(role="admin")) as conn:
-                    p_cnt = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM users WHERE approval_status = 'pending';"
-                        ).fetchone()[0]
-                    )
+            p_cnt = (
+                int(pending_approval_count)
+                if pending_approval_count is not None
+                else fetch_admin_pending_approval_count(db_target, user)
+            )
             with st.popover(f"🔔 {p_cnt}" if p_cnt > 0 else "🔔", use_container_width=True):
                 if p_cnt > 0:
                     st.warning(f"{p_cnt} pending registration(s) awaiting review.")
