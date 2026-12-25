@@ -12,13 +12,7 @@ import streamlit.components.v1 as components
 
 from careerlens.db.repositories import (
     get_occupation_detail,
-    get_user_career_profile,
-    list_job_applications,
-    list_learning_roadmap_items,
-    list_readiness_history,
-    list_skill_assessments,
-    list_user_resumes,
-    load_resume_bundle,
+    load_user_workspace_bundle,
     save_readiness_snapshot,
 )
 from careerlens.nlp.intelligence import compute_career_readiness
@@ -235,28 +229,35 @@ def render_dashboard_page() -> None:
     dataset = load_active_dataset_cached(db_str)
     version_key = active_dataset_version_tag(dataset)
     counts = load_taxonomy_counts_cached(db_str, version_key)
-    resumes = list_user_resumes(db_target, actor=user, target_user_id=user.id)
-    career_profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
-    roadmap_items = list_learning_roadmap_items(
-        db_target, actor=user, target_user_id=user.id
+    workspace = load_user_workspace_bundle(
+        db_target,
+        actor=user,
+        target_user_id=user.id,
+        include_profile=True,
+        include_resumes=True,
+        include_resume_bundle=True,
+        include_resume_text=True,
+        include_resume_extraction=True,
+        include_resume_recommendations=True,
+        include_roadmap_items=True,
+        include_assessments=True,
+        assessments_limit=25,
+        include_applications=True,
+        include_readiness_history=True,
+        readiness_history_limit=6,
     )
-    assessments = list_skill_assessments(db_target, actor=user, target_user_id=user.id)
-    applications = list_job_applications(db_target, actor=user, target_user_id=user.id)
+    resumes = workspace["resumes"]
+    career_profile = workspace["profile"]
+    roadmap_items = workspace["roadmap_items"]
+    assessments = workspace["assessments"]
+    applications = workspace["applications"]
+    readiness_history = workspace["readiness_history"]
 
     latest_resume = resumes[0] if resumes else None
-    if latest_resume:
-        resume_bundle = load_resume_bundle(
-            db_target,
-            actor=user,
-            resume_id=int(latest_resume["id"]),
-        )
-        extraction = resume_bundle["extraction"]
-        resume_text = resume_bundle["resume_text"] or ""
-        recommendations = resume_bundle["recommendations"]
-    else:
-        extraction = None
-        resume_text = ""
-        recommendations = []
+    resume_bundle = workspace["resume_bundle"]
+    extraction = resume_bundle["extraction"] if latest_resume else None
+    resume_text = (resume_bundle["resume_text"] or "") if latest_resume else ""
+    recommendations = resume_bundle["recommendations"] if latest_resume else []
     cached_vacancies = list_cached_vacancies(db_target, limit=25)
     top_rec = recommendations[0] if recommendations else None
     loading_slot.empty()
@@ -275,9 +276,6 @@ def render_dashboard_page() -> None:
         self_assessed_skills=career_profile.get("self_assessed_skills") or (),
         assessments=assessments,
         roadmap_items=roadmap_items,
-    )
-    readiness_history = list_readiness_history(
-        db_target, actor=user, target_user_id=user.id, limit=6
     )
     if top_rec is not None:
         cur_resume_id = int(latest_resume["id"]) if latest_resume else None

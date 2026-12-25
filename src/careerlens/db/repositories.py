@@ -1860,6 +1860,36 @@ def save_skill_assessment(
     return list_skill_assessments(db_path, actor=actor, target_user_id=target_user_id)[0]
 
 
+def _fetch_skill_assessments_on_conn(
+    conn: Any,
+    target_user_id: int,
+    *,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    """Return user's skill self-assessment history on an existing connection (caller verifies authz)."""
+    rows = conn.execute(
+        """
+        SELECT id, user_id, category_name, responses_json, average_score,
+               strengths_json, improvement_areas_json, assessed_skills_json,
+               disclaimer_note, created_at
+        FROM skill_assessments
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT ?;
+        """,
+        (target_user_id, max(1, min(int(limit), 100))),
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["responses"] = json.loads(item.pop("responses_json") or "{}")
+        item["strengths"] = json.loads(item.pop("strengths_json") or "[]")
+        item["improvement_areas"] = json.loads(item.pop("improvement_areas_json") or "[]")
+        item["assessed_skills"] = json.loads(item.pop("assessed_skills_json") or "[]")
+        results.append(item)
+    return results
+
+
 def list_skill_assessments(
     db_path: Path,
     *,
@@ -1873,27 +1903,7 @@ def list_skill_assessments(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        rows = conn.execute(
-            """
-            SELECT id, user_id, category_name, responses_json, average_score,
-                   strengths_json, improvement_areas_json, assessed_skills_json,
-                   disclaimer_note, created_at
-            FROM skill_assessments
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT ?;
-            """,
-            (target_user_id, max(1, min(int(limit), 100))),
-        ).fetchall()
-        results: list[dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
-            item["responses"] = json.loads(item.pop("responses_json") or "{}")
-            item["strengths"] = json.loads(item.pop("strengths_json") or "[]")
-            item["improvement_areas"] = json.loads(item.pop("improvement_areas_json") or "[]")
-            item["assessed_skills"] = json.loads(item.pop("assessed_skills_json") or "[]")
-            results.append(item)
-        return results
+        return _fetch_skill_assessments_on_conn(conn, target_user_id, limit=limit)
     finally:
         conn.close()
 
@@ -2098,6 +2108,33 @@ def save_readiness_snapshot(
     return list_readiness_history(db_path, actor=actor, target_user_id=target_user_id, limit=1)[0]
 
 
+def _fetch_readiness_history_on_conn(
+    conn: Any,
+    target_user_id: int,
+    *,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """List user's historical Career Readiness snapshots on an existing connection (caller verifies authz)."""
+    rows = conn.execute(
+        """
+        SELECT id, user_id, resume_id, occupation_id, readiness_score,
+               required_cov, optional_cov, project_score, experience_score,
+               completeness_score, explanation_json, computed_at
+        FROM readiness_history
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT ?;
+        """,
+        (target_user_id, max(1, min(int(limit), 100))),
+    ).fetchall()
+    results: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["explanation"] = json.loads(item.pop("explanation_json") or "{}")
+        results.append(item)
+    return results
+
+
 def list_readiness_history(
     db_path: Path,
     *,
@@ -2111,24 +2148,7 @@ def list_readiness_history(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        rows = conn.execute(
-            """
-            SELECT id, user_id, resume_id, occupation_id, readiness_score,
-                   required_cov, optional_cov, project_score, experience_score,
-                   completeness_score, explanation_json, computed_at
-            FROM readiness_history
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT ?;
-            """,
-            (target_user_id, max(1, min(int(limit), 100))),
-        ).fetchall()
-        results: list[dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
-            item["explanation"] = json.loads(item.pop("explanation_json") or "{}")
-            results.append(item)
-        return results
+        return _fetch_readiness_history_on_conn(conn, target_user_id, limit=limit)
     finally:
         conn.close()
 
@@ -2270,6 +2290,18 @@ def remove_saved_job(
         return cur.rowcount > 0
 
 
+def _fetch_job_applications_on_conn(
+    conn: Any,
+    target_user_id: int,
+) -> list[dict[str, Any]]:
+    """Return user's tracked job applications on an existing connection (caller verifies authz)."""
+    rows = conn.execute(
+        "SELECT * FROM job_applications WHERE user_id = ? ORDER BY updated_at DESC, id DESC;",
+        (target_user_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def list_job_applications(
     db_path: Path,
     *,
@@ -2282,11 +2314,7 @@ def list_job_applications(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        rows = conn.execute(
-            "SELECT * FROM job_applications WHERE user_id = ? ORDER BY updated_at DESC, id DESC;",
-            (target_user_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_job_applications_on_conn(conn, target_user_id)
     finally:
         conn.close()
 
@@ -3452,12 +3480,18 @@ def load_user_workspace_bundle(
     include_resumes: bool = False,
     include_resume_bundle: bool = False,
     resume_id: int | None = None,
+    preferred_resume_id: int | None = None,
     only_successful_resume: bool = False,
     include_resume_text: bool = True,
     include_resume_extraction: bool = True,
     include_resume_recommendations: bool = True,
     include_roadmap_items: bool = False,
     roadmap_occupation_id: int | None = None,
+    include_assessments: bool = False,
+    assessments_limit: int = 20,
+    include_applications: bool = False,
+    include_readiness_history: bool = False,
+    readiness_history_limit: int = 20,
     include_interview_logs: bool = False,
     interview_logs_limit: int = 50,
     include_interview_summary: bool = False,
@@ -3469,7 +3503,10 @@ def load_user_workspace_bundle(
       or querying child tables; denial runs require_owner_or_admin() in its own write tx.
     - Verifies explicit resume_id ownership inside the same read-only tx; IDOR denial exits
       the read-only tx before logging the audit event via require_owner_or_admin().
-    - Never performs a second SELECT on resumes when ownership was already verified in the tx.
+    - preferred_resume_id is matched strictly against target_user_id's own resumes list
+      (never queried directly), so stale or foreign UI session-state IDs fall back safely.
+    - Never performs a second SELECT on resumes when ownership was already verified in the tx
+      (extracted_text is fetched only for the single selected resume when requested).
     - Never caches user-specific bundles across users or sessions.
     """
     if not _is_owner_or_admin_authorized(actor, target_user_id):
@@ -3492,6 +3529,9 @@ def load_user_workspace_bundle(
             "recommendations": [],
         },
         "roadmap_items": [],
+        "assessments": [],
+        "applications": [],
+        "readiness_history": [],
         "interview_logs": [],
         "interview_summary": None,
     }
@@ -3542,7 +3582,16 @@ def load_user_workspace_bundle(
                     else resumes_list
                 )
                 if candidates:
-                    selected_rid = int(candidates[0]["id"])
+                    cand_ids = [int(r["id"]) for r in candidates]
+                    if (
+                        preferred_resume_id is not None
+                        and not isinstance(preferred_resume_id, bool)
+                        and isinstance(preferred_resume_id, int)
+                        and preferred_resume_id in cand_ids
+                    ):
+                        selected_rid = preferred_resume_id
+                    else:
+                        selected_rid = cand_ids[0]
                     verified_in_resumes = True
 
             if denied_resume_owner_id is None and selected_rid is not None:
@@ -3574,6 +3623,16 @@ def load_user_workspace_bundle(
             if include_roadmap_items:
                 result["roadmap_items"] = _fetch_learning_roadmap_items_on_conn(
                     conn, target_user_id, occupation_id=roadmap_occupation_id
+                )
+            if include_assessments:
+                result["assessments"] = _fetch_skill_assessments_on_conn(
+                    conn, target_user_id, limit=assessments_limit
+                )
+            if include_applications:
+                result["applications"] = _fetch_job_applications_on_conn(conn, target_user_id)
+            if include_readiness_history:
+                result["readiness_history"] = _fetch_readiness_history_on_conn(
+                    conn, target_user_id, limit=readiness_history_limit
                 )
 
             if include_interview_logs and include_interview_summary:

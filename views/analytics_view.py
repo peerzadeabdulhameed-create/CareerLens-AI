@@ -16,13 +16,7 @@ from careerlens.analytics.career_analytics_charts import (
     build_technical_skill_radar_figure,
 )
 from careerlens.constants import IT_CATEGORY_NAMES
-from careerlens.db.repositories import (
-    get_user_career_profile,
-    list_learning_roadmap_items,
-    list_skill_assessments,
-    list_user_resumes,
-    load_resume_bundle,
-)
+from careerlens.db.repositories import load_user_workspace_bundle
 from careerlens.nlp.intelligence import compute_career_readiness
 from careerlens.nlp.matcher import SCORE_DISCLAIMER
 from careerlens.ui.components import build_skeleton_cards_html, esc
@@ -171,19 +165,40 @@ def render_analytics_page() -> None:
     loading_slot = st.empty()
     loading_slot.markdown(build_skeleton_cards_html(3), unsafe_allow_html=True)
 
+    raw_widget_sel = st.session_state.get("cl_analytics_resume_sel")
+    raw_sess_sel = st.session_state.get(SESSION_SELECTED_RESUME_ID)
+    raw_pref = raw_widget_sel if raw_widget_sel is not None else raw_sess_sel
+    preferred_rid = (
+        raw_pref
+        if (not isinstance(raw_pref, bool) and isinstance(raw_pref, int) and raw_pref > 0)
+        else None
+    )
+
+    workspace = load_user_workspace_bundle(
+        db_target,
+        actor=user,
+        target_user_id=user.id,
+        include_profile=True,
+        include_resumes=True,
+        include_resume_bundle=True,
+        preferred_resume_id=preferred_rid,
+        only_successful_resume=True,
+        include_resume_text=True,
+        include_resume_extraction=True,
+        include_resume_recommendations=True,
+        include_roadmap_items=True,
+        include_assessments=True,
+        assessments_limit=25,
+    )
     resumes = [
-        r
-        for r in list_user_resumes(db_target, actor=user, target_user_id=user.id)
-        if r["extraction_status"] == "success"
+        r for r in workspace["resumes"] if r["extraction_status"] == "success"
     ]
     db_str = db_target_cache_key(settings)
     version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
     occupations = load_occupations_by_category_cached(db_str, None, version_key)
-    profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
-    roadmap_items = list_learning_roadmap_items(
-        db_target, actor=user, target_user_id=user.id
-    )
-    assessments = list_skill_assessments(db_target, actor=user, target_user_id=user.id)
+    profile = workspace["profile"]
+    roadmap_items = workspace["roadmap_items"]
+    assessments = workspace["assessments"]
 
     selected_rid: int | None = None
     recommendations: list[dict[str, Any]] = []
@@ -201,8 +216,10 @@ def render_analytics_page() -> None:
             int(r["id"]): f"{r['original_filename']} ({str(r['uploaded_at'])[:10]})"
             for r in resumes
         }
-        pref = st.session_state.get(SESSION_SELECTED_RESUME_ID)
+        pref = workspace["selected_resume_id"]
         default_idx = ids.index(pref) if pref in ids else 0
+        if "cl_analytics_resume_sel" in st.session_state and st.session_state["cl_analytics_resume_sel"] not in ids:
+            st.session_state.pop("cl_analytics_resume_sel", None)
 
         if len(resumes) > 1:
             sel_col1, sel_col2 = st.columns([1.15, 1.35], gap="medium")
@@ -219,7 +236,19 @@ def render_analytics_page() -> None:
             sel_col2 = st.container()
 
         st.session_state[SESSION_SELECTED_RESUME_ID] = selected_rid
-        resume_bundle = load_resume_bundle(db_target, actor=user, resume_id=selected_rid)
+        if selected_rid == workspace["selected_resume_id"]:
+            resume_bundle = workspace["resume_bundle"]
+        else:
+            resume_bundle = load_user_workspace_bundle(
+                db_target,
+                actor=user,
+                target_user_id=user.id,
+                include_resume_bundle=True,
+                resume_id=selected_rid,
+                include_resume_text=True,
+                include_resume_extraction=True,
+                include_resume_recommendations=True,
+            )["resume_bundle"]
         recommendations = resume_bundle["recommendations"]
         extraction_dict = resume_bundle["extraction"]
         resume_text = resume_bundle["resume_text"] or ""
