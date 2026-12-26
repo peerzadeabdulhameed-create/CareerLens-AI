@@ -215,10 +215,19 @@ def _run_live_internship_search(
         bypass_cache=bypass_cache,
     )
 
-    # Secondary skill-driven internship pass for top student skills if few direct results
-    if skills and len(outcome.vacancies) < 12:
-        skill_kw = f"{skills[0]} intern"
-        if skill_kw.lower() != base_kw.lower():
+    # Secondary skill-driven internship pass when primary search returned sparse valid results
+    if (
+        skills
+        and outcome.status not in {"unconfigured_fallback", "provider_error_fallback"}
+        and len(outcome.vacancies) < 12
+    ):
+        top_skill = str(skills[0]).strip()
+        skill_kw = f"{top_skill} intern"
+        if (
+            top_skill
+            and top_skill.lower() not in {"intern", "internship"}
+            and skill_kw.lower() != base_kw.lower()
+        ):
             mgr.search_jobs(
                 get_db_target(settings),
                 primary_query.model_copy(update={"keywords": skill_kw}),

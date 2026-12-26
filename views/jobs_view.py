@@ -1622,12 +1622,17 @@ def render_jobs_page() -> None:
                     merged_vacs = list(outcome.vacancies)
                     merged_providers = list(outcome.providers_queried)
                     merged_attrs = list(outcome.attributions)
+                    seen_kws = {eff_kw.strip().lower()}
                     for alt_kw in alt_terms[1:3]:
+                        alt_clean = alt_kw.strip()
+                        if not alt_clean or alt_clean.lower() in seen_kws:
+                            continue
+                        seen_kws.add(alt_clean.lower())
                         if len(merged_vacs) >= 12:
                             break
                         alt_out = manager.search_jobs(
                             get_db_target(settings),
-                            query.model_copy(update={"keywords": alt_kw}),
+                            query.model_copy(update={"keywords": alt_clean}),
                             provider_mode="auto",
                             include_remote_supplement=remote_requested,
                             bypass_cache=False,

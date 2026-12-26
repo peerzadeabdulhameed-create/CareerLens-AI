@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -131,35 +132,65 @@ class AshbyJobBoardProvider:
             and tok not in company_names_low
         ]
 
-        with httpx.Client(
-            timeout=board_timeout,
-            transport=self._transport,
-            trust_env=False,
-        ) as client:
-            for emp in targets:
-                url = ASHBY_BOARD_URL.format(token=emp.board_slug)
-                try:
+        def _fetch_board(emp: Any) -> tuple[Any, list[Any] | None, Exception | None]:
+            url = ASHBY_BOARD_URL.format(token=emp.board_slug)
+            try:
+                with httpx.Client(
+                    timeout=board_timeout,
+                    transport=self._transport,
+                    trust_env=False,
+                ) as client:
                     resp = client.get(url, params={"includeCompensation": "true"})
-                except httpx.HTTPError as exc:
-                    last_exc = exc
-                    continue
-                if resp.status_code == 429:
-                    last_exc = ProviderRateLimitError(
+            except httpx.HTTPError as exc:
+                return emp, None, exc
+            if resp.status_code == 429:
+                return (
+                    emp,
+                    None,
+                    ProviderRateLimitError(
                         f"Ashby API rate limit hit on '{emp.board_slug}'."
-                    )
-                    continue
-                if resp.status_code == 404:
-                    continue
-                if resp.status_code >= 400:
-                    last_exc = ProviderResponseError(
+                    ),
+                )
+            if resp.status_code == 404:
+                return emp, None, None
+            if resp.status_code >= 400:
+                return (
+                    emp,
+                    None,
+                    ProviderResponseError(
                         f"Ashby board '{emp.board_slug}' error HTTP {resp.status_code}."
-                    )
-                    continue
+                    ),
+                )
+            try:
                 payload = resp.json()
-                raw_jobs = payload.get("jobs") if isinstance(payload, dict) else []
-                if not isinstance(raw_jobs, list):
-                    continue
-                any_ok = True
+            except ValueError:
+                return (
+                    emp,
+                    None,
+                    ProviderResponseError(
+                        f"Ashby board '{emp.board_slug}' returned invalid JSON."
+                    ),
+                )
+            raw_jobs = payload.get("jobs") if isinstance(payload, dict) else []
+            if not isinstance(raw_jobs, list):
+                return emp, None, None
+            return emp, raw_jobs, None
+
+        if len(targets) <= 1:
+            board_results = [_fetch_board(emp) for emp in targets]
+        else:
+            with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+                futs = [pool.submit(_fetch_board, emp) for emp in targets]
+                board_results = [fut.result() for fut in futs]
+
+        for emp, raw_jobs, exc in board_results:
+            if exc is not None:
+                last_exc = exc
+                continue
+            if raw_jobs is None:
+                continue
+            any_ok = True
+            if True:
 
                 for item in raw_jobs:
                     if not isinstance(item, dict) or item.get("isListed") is False:

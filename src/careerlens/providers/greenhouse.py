@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import httpx
 
@@ -126,38 +128,72 @@ class GreenhouseJobBoardProvider:
         last_exc: Exception | None = None
         board_timeout = min(float(self._settings.http_timeout_seconds), 6.0)
 
-        with httpx.Client(
-            timeout=board_timeout,
-            transport=self._transport,
-            trust_env=False,
-        ) as client:
-            for emp in targets:
-                url = GREENHOUSE_BOARD_URL.format(token=emp.board_slug)
-                try:
+        def _fetch_board(emp: Any) -> tuple[Any, int | None, list[Any] | None, Exception | None]:
+            url = GREENHOUSE_BOARD_URL.format(token=emp.board_slug)
+            try:
+                with httpx.Client(
+                    timeout=board_timeout,
+                    transport=self._transport,
+                    trust_env=False,
+                ) as client:
                     resp = client.get(url, params={"content": "true"})
-                except httpx.HTTPError as exc:
-                    last_exc = exc
-                    continue
-                last_status = resp.status_code
-                if resp.status_code == 429:
-                    last_exc = ProviderRateLimitError(
+            except httpx.HTTPError as exc:
+                return emp, None, None, exc
+            if resp.status_code == 429:
+                return (
+                    emp,
+                    resp.status_code,
+                    None,
+                    ProviderRateLimitError(
                         f"Greenhouse API rate limit reached on board '{emp.board_slug}'."
-                    )
-                    continue
-                if resp.status_code == 404:
-                    continue
-                if resp.status_code >= 400:
-                    last_exc = ProviderResponseError(
+                    ),
+                )
+            if resp.status_code == 404:
+                return emp, resp.status_code, None, None
+            if resp.status_code >= 400:
+                return (
+                    emp,
+                    resp.status_code,
+                    None,
+                    ProviderResponseError(
                         f"Greenhouse board '{emp.board_slug}' error HTTP {resp.status_code}."
-                    )
-                    continue
+                    ),
+                )
+            try:
                 payload = resp.json()
-                if not isinstance(payload, dict):
-                    continue
-                any_board_ok = True
-                raw_jobs = payload.get("jobs") or []
-                if not isinstance(raw_jobs, list):
-                    continue
+            except ValueError:
+                return (
+                    emp,
+                    resp.status_code,
+                    None,
+                    ProviderResponseError(
+                        f"Greenhouse board '{emp.board_slug}' returned invalid JSON."
+                    ),
+                )
+            if not isinstance(payload, dict):
+                return emp, resp.status_code, None, None
+            raw_jobs = payload.get("jobs") or []
+            if not isinstance(raw_jobs, list):
+                return emp, resp.status_code, None, None
+            return emp, resp.status_code, raw_jobs, None
+
+        if len(targets) <= 1:
+            board_results = [_fetch_board(emp) for emp in targets]
+        else:
+            with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+                futs = [pool.submit(_fetch_board, emp) for emp in targets]
+                board_results = [fut.result() for fut in futs]
+
+        for emp, code, raw_jobs, exc in board_results:
+            if code is not None:
+                last_status = code
+            if exc is not None:
+                last_exc = exc
+                continue
+            if raw_jobs is None:
+                continue
+            any_board_ok = True
+            if True:
 
                 for item in raw_jobs:
                     if not isinstance(item, dict):

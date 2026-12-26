@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -46,6 +47,8 @@ from careerlens.providers.lever import LeverPostingsProvider
 from careerlens.providers.remotive import RemotiveRemoteProvider
 from careerlens.providers.unstop import UnstopInternshipsProvider
 from careerlens.security.audit import utc_now_iso
+
+logger = logging.getLogger("careerlens.providers.manager")
 
 SearchOutcomeStatus = Literal[
     "live",
@@ -249,6 +252,35 @@ class JobSearchManager:
         ).fetchone()[0]
         return int(count) < _DAILY_CALL_CAPS[provider_name]
 
+    def _log_api_call_on_conn(
+        self,
+        conn: DbConnection,
+        *,
+        provider_name: ProviderName,
+        endpoint: str,
+        http_status: int | None,
+        latency_ms: int | None,
+        success: bool,
+        error_code: str | None = None,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO api_usage_log (
+                provider_name, endpoint, http_status, latency_ms,
+                success, error_code, requested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                provider_name,
+                endpoint,
+                http_status,
+                latency_ms,
+                bool(success),
+                error_code,
+                utc_now_iso(),
+            ),
+        )
+
     def _log_api_call(
         self,
         db_path: DbTarget,
@@ -261,23 +293,58 @@ class JobSearchManager:
         error_code: str | None = None,
     ) -> None:
         with transaction(db_path, context=DbContext(system_scope=True)) as conn:
-            conn.execute(
-                """
-                INSERT INTO api_usage_log (
-                    provider_name, endpoint, http_status, latency_ms,
-                    success, error_code, requested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    provider_name,
-                    endpoint,
-                    http_status,
-                    latency_ms,
-                    bool(success),
-                    error_code,
-                    utc_now_iso(),
-                ),
+            self._log_api_call_on_conn(
+                conn,
+                provider_name=provider_name,
+                endpoint=endpoint,
+                http_status=http_status,
+                latency_ms=latency_ms,
+                success=success,
+                error_code=error_code,
             )
+
+    def _get_cached_search_on_conn(
+        self,
+        conn: DbConnection,
+        provider_name: ProviderName,
+        query: JobSearchQuery,
+        *,
+        now_iso: str,
+    ) -> tuple[tuple[NormalizedVacancy, ...], str] | None:
+        q_hash = _compute_query_hash(provider_name, query)
+        cache_row = conn.execute(
+            """
+            SELECT vacancy_ids_json, fetched_at, expires_at
+            FROM job_search_cache
+            WHERE provider_name = ? AND query_hash = ? AND expires_at > ?;
+            """,
+            (provider_name, q_hash, now_iso),
+        ).fetchone()
+        if cache_row is None:
+            return None
+
+        raw_fetched = cache_row["fetched_at"]
+        fetched_str = (
+            raw_fetched.isoformat(timespec="seconds")
+            if isinstance(raw_fetched, datetime)
+            else str(raw_fetched)
+        )
+        ext_ids = json.loads(cache_row["vacancy_ids_json"] or "[]")
+        if not ext_ids:
+            return (), fetched_str
+
+        placeholders = ", ".join("?" for _ in ext_ids)
+        rows = conn.execute(
+            f"""
+            SELECT * FROM job_vacancies
+            WHERE provider_name = ? AND external_job_id IN ({placeholders})
+              AND is_active = TRUE;
+            """,  # noqa: S608 - fixed '?' placeholder count matching ext_ids length
+            [provider_name, *ext_ids],
+        ).fetchall()
+        by_id = {str(r["external_job_id"]): _row_to_vacancy(r) for r in rows}
+        ordered = tuple(by_id[eid] for eid in ext_ids if eid in by_id)
+        return ordered, fetched_str
 
     def _get_cached_search(
         self,
@@ -285,46 +352,13 @@ class JobSearchManager:
         provider_name: ProviderName,
         query: JobSearchQuery,
     ) -> tuple[tuple[NormalizedVacancy, ...], str] | None:
-        q_hash = _compute_query_hash(provider_name, query)
         now_iso = utc_now_iso()
         with transaction(db_path, read_only=True) as conn:
-            cache_row = conn.execute(
-                """
-                SELECT vacancy_ids_json, fetched_at, expires_at
-                FROM job_search_cache
-                WHERE provider_name = ? AND query_hash = ? AND expires_at > ?;
-                """,
-                (provider_name, q_hash, now_iso),
-            ).fetchone()
-            if cache_row is None:
-                return None
+            return self._get_cached_search_on_conn(conn, provider_name, query, now_iso=now_iso)
 
-            raw_fetched = cache_row["fetched_at"]
-            fetched_str = (
-                raw_fetched.isoformat(timespec="seconds")
-                if isinstance(raw_fetched, datetime)
-                else str(raw_fetched)
-            )
-            ext_ids = json.loads(cache_row["vacancy_ids_json"] or "[]")
-            if not ext_ids:
-                return (), fetched_str
-
-            placeholders = ", ".join("?" for _ in ext_ids)
-            rows = conn.execute(
-                f"""
-                SELECT * FROM job_vacancies
-                WHERE provider_name = ? AND external_job_id IN ({placeholders})
-                  AND is_active = TRUE;
-                """,  # noqa: S608 - fixed '?' placeholder count matching ext_ids length
-                [provider_name, *ext_ids],
-            ).fetchall()
-            by_id = {str(r["external_job_id"]): _row_to_vacancy(r) for r in rows}
-            ordered = tuple(by_id[eid] for eid in ext_ids if eid in by_id)
-            return ordered, fetched_str
-
-    def _store_provider_response(
+    def _store_provider_response_on_conn(
         self,
-        db_path: DbTarget,
+        conn: DbConnection,
         provider_name: ProviderName,
         query: JobSearchQuery,
         response: ProviderSearchResponse,
@@ -337,7 +371,7 @@ class JobSearchManager:
         q_params_json = json.dumps(query.model_dump(), sort_keys=True)
         ext_ids = [v.external_job_id for v in response.vacancies]
 
-        with transaction(db_path, context=DbContext(system_scope=True)) as conn:
+        if True:
             if response.vacancies:
                 conn.executemany(
                     """
@@ -511,6 +545,17 @@ class JobSearchManager:
                     expires_iso,
                 ),
             )
+        return now_iso
+
+    def _store_provider_response(
+        self,
+        db_path: DbTarget,
+        provider_name: ProviderName,
+        query: JobSearchQuery,
+        response: ProviderSearchResponse,
+    ) -> str:
+        with transaction(db_path, context=DbContext(system_scope=True)) as conn:
+            now_iso = self._store_provider_response_on_conn(conn, provider_name, query, response)
         invalidate_vacancy_analytics_cache()
         return now_iso
 
@@ -623,7 +668,8 @@ class JobSearchManager:
             },
         }
 
-        live_targets: list[tuple[ProviderName, BaseJobProvider]] = []
+        search_started = time.perf_counter()
+        configured_targets: list[tuple[ProviderName, BaseJobProvider]] = []
         for pname in targets:
             provider = self._providers.get(pname)
             if provider is None:
@@ -631,106 +677,210 @@ class JobSearchManager:
             if not provider.is_configured():
                 errors.append(f"{pname}: API credentials not configured.")
                 continue
+            configured_targets.append((pname, provider))
 
-            if not bypass_cache:
-                cached_hit = self._get_cached_search(db_path, pname, query)
-                if cached_hit is not None:
-                    c_vacs, c_fetched = cached_hit
-                    collected.extend(c_vacs)
-                    queried_names.append(pname)
-                    attributions.append(attr_map[pname])
-                    any_cache = True
-                    latest_fetch = max(latest_fetch or "", c_fetched)
-                    continue
-
-            # Check rate-limit guard before hitting external HTTP endpoint
+        # Batched pre-HTTP read phase: 1 single RO tx for cache hits + 24h quotas
+        db_read_started = time.perf_counter()
+        live_targets: list[tuple[ProviderName, BaseJobProvider]] = []
+        pending_logs: list[dict[str, Any]] = []
+        cache_hits_count = 0
+        if configured_targets:
+            now_iso = utc_now_iso()
             with transaction(db_path, read_only=True) as conn:
-                quota_ok = self._check_daily_quota_ok(conn, pname)
-
-            if not quota_ok:
-                self._log_api_call(
-                    db_path,
-                    provider_name=pname,
-                    endpoint=f"{pname}/search",
-                    http_status=429,
-                    latency_ms=0,
-                    success=False,
-                    error_code="quota_guard",
-                )
-                errors.append(f"{pname}: local daily safety quota reached.")
-                continue
-            live_targets.append((pname, provider))
+                for pname, provider in configured_targets:
+                    if not bypass_cache:
+                        cached_hit = self._get_cached_search_on_conn(
+                            conn, pname, query, now_iso=now_iso
+                        )
+                        if cached_hit is not None:
+                            c_vacs, c_fetched = cached_hit
+                            collected.extend(c_vacs)
+                            queried_names.append(pname)
+                            attributions.append(attr_map[pname])
+                            any_cache = True
+                            cache_hits_count += 1
+                            latest_fetch = max(latest_fetch or "", c_fetched)
+                            continue
+                    if not self._check_daily_quota_ok(conn, pname):
+                        pending_logs.append(
+                            {
+                                "provider_name": pname,
+                                "endpoint": f"{pname}/search",
+                                "http_status": 429,
+                                "latency_ms": 0,
+                                "success": False,
+                                "error_code": "quota_guard",
+                            }
+                        )
+                        errors.append(f"{pname}: local daily safety quota reached.")
+                        continue
+                    live_targets.append((pname, provider))
+        db_read_ms = (time.perf_counter() - db_read_started) * 1000.0
 
         def _exec_live(
             pname: ProviderName, provider: BaseJobProvider
-        ) -> tuple[ProviderName, ProviderSearchResponse | None, Exception | None]:
+        ) -> tuple[ProviderName, ProviderSearchResponse | None, Exception | None, float]:
+            t_p0 = time.perf_counter()
             try:
-                return pname, provider.search(query), None
+                resp = provider.search(query)
+                return pname, resp, None, (time.perf_counter() - t_p0) * 1000.0
             except Exception as exc:
-                return pname, None, exc
+                return pname, None, exc, (time.perf_counter() - t_p0) * 1000.0
 
-        live_results: list[tuple[ProviderName, ProviderSearchResponse | None, Exception | None]] = []
+        fanout_started = time.perf_counter()
+        live_results: list[
+            tuple[ProviderName, ProviderSearchResponse | None, Exception | None, float]
+        ] = []
         if len(live_targets) == 1:
             live_results.append(_exec_live(*live_targets[0]))
         elif len(live_targets) > 1:
-            with ThreadPoolExecutor(max_workers=len(live_targets)) as pool:
+            with ThreadPoolExecutor(max_workers=min(6, len(live_targets))) as pool:
                 futs = [pool.submit(_exec_live, pn, pv) for pn, pv in live_targets]
                 for fut in as_completed(futs):
                     live_results.append(fut.result())
+        fanout_ms = (time.perf_counter() - fanout_started) * 1000.0
 
-        for pname, resp, exc in live_results:
+        provider_timings: dict[str, dict[str, Any]] = {}
+        responses_to_store: list[tuple[ProviderName, ProviderSearchResponse]] = []
+        for pname, resp, exc, p_ms in live_results:
             if resp is not None:
-                self._log_api_call(
-                    db_path,
-                    provider_name=pname,
-                    endpoint=f"{pname}/search",
-                    http_status=resp.http_status,
-                    latency_ms=resp.latency_ms,
-                    success=True,
+                pending_logs.append(
+                    {
+                        "provider_name": pname,
+                        "endpoint": f"{pname}/search",
+                        "http_status": resp.http_status,
+                        "latency_ms": resp.latency_ms,
+                        "success": True,
+                        "error_code": None,
+                    }
                 )
-                fetched_iso = self._store_provider_response(db_path, pname, query, resp)
+                responses_to_store.append((pname, resp))
+                provider_timings[pname] = {"ms": round(p_ms, 1), "status": "ok"}
+            elif isinstance(exc, ProviderNotConfiguredError):
+                errors.append(str(exc))
+                provider_timings[pname] = {"ms": round(p_ms, 1), "status": "unconfigured"}
+            elif isinstance(exc, ProviderRateLimitError):
+                pending_logs.append(
+                    {
+                        "provider_name": pname,
+                        "endpoint": f"{pname}/search",
+                        "http_status": 429,
+                        "latency_ms": None,
+                        "success": False,
+                        "error_code": "http_429",
+                    }
+                )
+                errors.append(str(exc))
+                provider_timings[pname] = {"ms": round(p_ms, 1), "status": "rate_limit"}
+            elif isinstance(exc, ProviderTimeoutError):
+                pending_logs.append(
+                    {
+                        "provider_name": pname,
+                        "endpoint": f"{pname}/search",
+                        "http_status": None,
+                        "latency_ms": None,
+                        "success": False,
+                        "error_code": "timeout",
+                    }
+                )
+                errors.append(str(exc))
+                provider_timings[pname] = {"ms": round(p_ms, 1), "status": "timeout"}
+            elif isinstance(exc, ProviderError):
+                pending_logs.append(
+                    {
+                        "provider_name": pname,
+                        "endpoint": f"{pname}/search",
+                        "http_status": None,
+                        "latency_ms": None,
+                        "success": False,
+                        "error_code": "provider_error",
+                    }
+                )
+                errors.append(str(exc))
+                provider_timings[pname] = {"ms": round(p_ms, 1), "status": "error"}
+            else:
+                provider_timings[pname] = {"ms": round(p_ms, 1), "status": "unexpected_error"}
+
+        # Batched post-HTTP write phase: 1 single RW tx for logs + vacancies + cache
+        db_write_started = time.perf_counter()
+        stored_results: list[tuple[ProviderName, ProviderSearchResponse, str]] = []
+        if pending_logs or responses_to_store:
+            batch_stored: list[tuple[ProviderName, ProviderSearchResponse, str]] = []
+            try:
+                with transaction(db_path, context=DbContext(system_scope=True)) as conn:
+                    for log_kw in pending_logs:
+                        self._log_api_call_on_conn(conn, **log_kw)
+                    for pname, resp in responses_to_store:
+                        fetched_iso = self._store_provider_response_on_conn(
+                            conn, pname, query, resp
+                        )
+                        batch_stored.append((pname, resp, fetched_iso))
+                stored_results = batch_stored
+            except Exception as batch_exc:
+                # Batched RW tx rolled back fully; recover per provider so one write error
+                # cannot discard healthy providers' rows, cache entries, or API usage logs.
+                logger.warning(
+                    "job_search_batch_write_failed mode=%s exc_type=%s falling_back=per_provider",
+                    provider_mode,
+                    type(batch_exc).__name__,
+                )
+                batch_stored.clear()
+                for log_kw in pending_logs:
+                    try:
+                        with transaction(db_path, context=DbContext(system_scope=True)) as conn:
+                            self._log_api_call_on_conn(conn, **log_kw)
+                    except Exception as log_exc:
+                        logger.warning(
+                            "job_search_log_write_failed provider=%s exc_type=%s",
+                            log_kw.get("provider_name"),
+                            type(log_exc).__name__,
+                        )
+                for pname, resp in responses_to_store:
+                    try:
+                        with transaction(db_path, context=DbContext(system_scope=True)) as conn:
+                            fetched_iso = self._store_provider_response_on_conn(
+                                conn, pname, query, resp
+                            )
+                        stored_results.append((pname, resp, fetched_iso))
+                    except Exception as store_exc:
+                        logger.warning(
+                            "job_search_store_write_failed provider=%s exc_type=%s",
+                            pname,
+                            type(store_exc).__name__,
+                        )
+                        provider_timings[pname] = {
+                            "ms": provider_timings.get(pname, {}).get("ms", 0.0),
+                            "status": "store_error",
+                        }
+                        errors.append(f"{pname}: failed to save provider results safely.")
+
+            for pname, resp, fetched_iso in stored_results:
                 collected.extend(resp.vacancies)
                 queried_names.append(pname)
-                attributions.append({"text": resp.attribution_text, "url": resp.attribution_url})
+                attributions.append(
+                    {"text": resp.attribution_text, "url": resp.attribution_url}
+                )
                 any_live = True
                 latest_fetch = max(latest_fetch or "", fetched_iso)
                 if resp.total_available is not None:
                     total_avail_sum = (total_avail_sum or 0) + resp.total_available
-            elif isinstance(exc, ProviderNotConfiguredError):
-                errors.append(str(exc))
-            elif isinstance(exc, ProviderRateLimitError):
-                self._log_api_call(
-                    db_path,
-                    provider_name=pname,
-                    endpoint=f"{pname}/search",
-                    http_status=429,
-                    latency_ms=None,
-                    success=False,
-                    error_code="http_429",
-                )
-                errors.append(str(exc))
-            elif isinstance(exc, ProviderTimeoutError):
-                self._log_api_call(
-                    db_path,
-                    provider_name=pname,
-                    endpoint=f"{pname}/search",
-                    http_status=None,
-                    latency_ms=None,
-                    success=False,
-                    error_code="timeout",
-                )
-                errors.append(str(exc))
-            elif isinstance(exc, ProviderError):
-                self._log_api_call(
-                    db_path,
-                    provider_name=pname,
-                    endpoint=f"{pname}/search",
-                    http_status=None,
-                    latency_ms=None,
-                    success=False,
-                    error_code="provider_error",
-                )
-                errors.append(str(exc))
+            if stored_results:
+                invalidate_vacancy_analytics_cache()
+        db_write_ms = (time.perf_counter() - db_write_started) * 1000.0
+        total_ms = (time.perf_counter() - search_started) * 1000.0
+        logger.info(
+            "job_search_perf mode=%s providers=%d cache_hits=%d live=%d "
+            "db_read_ms=%.1f fanout_ms=%.1f db_write_ms=%.1f total_ms=%.1f provider_ms=%s",
+            provider_mode,
+            len(configured_targets),
+            cache_hits_count,
+            len(live_targets),
+            db_read_ms,
+            fanout_ms,
+            db_write_ms,
+            total_ms,
+            json.dumps(provider_timings, sort_keys=True),
+        )
 
         unique_vacs, removed_dups = deduplicate_vacancies(collected)
 
