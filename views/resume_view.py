@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 import re
 from typing import Any
@@ -118,15 +118,39 @@ def _format_file_size(size_bytes: int | None) -> str:
     return f"{max(1, round(val / 1024))} KB"
 
 
-def _format_uploaded_label(iso_ts: str | None) -> str:
-    """Format ISO timestamp neatly for display inside the file status bar."""
-    if not iso_ts:
+def _coerce_uploaded_date(value: Any) -> date | datetime | None:
+    """Safely normalize datetime, date, or ISO-8601 timestamp strings preserving timezone."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            return datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _format_uploaded_date(ts: Any, *, fallback: str = "Unknown date") -> str:
+    """Format uploaded_at safely as YYYY-MM-DD for resume history selectors."""
+    parsed = _coerce_uploaded_date(ts)
+    if parsed is None:
+        return fallback
+    return parsed.strftime("%Y-%m-%d")
+
+
+def _format_uploaded_label(iso_ts: Any) -> str:
+    """Format timestamp neatly for display inside the file status bar."""
+    parsed = _coerce_uploaded_date(iso_ts)
+    if parsed is None:
         return "Analyzed"
-    try:
-        dt = datetime.fromisoformat(str(iso_ts).replace("Z", "+00:00"))
-        return f"Analyzed {dt.strftime('%d %b %Y')}"
-    except ValueError:
-        return "Analyzed"
+    return f"Analyzed {parsed.strftime('%d %b %Y')}"
 
 
 def _build_journey_html(*, has_resume: bool, has_confirmed: bool, has_recs: bool) -> str:
@@ -1179,8 +1203,8 @@ def render_resume_page() -> None:
             with st.expander("Uploaded Resume History & File Management", expanded=not selected_ok):
                 labels = {
                     int(r["id"]): (
-                        f"{r['original_filename']} ({r['extraction_status'].upper()} · "
-                        f"{r['uploaded_at'][:10]})"
+                        f"{r['original_filename']} ({str(r.get('extraction_status') or 'unknown').upper()} · "
+                        f"{_format_uploaded_date(r.get('uploaded_at'))})"
                     )
                     for r in resumes
                 }

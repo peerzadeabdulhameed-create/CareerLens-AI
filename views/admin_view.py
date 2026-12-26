@@ -20,7 +20,10 @@ from careerlens.db.admin_ops import (
     get_ai_and_system_monitoring,
     get_extended_admin_dashboard,
     get_job_feed_admin_details,
+    list_companies_directory_admin,
     list_user_approval_history,
+    list_vacancies_admin,
+    moderate_vacancy_admin,
 )
 from careerlens.nlp.ai_coach import verify_gemini_connection
 from careerlens.providers.base import JobSearchQuery
@@ -41,9 +44,11 @@ from careerlens.security.backup import (
 )
 from careerlens.ui.components import (
     KpiCardSpec,
+    build_skeleton_cards_html,
     esc,
     render_hero,
     render_kpi_grid,
+    render_lazy_tabs,
     wifi_loading_overlay,
 )
 from careerlens.ui.runtime import (
@@ -78,51 +83,67 @@ def render_admin_dashboard_page() -> None:
     render_hero(
         title="Administrator Dashboard & Audit Telemetry",
         subtitle=(
-            "Monitor real registered user metrics, pending approval workflow counts, active roles, "
-            "external job feeds, AI status, SQLite health, and recent administrative activity."
+            "Monitor real registered user metrics, pending approvals & vacancy moderation, "
+            "verified companies, live jobs/internships, AI status, DB health, and audit activity."
         ),
         badge_text="Module 5 · Restricted Admin Control Center",
     )
 
+    skel = st.empty()
+    skel.markdown(build_skeleton_cards_html(4), unsafe_allow_html=True)
     stats = get_extended_admin_dashboard(get_db_target(settings), settings, actor=admin)
     analytics = get_admin_analytics_payload(get_db_target(settings), actor=admin)
+    skel.empty()
+
     latest_bk = stats.get("latest_backup")
     bk_label = str(latest_bk["backup_filename"]) if latest_bk else "No snapshot yet"
+    db_ok = (
+        bool(stats.get("is_postgres")) or stats["sqlite_integrity"] == "ok"
+    ) and stats["fk_violations"] == 0
+    total_pending = int(stats["pending_users"]) + int(stats.get("pending_vacancy_reviews", 0))
 
     render_kpi_grid(
         [
             KpiCardSpec(
                 label="Total Users",
                 value=f"{stats['total_users']} ({stats['approved_users']} approved)",
-                note=f"Admins: {stats['admin_users']} · Resumes: {stats['resumes_count']}",
+                note=(
+                    f"Active ({stats['active_window_days']}d): {stats['active_users']} · "
+                    f"Admins: {stats['admin_users']} · Resumes: {stats['resumes_count']}"
+                ),
                 tone="cyan",
                 icon="users",
             ),
             KpiCardSpec(
-                label="Pending Approvals",
-                value=str(stats["pending_users"]),
+                label="Pending Reviews",
+                value=str(total_pending),
                 note=(
-                    f"Rejected: {stats['rejected_users']} · "
-                    f"Suspended: {stats['suspended_users']}"
+                    f"Accounts: {stats['pending_users']} · "
+                    f"Listings: {stats.get('pending_vacancy_reviews', 0)} "
+                    f"(Fee-blocked: {stats.get('blocked_fee_count', 0)})"
                 ),
-                tone="amber" if stats["pending_users"] > 0 else "emerald",
+                tone="amber" if total_pending > 0 else "emerald",
                 icon="clock",
             ),
             KpiCardSpec(
-                label=f"Active Users ({stats['active_window_days']}d)",
-                value=str(stats["active_users"]),
-                note=f"Roles: {stats['active_occupations_count']} · "
-                f"Skills: {stats['active_skills_count']}",
+                label="Companies & Listings",
+                value=f"{stats.get('distinct_companies_count', 0)} live",
+                note=(
+                    f"Verified dir: {stats.get('verified_employers_count', 0)} · "
+                    f"Jobs: {stats.get('active_jobs_count', 0)} · "
+                    f"Internships: {stats.get('active_internships_count', 0)}"
+                ),
                 tone="emerald",
-                icon="activity",
+                icon="briefcase",
             ),
             KpiCardSpec(
                 label="System Health",
-                value=str(stats["sqlite_integrity"]).upper(),
-                note=f"FK violations: {stats['fk_violations']} · Backup: {bk_label}",
-                tone="emerald"
-                if stats["sqlite_integrity"] == "ok" and stats["fk_violations"] == 0
-                else "amber",
+                value="ONLINE" if db_ok else "CHECK",
+                note=(
+                    f"{stats.get('db_backend_label', 'SQLite WAL')} · "
+                    f"Roles: {stats['active_occupations_count']} · Backup: {bk_label}"
+                ),
+                tone="emerald" if db_ok else "amber",
                 icon="shield",
             ),
         ]
@@ -197,45 +218,53 @@ def render_admin_dashboard_page() -> None:
             st.dataframe(pd.DataFrame(app_hist), use_container_width=True, hide_index=True)
 
     with c_sys:
-        db_ok = stats["sqlite_integrity"] == "ok" and stats["fk_violations"] == 0
+        db_ok = (
+            bool(stats.get("is_postgres")) or stats["sqlite_integrity"] == "ok"
+        ) and stats["fk_violations"] == 0
+        db_label = str(stats.get("db_backend_label") or "SQLite WAL")
         ai_lbl = "Configured" if stats["ai_configured"] else "Unconfigured"
         ai_cls = "cl-badge-emerald" if stats["ai_configured"] else "cl-badge-amber"
         db_cls = "cl-badge-emerald" if db_ok else "cl-badge-red"
+        last_sync = str(stats.get("last_job_sync") or "Never synced")
         feed_lbl = f"{stats['active_vacancies_count']} cached ({stats['api_errors_total']} errs)"
         st.markdown(
             '<div class="cl-card">'
             '<div class="cl-card-header"><h3 class="cl-card-title">System Status</h3></div>'
-            '<div class="cl-match-row"><span>Database (SQLite WAL)</span>'
+            f'<div class="cl-match-row"><span>Database ({esc(db_label)})</span>'
             f'<span class="cl-badge {db_cls}">{"Online" if db_ok else "Check"}</span></div>'
             '<div class="cl-match-row"><span>AI Service</span>'
             f'<span class="cl-badge {ai_cls}">{esc(ai_lbl)}</span></div>'
             '<div class="cl-match-row"><span>Job Feed Cache</span>'
             f'<span class="cl-badge cl-badge-cyan">{esc(feed_lbl)}</span></div>'
+            '<div class="cl-match-row"><span>Last Feed Sync</span>'
+            f'<span class="cl-badge cl-badge-ref">{esc(last_sync[:19])}</span></div>'
             '<div class="cl-match-row"><span>File Storage</span>'
             '<span class="cl-badge cl-badge-emerald">Online</span></div>'
             "</div>",
             unsafe_allow_html=True,
         )
 
-    tab_recent, tab_api, tab_audit = st.tabs(
-        ["Recent Admin Activities", "Provider API Telemetry", "Security Audit Log"]
+    active_tab = render_lazy_tabs(
+        ["Recent Admin Activities", "Provider API Telemetry", "Security Audit Log"],
+        key="cl_admin_dash_active_tab",
+        label="Dashboard Telemetry Section",
     )
 
-    with tab_recent:
+    if active_tab == "Recent Admin Activities":
         recent = stats.get("recent_admin_actions") or []
         if not recent:
             st.info("No recent administrative events recorded yet.")
         else:
             st.dataframe(pd.DataFrame(recent), use_container_width=True, hide_index=True)
 
-    with tab_api:
+    elif active_tab == "Provider API Telemetry":
         usage = get_api_usage_summary(get_db_target(settings))
         if not usage:
             st.info("No external provider calls have been recorded yet.")
         else:
             st.dataframe(pd.DataFrame(usage), use_container_width=True, hide_index=True)
 
-    with tab_audit:
+    elif active_tab == "Security Audit Log":
         c1, c2 = st.columns([2, 1])
         with c1:
             status_opt = st.selectbox(
@@ -259,119 +288,417 @@ def render_admin_dashboard_page() -> None:
             st.dataframe(pd.DataFrame(events), use_container_width=True, hide_index=True)
 
 
+def _render_admin_vacancy_moderation_panel(
+    db_target: object,
+    *,
+    admin: object,
+    employment_type: str,
+    key_prefix: str,
+    heading: str,
+) -> None:
+    """Shared search, filter, pagination & audited moderation table for Jobs/Internships."""
+    st.subheader(heading)
+    c1, c2, c3, c4 = st.columns([2.0, 1.1, 1.0, 0.8])
+    with c1:
+        v_q = st.text_input(
+            "Search Title, Company, or City",
+            key=f"{key_prefix}_q",
+            placeholder="e.g. Python, Amazon, Bengaluru",
+        )
+    with c2:
+        v_safety = st.selectbox(
+            "Safety Status",
+            options=[
+                "All",
+                "needs_review",
+                "verified_official",
+                "no_fee_unverified_portal",
+                "pending_admin_review",
+                "blocked_fee_required",
+            ],
+            key=f"{key_prefix}_safety",
+        )
+    with c3:
+        v_prov = st.selectbox(
+            "Provider",
+            options=[
+                "All",
+                "company_feeds",
+                "greenhouse",
+                "lever",
+                "ashby",
+                "unstop",
+                "jobsforce",
+                "remotive",
+                "adzuna",
+                "jooble",
+            ],
+            key=f"{key_prefix}_prov",
+        )
+    with c4:
+        v_active = st.checkbox("Active Only", value=False, key=f"{key_prefix}_act")
+
+    pc1, pc2 = st.columns([1, 2])
+    with pc1:
+        page_size = int(
+            st.selectbox("Rows per Page", options=[10, 25, 50], index=1, key=f"{key_prefix}_ps")
+        )
+    page_num_key = f"{key_prefix}_page"
+    cur_page = max(1, int(st.session_state.get(page_num_key, 1) or 1))
+    res = list_vacancies_admin(
+        db_target,  # type: ignore[arg-type]
+        actor=admin,  # type: ignore[arg-type]
+        search_query=v_q,
+        employment_type=employment_type,
+        safety_status=v_safety,
+        provider_filter=v_prov,
+        active_only=v_active,
+        limit=page_size,
+        offset=(cur_page - 1) * page_size,
+    )
+    total = int(res["total"])
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    if cur_page > total_pages:
+        cur_page = total_pages
+        st.session_state[page_num_key] = cur_page
+        res = list_vacancies_admin(
+            db_target,  # type: ignore[arg-type]
+            actor=admin,  # type: ignore[arg-type]
+            search_query=v_q,
+            employment_type=employment_type,
+            safety_status=v_safety,
+            provider_filter=v_prov,
+            active_only=v_active,
+            limit=page_size,
+            offset=(cur_page - 1) * page_size,
+        )
+
+    with pc2:
+        st.caption(f"Showing page {cur_page} of {total_pages} ({total} total record(s))")
+        pb1, pb2 = st.columns(2)
+        with pb1:
+            if st.button(
+                "Previous",
+                disabled=cur_page <= 1,
+                key=f"{key_prefix}_prev",
+                use_container_width=True,
+            ):
+                st.session_state[page_num_key] = cur_page - 1
+                st.rerun()
+        with pb2:
+            if st.button(
+                "Next",
+                disabled=cur_page >= total_pages,
+                key=f"{key_prefix}_next",
+                use_container_width=True,
+            ):
+                st.session_state[page_num_key] = cur_page + 1
+                st.rerun()
+
+    rows = res["rows"]
+    if not rows:
+        st.info("No listings match your active filters.")
+        return
+
+    df_rows = [
+        {
+            "ID": r["id"],
+            "Title": r["title"],
+            "Company": r["company_name"],
+            "Location": r["city"] or r["location_raw"],
+            "Provider": r["provider_name"],
+            "Safety": r["safety_status"],
+            "Fee": r["fee_status"],
+            "Active": bool(r["is_active"]),
+            "Availability": r["availability_status"],
+            "Fetched": str(r.get("fetched_at") or "")[:19],
+        }
+        for r in rows
+    ]
+    st.dataframe(pd.DataFrame(df_rows), use_container_width=True, hide_index=True)
+
+    st.markdown("**Moderate Selected Listing (Audited)**")
+    row_map = {int(r["id"]): r for r in rows}
+    sel_vid = st.selectbox(
+        "Target Listing",
+        options=list(row_map.keys()),
+        format_func=lambda vid: (
+            f"#{vid} · {row_map[vid]['title'][:52]} — {row_map[vid]['company_name']} "
+            f"[{row_map[vid]['safety_status']}]"
+        ),
+        key=f"{key_prefix}_mod_sel",
+    )
+    m1, m2, m3 = st.columns([1.2, 2.0, 1.0], vertical_alignment="bottom")
+    with m1:
+        mod_action = st.selectbox(
+            "Action",
+            options=["verify", "flag", "block_fee", "archive", "restore"],
+            format_func=lambda a: {
+                "verify": "Verify Official (No Fee)",
+                "flag": "Flag for Admin Review",
+                "block_fee": "Block (Fee Required)",
+                "archive": "Archive / Withdraw",
+                "restore": "Restore Active",
+            }[a],
+            key=f"{key_prefix}_mod_act",
+        )
+    with m2:
+        mod_reason = st.text_input(
+            "Audit Reason",
+            placeholder="Reason recorded in security audit log",
+            key=f"{key_prefix}_mod_reason",
+        )
+    with m3:
+        mod_confirm = st.checkbox("Confirm action", value=False, key=f"{key_prefix}_mod_confirm")
+
+    if st.button(
+        "Apply Listing Moderation",
+        type="primary",
+        disabled=not mod_confirm,
+        key=f"{key_prefix}_mod_apply",
+    ):
+        try:
+            moderate_vacancy_admin(
+                db_target,  # type: ignore[arg-type]
+                actor=admin,  # type: ignore[arg-type]
+                vacancy_id=sel_vid,
+                action=mod_action,  # type: ignore[arg-type]
+                reason=mod_reason,
+            )
+        except (ValueError, KeyError) as exc:
+            st.error(str(exc))
+        else:
+            set_flash_message(f"Updated listing #{sel_vid} with action '{mod_action}'.")
+            st.rerun()
+
+
 def render_admin_jobs_page() -> None:
-    """Render Module 8 Job Feed Administration (real data, redacted credentials)."""
+    """Render Module 8 IT Sector Data Hub: Feeds, Verified Companies, Jobs & Internships."""
     settings = get_runtime_settings()
+    db_target = get_db_target(settings)
     admin = require_page_access(
-        get_db_target(settings),
+        db_target,
         allowed_roles=("admin",),
         resource="ui:admin_jobs",
     )
     if admin is None:
         return
 
+    flash = consume_flash_message()
+    if flash:
+        st.success(flash)
+
     render_hero(
-        title="Job Feed Administration & Cache Control",
+        title="IT Sector Data Hub · Feeds, Companies, Jobs & Internships",
         subtitle=(
-            "Inspect configured Indian IT providers without exposing secrets, trigger genuine "
-            "feed refreshes, monitor failures/duplicates, and purge expired listings."
+            "Inspect configured Indian IT providers without exposing secrets, browse verified "
+            "employers with live DB counts, moderate jobs & internships, and manage cache."
         ),
-        badge_text="Module 8 · Genuine Feed Operations",
+        badge_text="Module 8 · Genuine Feed & Moderation Operations",
     )
 
-    rep = get_job_feed_admin_details(get_db_target(settings), settings, actor=admin)
-    c1, c2 = st.columns([1.2, 1], gap="large")
-    with c1:
-        st.subheader("Provider Configuration Status (Secrets Redacted)")
-        st.dataframe(
-            pd.DataFrame(rep["provider_status"]), use_container_width=True, hide_index=True
-        )
-    with c2:
-        st.subheader("Per-Provider Sync & Cache Metrics")
-        if rep["by_provider"]:
+    hub_tab = render_lazy_tabs(
+        ["Providers & Feed Sync", "Companies Directory", "Jobs", "Internships"],
+        key="cl_admin_jobs_hub_tab",
+        label="IT Sector Data Hub Section",
+    )
+
+    if hub_tab == "Providers & Feed Sync":
+        skel = st.empty()
+        skel.markdown(build_skeleton_cards_html(3), unsafe_allow_html=True)
+        rep = get_job_feed_admin_details(db_target, settings, actor=admin)
+        skel.empty()
+
+        c1, c2 = st.columns([1.2, 1], gap="large")
+        with c1:
+            st.subheader("Provider Configuration Status (Secrets Redacted)")
             st.dataframe(
-                pd.DataFrame(rep["by_provider"]), use_container_width=True, hide_index=True
+                pd.DataFrame(rep["provider_status"]), use_container_width=True, hide_index=True
+            )
+        with c2:
+            st.subheader("Per-Provider Sync & Cache Metrics")
+            if rep["by_provider"]:
+                st.dataframe(
+                    pd.DataFrame(rep["by_provider"]), use_container_width=True, hide_index=True
+                )
+            else:
+                st.info("No cached external vacancies stored yet.")
+            st.caption(f"Duplicate dedup_hash clusters: {rep['duplicate_hash_clusters']}")
+
+        st.subheader("Manual Job Feed Refresh (Genuine Providers Only)")
+        with st.form("cl_adm_job_refresh_form"):
+            jc1, jc2, jc3, jc4 = st.columns([1.2, 1.4, 1.2, 0.8], vertical_alignment="bottom")
+            with jc1:
+                p_mode = st.selectbox(
+                    "Provider",
+                    options=[
+                        "auto",
+                        "internships_india",
+                        "all_public_india",
+                        "company_feeds",
+                        "unstop",
+                        "ashby",
+                        "jobsforce",
+                        "greenhouse",
+                        "lever",
+                        "remotive",
+                        "adzuna",
+                        "jooble",
+                    ],
+                    key="cl_adm_jr_prov",
+                )
+            with jc2:
+                kw = st.text_input("Keywords", value="python", key="cl_adm_jr_kw")
+            with jc3:
+                city = st.selectbox(
+                    "Hub", options=["All India", *INDIAN_IT_HUBS], key="cl_adm_jr_city"
+                )
+            with jc4:
+                adm_bypass = st.checkbox("Bypass Cache", value=True, key="cl_adm_jr_bypass")
+            if st.form_submit_button("Refresh Job Feed Now", type="primary"):
+                mgr = JobSearchManager(settings)
+                outcome = mgr.search_jobs(
+                    db_target,
+                    JobSearchQuery(
+                        keywords=kw.strip(),
+                        location="" if city == "All India" else city,
+                        results_per_page=15,
+                    ),
+                    provider_mode=p_mode,  # type: ignore[arg-type]
+                    bypass_cache=adm_bypass,
+                )
+                st.info(f"Refresh status: {outcome.status} — {outcome.status_message}")
+
+        c_ex1, c_ex2 = st.columns(2)
+        with c_ex1:
+            if st.button("Purge Expired Listings", use_container_width=True, key="cl_adm_jf_exp"):
+                removed = clear_vacancy_cache(db_target, expired_only=True)
+                st.success(f"Purged {removed} expired vacancy record(s).")
+        with c_ex2:
+            if st.button(
+                "Clear All Cached Listings", use_container_width=True, key="cl_adm_jf_clr"
+            ):
+                removed = clear_vacancy_cache(db_target, expired_only=False)
+                st.success(f"Cleared {removed} cached vacancy record(s).")
+
+        if rep["failed_requests"]:
+            st.subheader("Recent Failed Provider Requests")
+            st.dataframe(
+                pd.DataFrame(rep["failed_requests"]), use_container_width=True, hide_index=True
+            )
+
+        flagged = list_flagged_internships_for_admin(db_target)
+        st.subheader("Held / Flagged Internships Pending Safety Review")
+        if flagged:
+            f_rows = [
+                {
+                    "Title": v.title,
+                    "Company": v.company_name,
+                    "Provider": v.provider_name,
+                    "Safety Status": v.safety_status,
+                    "Fee Status": v.fee_status,
+                    "Flags": ", ".join(v.safety_flags),
+                    "Source URL": v.apply_url or v.redirect_url,
+                }
+                for v in flagged
+            ]
+            st.dataframe(pd.DataFrame(f_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No internships are currently flagged for registration/training fee review.")
+
+    elif hub_tab == "Companies Directory":
+        st.subheader("Verified IT Employers & Live DB Coverage")
+        c1, c2, c3, c4 = st.columns([2.0, 1.2, 1.1, 0.8])
+        with c1:
+            cq = st.text_input("Search Company or Hub", key="cl_adm_comp_q")
+        with c2:
+            ccat = st.selectbox(
+                "Category",
+                options=[
+                    "All",
+                    "Global Tech",
+                    "Indian IT Services",
+                    "Product & Fintech",
+                    "Cloud & Security",
+                    "External Feed (Unverified)",
+                ],
+                key="cl_adm_comp_cat",
+            )
+        with c3:
+            cver = st.selectbox(
+                "Verification",
+                options=["All", "Verified", "Unverified (DB Only)"],
+                key="cl_adm_comp_ver",
+            )
+        with c4:
+            cps = int(
+                st.selectbox("Page Size", options=[10, 25, 50], index=1, key="cl_adm_comp_ps")
+            )
+        cpage_key = "cl_adm_comp_page"
+        cpage = max(1, int(st.session_state.get(cpage_key, 1) or 1))
+        comp_res = list_companies_directory_admin(
+            db_target,
+            actor=admin,
+            search_query=cq,
+            category_filter=ccat,
+            verified_filter=cver,
+            limit=cps,
+            offset=(cpage - 1) * cps,
+        )
+        ctotal = int(comp_res["total"])
+        ctotal_pages = max(1, (ctotal + cps - 1) // cps)
+        if cpage > ctotal_pages:
+            cpage = ctotal_pages
+            st.session_state[cpage_key] = cpage
+            comp_res = list_companies_directory_admin(
+                db_target,
+                actor=admin,
+                search_query=cq,
+                category_filter=ccat,
+                verified_filter=cver,
+                limit=cps,
+                offset=(cpage - 1) * cps,
+            )
+        st.caption(
+            f"Verified directory: {comp_res['verified_total']} · "
+            f"DB-only unverified: {comp_res['unverified_db_total']} · "
+            f"Page {cpage} of {ctotal_pages} ({ctotal} matching)"
+        )
+        if comp_res["rows"]:
+            st.dataframe(
+                pd.DataFrame(comp_res["rows"]),
+                use_container_width=True,
+                hide_index=True,
             )
         else:
-            st.info("No cached external vacancies stored yet.")
-        st.caption(f"Duplicate dedup_hash clusters: {rep['duplicate_hash_clusters']}")
+            st.info("No companies match the current filter.")
+        bp1, bp2 = st.columns(2)
+        with bp1:
+            if st.button("Previous", disabled=cpage <= 1, key="cl_adm_comp_prev"):
+                st.session_state[cpage_key] = cpage - 1
+                st.rerun()
+        with bp2:
+            if st.button("Next", disabled=cpage >= ctotal_pages, key="cl_adm_comp_next"):
+                st.session_state[cpage_key] = cpage + 1
+                st.rerun()
 
-    st.subheader("Manual Job Feed Refresh (Genuine Providers Only)")
-    with st.form("cl_adm_job_refresh_form"):
-        jc1, jc2, jc3, jc4 = st.columns([1.2, 1.4, 1.2, 0.8], vertical_alignment="bottom")
-        with jc1:
-            p_mode = st.selectbox(
-                "Provider",
-                options=[
-                    "auto",
-                    "internships_india",
-                    "all_public_india",
-                    "company_feeds",
-                    "unstop",
-                    "ashby",
-                    "jobsforce",
-                    "greenhouse",
-                    "lever",
-                    "remotive",
-                    "adzuna",
-                    "jooble",
-                ],
-                key="cl_adm_jr_prov",
-            )
-        with jc2:
-            kw = st.text_input("Keywords", value="python", key="cl_adm_jr_kw")
-        with jc3:
-            city = st.selectbox("Hub", options=["All India", *INDIAN_IT_HUBS], key="cl_adm_jr_city")
-        with jc4:
-            adm_bypass = st.checkbox("Bypass Cache", value=True, key="cl_adm_jr_bypass")
-        if st.form_submit_button("Refresh Job Feed Now", type="primary"):
-            mgr = JobSearchManager(settings)
-            outcome = mgr.search_jobs(
-                get_db_target(settings),
-                JobSearchQuery(
-                    keywords=kw.strip(),
-                    location="" if city == "All India" else city,
-                    results_per_page=15,
-                ),
-                provider_mode=p_mode,  # type: ignore[arg-type]
-                bypass_cache=adm_bypass,
-            )
-            st.info(f"Refresh status: {outcome.status} — {outcome.status_message}")
-
-    c_ex1, c_ex2 = st.columns(2)
-    with c_ex1:
-        if st.button("Purge Expired Listings", use_container_width=True, key="cl_adm_jf_exp"):
-            removed = clear_vacancy_cache(get_db_target(settings), expired_only=True)
-            st.success(f"Purged {removed} expired vacancy record(s).")
-    with c_ex2:
-        if st.button("Clear All Cached Listings", use_container_width=True, key="cl_adm_jf_clr"):
-            removed = clear_vacancy_cache(get_db_target(settings), expired_only=False)
-            st.success(f"Cleared {removed} cached vacancy record(s).")
-
-    if rep["failed_requests"]:
-        st.subheader("Recent Failed Provider Requests")
-        st.dataframe(
-            pd.DataFrame(rep["failed_requests"]), use_container_width=True, hide_index=True
+    elif hub_tab == "Jobs":
+        _render_admin_vacancy_moderation_panel(
+            db_target,
+            admin=admin,
+            employment_type="job",
+            key_prefix="cl_adm_jobs_tbl",
+            heading="IT Job Listings (Non-Internship)",
         )
 
-    flagged = list_flagged_internships_for_admin(get_db_target(settings))
-    st.subheader("Held / Flagged Internships Pending Safety Review")
-    if flagged:
-        f_rows = [
-            {
-                "Title": v.title,
-                "Company": v.company_name,
-                "Provider": v.provider_name,
-                "Safety Status": v.safety_status,
-                "Fee Status": v.fee_status,
-                "Flags": ", ".join(v.safety_flags),
-                "Source URL": v.apply_url or v.redirect_url,
-            }
-            for v in flagged
-        ]
-        st.dataframe(pd.DataFrame(f_rows), use_container_width=True, hide_index=True)
-    else:
-        st.caption("No internships are currently flagged for registration/training fee review.")
+    elif hub_tab == "Internships":
+        _render_admin_vacancy_moderation_panel(
+            db_target,
+            admin=admin,
+            employment_type="internship",
+            key_prefix="cl_adm_intern_tbl",
+            heading="IT Internship Listings & Fee-Safety Moderation",
+        )
 
 
 def render_admin_monitoring_page() -> None:
@@ -562,12 +889,85 @@ def render_admin_analytics_page() -> None:
         title="Platform Administration Analytics",
         subtitle=(
             "Inspect real-time aggregated platform adoption trends across user approvals, "
-            "career domain interests, skill gaps, resumes, roadmaps, and job search feeds."
+            "jobs vs internships, provider reliability, career domains, and skill gaps."
         ),
         badge_text="Module 10 · Aggregate Platform Intelligence",
     )
 
-    data = get_admin_analytics_payload(get_db_target(settings), actor=admin)
+    win_labels: dict[str, int | None] = {
+        "All Time": None,
+        "Last 7 Days": 7,
+        "Last 30 Days": 30,
+        "Last 90 Days": 90,
+    }
+    fc1, fc2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
+    with fc1:
+        sel_win_lbl = st.selectbox(
+            "Analytics Time Window",
+            options=list(win_labels.keys()),
+            index=0,
+            key="cl_admin_analytics_window",
+        )
+    days_window = win_labels[sel_win_lbl]
+
+    skel = st.empty()
+    skel.markdown(build_skeleton_cards_html(4), unsafe_allow_html=True)
+    data = get_admin_analytics_payload(
+        get_db_target(settings), actor=admin, days_window=days_window
+    )
+    skel.empty()
+
+    # Safe PII-free aggregate CSV export
+    agg_rows: list[dict[str, object]] = []
+    for key_name, lbl_field in (
+        ("registrations_by_date", "date"),
+        ("approval_status_counts", "status"),
+        ("domain_preferences", "domain"),
+        ("top_missing_skills", "skill"),
+        ("resume_usage", "status"),
+        ("roadmap_adoption", "status"),
+        ("job_search_usage", "provider"),
+        ("vacancy_split", "type"),
+    ):
+        for item in data.get(key_name) or []:
+            agg_rows.append(
+                {
+                    "section": key_name,
+                    "label": item.get(lbl_field, ""),
+                    "metric": "count",
+                    "value": item.get("count", 0),
+                }
+            )
+    for item in data.get("provider_reliability") or []:
+        agg_rows.append(
+            {
+                "section": "provider_reliability",
+                "label": item["provider"],
+                "metric": "failure_rate_pct",
+                "value": item["failure_rate_pct"],
+            }
+        )
+    for item in data.get("approval_trends") or []:
+        agg_rows.append(
+            {
+                "section": "approval_trends",
+                "label": f"{item['date']}:{item['status']}",
+                "metric": "count",
+                "value": item["count"],
+            }
+        )
+    csv_buf = pd.DataFrame(
+        agg_rows or [{"section": "empty", "label": "none", "metric": "count", "value": 0}]
+    ).to_csv(index=False)
+    with fc2:
+        st.download_button(
+            "Export Aggregate Report (CSV, No PII)",
+            data=csv_buf.encode("utf-8"),
+            file_name="careerlens_admin_aggregate_analytics.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key="cl_admin_analytics_csv_dl",
+        )
 
     c1, c2 = st.columns(2, gap="large")
     with c1:
@@ -663,6 +1063,59 @@ def render_admin_analytics_page() -> None:
         else:
             st.info("No external job API searches logged yet.")
 
+    c8, c9, c10 = st.columns(3, gap="large")
+    with c8:
+        fig_split = build_admin_donut_figure(
+            data.get("vacancy_split") or [],
+            label_key="type",
+            value_key="count",
+            title="Active Jobs vs Internships Split",
+        )
+        if fig_split is not None:
+            st.plotly_chart(fig_split, use_container_width=True)
+        else:
+            st.info("No active cached vacancies yet.")
+    with c9:
+        rel_rows = data.get("provider_reliability") or []
+        fig_rel = build_admin_bar_figure(
+            rel_rows,
+            label_key="provider",
+            value_key="failure_rate_pct",
+            title="Provider Failure Rate (%)",
+            xaxis_title="Provider",
+            yaxis_title="Failure %",
+            color="#DC2626",
+        )
+        if fig_rel is not None:
+            st.plotly_chart(fig_rel, use_container_width=True)
+        else:
+            st.info("No provider reliability telemetry recorded yet.")
+    with c10:
+        app_trends = data.get("approval_trends") or []
+        if app_trends:
+            app_trend_chart = [
+                {"period": f"{r['date']} ({r['status']})", "count": r["count"]}
+                for r in app_trends
+            ]
+            fig_at = build_admin_bar_figure(
+                app_trend_chart,
+                label_key="period",
+                value_key="count",
+                title="Approval Decision Trends",
+                xaxis_title="Date & Decision",
+                yaxis_title="Decisions",
+                color="#7C3AED",
+            )
+            if fig_at is not None:
+                st.plotly_chart(fig_at, use_container_width=True)
+        else:
+            st.info("No approval decisions recorded in this time window.")
+
+    rel_rows = data.get("provider_reliability") or []
+    if rel_rows:
+        st.subheader("Provider Reliability Summary")
+        st.dataframe(pd.DataFrame(rel_rows), use_container_width=True, hide_index=True)
+
 
 def render_admin_data_management_page() -> None:
     """Render Dataset Versioning, Vacancy Cache & SQLite Backup/Restore."""
@@ -688,11 +1141,13 @@ def render_admin_data_management_page() -> None:
         badge_text="Module 11 · Restricted Admin Operations",
     )
 
-    tab_ds, tab_cache, tab_bk = st.tabs(
-        ["Taxonomy Dataset Versions", "Vacancy Cache Controls", "SQLite Backup & Restore"]
+    data_tab = render_lazy_tabs(
+        ["Taxonomy Dataset Versions", "Vacancy Cache Controls", "SQLite Backup & Restore"],
+        key="cl_admin_data_mgmt_tab",
+        label="Data Management Section",
     )
 
-    with tab_ds:
+    if data_tab == "Taxonomy Dataset Versions":
         versions = list_dataset_versions(get_db_target(settings))
         if not versions:
             st.warning("No taxonomy dataset versions ingested yet.")
@@ -740,7 +1195,7 @@ def render_admin_data_management_page() -> None:
                         set_flash_message(f"Activated dataset version #{sel_vid} cleanly.")
                         st.rerun()
 
-    with tab_cache:
+    elif data_tab == "Vacancy Cache Controls":
         vac_stats = get_vacancy_analytics_summary(get_db_target(settings))
         st.metric(
             "Currently Active Cached External Vacancies",
@@ -764,7 +1219,7 @@ def render_admin_data_management_page() -> None:
                 removed = clear_vacancy_cache(get_db_target(settings), expired_only=False)
                 st.success(f"Cleared {removed} cached vacancy record(s) from SQLite.")
 
-    with tab_bk:
+    elif data_tab == "SQLite Backup & Restore":
         st.subheader("Create Online Verified SQLite Backup")
         if settings.has_postgres_config:
             st.info(

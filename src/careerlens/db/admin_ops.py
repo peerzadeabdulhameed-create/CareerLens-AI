@@ -265,6 +265,42 @@ def get_extended_admin_dashboard(
         active_vacancies = conn.execute(
             "SELECT COUNT(*) FROM job_vacancies WHERE is_active = TRUE;"
         ).fetchone()[0]
+        active_internships = conn.execute(
+            """
+            SELECT COUNT(*) FROM job_vacancies
+            WHERE is_active = TRUE
+              AND (
+                  LOWER(COALESCE(employment_type, '')) = 'internship'
+                  OR LOWER(COALESCE(experience_tier, '')) = 'internship'
+              );
+            """
+        ).fetchone()[0]
+        active_jobs_only = max(0, int(active_vacancies) - int(active_internships))
+        pending_vacancy_reviews = conn.execute(
+            """
+            SELECT COUNT(*) FROM job_vacancies
+            WHERE COALESCE(safety_status, '') IN ('pending_admin_review', 'blocked_fee_required');
+            """
+        ).fetchone()[0]
+        pending_review_only = conn.execute(
+            """
+            SELECT COUNT(*) FROM job_vacancies
+            WHERE COALESCE(safety_status, '') = 'pending_admin_review';
+            """
+        ).fetchone()[0]
+        blocked_fee_count = conn.execute(
+            """
+            SELECT COUNT(*) FROM job_vacancies
+            WHERE COALESCE(safety_status, '') = 'blocked_fee_required';
+            """
+        ).fetchone()[0]
+        distinct_companies = conn.execute(
+            """
+            SELECT COUNT(DISTINCT LOWER(TRIM(company_name)))
+            FROM job_vacancies
+            WHERE is_active = TRUE AND TRIM(COALESCE(company_name, '')) != '';
+            """
+        ).fetchone()[0]
         last_job_sync = conn.execute(
             "SELECT MAX(fetched_at) FROM job_vacancies;"
         ).fetchone()[0]
@@ -278,11 +314,14 @@ def get_extended_admin_dashboard(
         denied_events = conn.execute(
             "SELECT COUNT(*) FROM audit_logs WHERE status = 'denied';"
         ).fetchone()[0]
-        if is_postgres_connection(conn):
+        pg_conn = is_postgres_connection(conn)
+        if pg_conn:
             integrity = "PostgreSQL (managed)"
+            db_backend_label = "PostgreSQL"
             fk_violations = 0
         else:
             integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
+            db_backend_label = "SQLite WAL"
             fk_violations = len(conn.execute("PRAGMA foreign_key_check;").fetchall())
         latest_backup = conn.execute(
             "SELECT backup_filename, created_at FROM backup_history ORDER BY id DESC LIMIT 1;"
@@ -309,6 +348,8 @@ def get_extended_admin_dashboard(
             ).fetchall()
         ]
 
+        from careerlens.providers.companies import ALL_EMPLOYERS_COMBINED
+
         return {
             "total_users": int(total_users),
             "approved_users": int(approved_users),
@@ -324,6 +365,13 @@ def get_extended_admin_dashboard(
             "active_skills_count": int(active_skills),
             "active_categories_count": int(active_categories),
             "active_vacancies_count": int(active_vacancies),
+            "active_jobs_count": int(active_jobs_only),
+            "active_internships_count": int(active_internships),
+            "pending_vacancy_reviews": int(pending_vacancy_reviews),
+            "pending_admin_review_only": int(pending_review_only),
+            "blocked_fee_count": int(blocked_fee_count),
+            "distinct_companies_count": int(distinct_companies),
+            "verified_employers_count": len(ALL_EMPLOYERS_COMBINED),
             "last_job_sync": last_job_sync,
             "configured_job_providers": list(settings.configured_job_providers),
             "api_calls_total": int(api_calls),
@@ -333,6 +381,8 @@ def get_extended_admin_dashboard(
             "unread_admin_notifications": int(unread_admin_notifs),
             "audit_denied_total": int(denied_events),
             "sqlite_integrity": integrity,
+            "is_postgres": bool(pg_conn),
+            "db_backend_label": db_backend_label,
             "fk_violations": int(fk_violations),
             "latest_backup": dict(latest_backup) if latest_backup else None,
             "recent_admin_actions": recent_admin_actions,
@@ -1251,6 +1301,16 @@ def get_job_feed_admin_details(
                 "Credentials": "Not Required (Active)",
             },
             {
+                "Provider": "Ashby Public API",
+                "Mode": "Public Zero-Auth Company Job Boards (includeCompensation=true)",
+                "Credentials": "Not Required (Active)",
+            },
+            {
+                "Provider": "Unstop Public API",
+                "Mode": "Public Zero-Auth API (India Internships, /api/public/*)",
+                "Credentials": "Not Required (Active)",
+            },
+            {
                 "Provider": "Remotive",
                 "Mode": "Public Zero-Auth API (Remote Tech)",
                 "Credentials": "Not Required (Active)",
@@ -1436,21 +1496,36 @@ def get_ai_and_system_monitoring(
 # ---------------------------------------------------------------------------
 
 
-def get_admin_analytics_payload(db_path: Path, *, actor: AuthenticatedUser) -> dict[str, Any]:
-    """Compute aggregate non-sensitive analytics directly from SQLite tables."""
+def get_admin_analytics_payload(
+    db_path: Path,
+    *,
+    actor: AuthenticatedUser,
+    days_window: int | None = None,
+) -> dict[str, Any]:
+    """Compute aggregate non-sensitive analytics directly from SQLite/PostgreSQL tables."""
     require_admin(actor, db_path=db_path, resource="admin_analytics")
+    window_int: int | None = None
+    cutoff_iso: str | None = None
+    if days_window is not None and int(days_window) > 0:
+        window_int = max(1, min(int(days_window), 3650))
+        cutoff_iso = (datetime.now(UTC) - timedelta(days=window_int)).isoformat(timespec="seconds")
+
     conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
         day_expr = sql_iso_date_expr(conn, "created_at")
+        reg_where = "WHERE created_at >= ?" if cutoff_iso else ""
+        reg_params: tuple[Any, ...] = (cutoff_iso,) if cutoff_iso else ()
         reg_trends = [
             {"date": str(r["day"]), "count": int(r["cnt"])}
             for r in conn.execute(
                 f"""
                 SELECT {day_expr} AS day, COUNT(*) AS cnt
                 FROM users
+                {reg_where}
                 GROUP BY {day_expr}
                 ORDER BY day ASC;
-                """  # noqa: S608 - static dialect expression
+                """,  # noqa: S608 - static dialect expression
+                reg_params,
             ).fetchall()
         ]
         approval_dist = [
@@ -1476,42 +1551,119 @@ def get_admin_analytics_payload(db_path: Path, *, actor: AuthenticatedUser) -> d
                 """
             ).fetchall()
         ]
+        res_where = "WHERE uploaded_at >= ?" if cutoff_iso else ""
         resume_usage = [
             {"status": str(r["extraction_status"]), "count": int(r["cnt"])}
             for r in conn.execute(
-                """
+                f"""
                 SELECT extraction_status, COUNT(*) AS cnt
                 FROM resumes
+                {res_where}
                 GROUP BY extraction_status
                 ORDER BY cnt DESC;
-                """
+                """,  # noqa: S608 - static conditional clause
+                reg_params,
             ).fetchall()
         ]
+        rm_where = "WHERE updated_at >= ?" if cutoff_iso else ""
         roadmap_adoption = [
             {"status": str(r["status"]), "count": int(r["cnt"])}
             for r in conn.execute(
-                """
+                f"""
                 SELECT status, COUNT(*) AS cnt
                 FROM learning_roadmap_items
+                {rm_where}
                 GROUP BY status
                 ORDER BY cnt DESC;
-                """
+                """,  # noqa: S608 - static conditional clause
+                reg_params,
             ).fetchall()
         ]
+        api_where = "WHERE requested_at >= ?" if cutoff_iso else ""
         job_usage = [
             {"provider": str(r["provider_name"]), "count": int(r["cnt"])}
             for r in conn.execute(
-                """
+                f"""
                 SELECT provider_name, COUNT(*) AS cnt
                 FROM api_usage_log
+                {api_where}
                 GROUP BY provider_name
                 ORDER BY cnt DESC;
-                """
+                """,  # noqa: S608 - static conditional clause
+                reg_params,
             ).fetchall()
         ]
+        provider_reliability = [
+            {
+                "provider": str(r["provider_name"]),
+                "calls": int(r["total_calls"]),
+                "errors": int(r["error_calls"]),
+                "failure_rate_pct": round(
+                    (int(r["error_calls"]) / int(r["total_calls"]) * 100.0)
+                    if int(r["total_calls"]) > 0
+                    else 0.0,
+                    1,
+                ),
+                "avg_latency_ms": float(r["avg_latency_ms"] or 0.0),
+            }
+            for r in conn.execute(
+                f"""
+                SELECT provider_name,
+                       COUNT(*) AS total_calls,
+                       SUM(CASE WHEN success = FALSE THEN 1 ELSE 0 END) AS error_calls,
+                       ROUND(AVG(latency_ms), 1) AS avg_latency_ms
+                FROM api_usage_log
+                {api_where}
+                GROUP BY provider_name
+                ORDER BY total_calls DESC, provider_name ASC;
+                """,  # noqa: S608 - static conditional clause
+                reg_params,
+            ).fetchall()
+        ]
+        vac_split_row = conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN is_active = TRUE
+                          AND (LOWER(COALESCE(employment_type, '')) = 'internship'
+                               OR LOWER(COALESCE(experience_tier, '')) = 'internship')
+                         THEN 1 ELSE 0 END) AS internships,
+                SUM(CASE WHEN is_active = TRUE
+                          AND LOWER(COALESCE(employment_type, '')) != 'internship'
+                          AND LOWER(COALESCE(experience_tier, '')) != 'internship'
+                         THEN 1 ELSE 0 END) AS jobs
+            FROM job_vacancies;
+            """
+        ).fetchone()
+        vacancy_split = [
+            {"type": "Jobs", "count": int(vac_split_row["jobs"] or 0)},
+            {"type": "Internships", "count": int(vac_split_row["internships"] or 0)},
+        ]
+        vacancy_split = [row for row in vacancy_split if row["count"] > 0]
+
+        app_day_expr = sql_iso_date_expr(conn, "created_at")
+        approval_trends = [
+            {
+                "date": str(r["day"]),
+                "status": str(r["new_status"]).title(),
+                "count": int(r["cnt"]),
+            }
+            for r in conn.execute(
+                f"""
+                SELECT {app_day_expr} AS day, new_status, COUNT(*) AS cnt
+                FROM user_approval_history
+                {reg_where}
+                GROUP BY {app_day_expr}, new_status
+                ORDER BY day ASC, new_status ASC;
+                """,  # noqa: S608 - static dialect expression
+                reg_params,
+            ).fetchall()
+        ]
+
         gap_counts: dict[str, int] = {}
+        rec_where = "WHERE created_at >= ?" if cutoff_iso else ""
         rec_rows = conn.execute(
-            "SELECT missing_essential_skills_json FROM career_recommendations LIMIT 300;"
+            f"SELECT missing_essential_skills_json FROM career_recommendations {rec_where} LIMIT 300;",  # noqa: S608
+            reg_params,
         ).fetchall()
         for r in rec_rows:
             try:
@@ -1529,6 +1681,7 @@ def get_admin_analytics_payload(db_path: Path, *, actor: AuthenticatedUser) -> d
         ]
 
         return {
+            "days_window": window_int,
             "registrations_by_date": reg_trends,
             "approval_status_counts": approval_dist,
             "domain_preferences": domain_prefs,
@@ -1536,6 +1689,473 @@ def get_admin_analytics_payload(db_path: Path, *, actor: AuthenticatedUser) -> d
             "resume_usage": resume_usage,
             "roadmap_adoption": roadmap_adoption,
             "job_search_usage": job_usage,
+            "provider_reliability": provider_reliability,
+            "vacancy_split": vacancy_split,
+            "approval_trends": approval_trends,
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Vacancy Moderation, Companies Directory & User Governance Detail
+# ---------------------------------------------------------------------------
+
+
+_ALLOWED_VACANCY_MODERATION_ACTIONS: frozenset[str] = frozenset(
+    {"verify", "flag", "block_fee", "archive", "restore"}
+)
+
+
+def list_vacancies_admin(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    search_query: str = "",
+    employment_type: str = "All",
+    safety_status: str = "All",
+    provider_filter: str = "All",
+    active_only: bool = False,
+    limit: int = 25,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """List paginated job/internship vacancies for admin review and moderation."""
+    require_admin(actor, db_path=db_path, resource="admin_list_vacancies")
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    q = search_query.strip()
+    if q:
+        like_q = f"%{q.lower()}%"
+        clauses.append(
+            "(LOWER(title) LIKE ? OR LOWER(company_name) LIKE ? OR LOWER(location_raw) LIKE ?)"
+        )
+        params.extend([like_q, like_q, like_q])
+
+    emp_low = employment_type.strip().lower()
+    if emp_low == "internship":
+        clauses.append(
+            "(LOWER(COALESCE(employment_type, '')) = 'internship' "
+            "OR LOWER(COALESCE(experience_tier, '')) = 'internship')"
+        )
+    elif emp_low == "job":
+        clauses.append(
+            "(LOWER(COALESCE(employment_type, '')) != 'internship' "
+            "AND LOWER(COALESCE(experience_tier, '')) != 'internship')"
+        )
+
+    if safety_status == "needs_review":
+        clauses.append(
+            "COALESCE(safety_status, '') IN ('pending_admin_review', 'blocked_fee_required')"
+        )
+    elif safety_status and safety_status != "All":
+        clauses.append("COALESCE(safety_status, 'no_fee_unverified_portal') = ?")
+        params.append(safety_status.strip())
+
+    if provider_filter and provider_filter != "All":
+        clauses.append("provider_name = ?")
+        params.append(provider_filter.strip().lower())
+
+    if active_only:
+        clauses.append("is_active = TRUE")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    safe_limit = max(1, min(int(limit), 100))
+    safe_offset = max(0, int(offset))
+
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
+    try:
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM job_vacancies {where_sql};",  # noqa: S608
+                params,
+            ).fetchone()[0]
+        )
+        rows = conn.execute(
+            f"""
+            SELECT id, provider_name, external_job_id, title, company_name, location_raw,
+                   city, is_remote, employment_type, experience_tier, compensation_status,
+                   stipend_monthly_inr, safety_status, fee_status, safety_flags_json,
+                   availability_status, is_active, posted_at, fetched_at, expires_at,
+                   redirect_url, apply_url
+            FROM job_vacancies
+            {where_sql}
+            ORDER BY
+                CASE COALESCE(safety_status, '')
+                    WHEN 'pending_admin_review' THEN 0
+                    WHEN 'blocked_fee_required' THEN 1
+                    ELSE 2
+                END,
+                id DESC
+            LIMIT ? OFFSET ?;
+            """,  # noqa: S608 - static parameterized clauses
+            [*params, safe_limit, safe_offset],
+        ).fetchall()
+        out_rows: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                parsed_flags = json.loads(str(item.get("safety_flags_json") or "[]"))
+                item["safety_flags"] = parsed_flags if isinstance(parsed_flags, list) else []
+            except json.JSONDecodeError:
+                item["safety_flags"] = []
+            out_rows.append(item)
+        return {"rows": out_rows, "total": total, "limit": safe_limit, "offset": safe_offset}
+    finally:
+        conn.close()
+
+
+def moderate_vacancy_admin(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    vacancy_id: int,
+    action: Literal["verify", "flag", "block_fee", "archive", "restore"],
+    reason: str = "",
+) -> dict[str, Any]:
+    """Safely verify, flag, fee-block, archive, or restore a job/internship vacancy."""
+    require_admin(actor, db_path=db_path, resource=f"admin_moderate_vacancy:{vacancy_id}")
+    if action not in _ALLOWED_VACANCY_MODERATION_ACTIONS:
+        raise ValueError(f"Unsupported vacancy moderation action: {action}")
+
+    clean_reason = " ".join(reason.strip().split())[:240]
+    now_iso = utc_now_iso()
+    vid = int(vacancy_id)
+
+    with transaction(db_path, context=_admin_ctx(actor)) as conn:
+        existing = conn.execute(
+            """
+            SELECT id, title, company_name, provider_name, safety_status, fee_status,
+                   availability_status, is_active
+            FROM job_vacancies
+            WHERE id = ?;
+            """,
+            (vid,),
+        ).fetchone()
+        if existing is None:
+            raise KeyError(f"Vacancy {vid} not found.")
+
+        prev_safety = str(existing["safety_status"] or "no_fee_unverified_portal")
+        prev_fee = str(existing["fee_status"] or "unknown")
+        prev_avail = str(existing["availability_status"] or "active")
+        prev_active = bool(existing["is_active"])
+
+        new_safety, new_fee, new_avail, new_active = prev_safety, prev_fee, prev_avail, prev_active
+        if action == "verify":
+            new_safety = "verified_official"
+            new_fee = "confirmed_no_fee"
+            new_avail = "active"
+            new_active = True
+        elif action == "flag":
+            new_safety = "pending_admin_review"
+        elif action == "block_fee":
+            new_safety = "blocked_fee_required"
+            new_fee = "fee_required"
+            new_avail = "withdrawn"
+            new_active = False
+        elif action == "archive":
+            new_avail = "withdrawn"
+            new_active = False
+        elif action == "restore":
+            new_avail = "active"
+            new_active = True
+
+        conn.execute(
+            """
+            UPDATE job_vacancies
+            SET safety_status = ?,
+                fee_status = ?,
+                availability_status = ?,
+                is_active = ?,
+                last_verified_at = ?
+            WHERE id = ?;
+            """,
+            (new_safety, new_fee, new_avail, new_active, now_iso, vid),
+        )
+        record_audit_event(
+            conn,
+            user_id=actor.id,
+            actor_username=actor.username,
+            action=f"admin_vacancy_{action}",
+            resource_type="job_vacancies",
+            resource_id=str(vid),
+            status="success",
+            details={
+                "title": str(existing["title"])[:120],
+                "company_name": str(existing["company_name"])[:80],
+                "previous_safety_status": prev_safety,
+                "new_safety_status": new_safety,
+                "previous_active": prev_active,
+                "new_active": new_active,
+                "reason": clean_reason or f"Moderated ({action}) by @{actor.username}",
+            },
+        )
+        updated = conn.execute(
+            """
+            SELECT id, title, company_name, provider_name, safety_status, fee_status,
+                   availability_status, is_active, last_verified_at
+            FROM job_vacancies
+            WHERE id = ?;
+            """,
+            (vid,),
+        ).fetchone()
+        assert updated is not None
+        result = dict(updated)
+
+    from careerlens.providers.manager import (
+        invalidate_prune_ttl_cache,
+        invalidate_vacancy_analytics_cache,
+    )
+
+    invalidate_vacancy_analytics_cache()
+    invalidate_prune_ttl_cache(db_path)
+    return result
+
+
+def list_companies_directory_admin(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    search_query: str = "",
+    category_filter: str = "All",
+    verified_filter: str = "All",
+    limit: int = 25,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Merge the verified employer directory with live DB vacancy counts (no fabrication)."""
+    require_admin(actor, db_path=db_path, resource="admin_companies_directory")
+    from careerlens.providers.companies import ALL_EMPLOYERS_COMBINED
+
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
+    try:
+        db_rows = conn.execute(
+            """
+            SELECT TRIM(company_name) AS company_name,
+                   SUM(CASE WHEN is_active = TRUE
+                             AND LOWER(COALESCE(employment_type, '')) != 'internship'
+                             AND LOWER(COALESCE(experience_tier, '')) != 'internship'
+                            THEN 1 ELSE 0 END) AS active_jobs,
+                   SUM(CASE WHEN is_active = TRUE
+                             AND (LOWER(COALESCE(employment_type, '')) = 'internship'
+                                  OR LOWER(COALESCE(experience_tier, '')) = 'internship')
+                            THEN 1 ELSE 0 END) AS active_internships,
+                   COUNT(*) AS total_rows,
+                   MAX(fetched_at) AS last_synced_at
+            FROM job_vacancies
+            WHERE TRIM(COALESCE(company_name, '')) != ''
+            GROUP BY TRIM(company_name);
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    # Map normalized company names/aliases -> verified employer entry
+    alias_to_slug: dict[str, str] = {}
+    for emp in ALL_EMPLOYERS_COMBINED:
+        alias_to_slug[emp.company_name.strip().lower()] = emp.slug
+        for al in emp.aliases:
+            clean_al = al.strip().lower()
+            if clean_al:
+                alias_to_slug[clean_al] = emp.slug
+
+    emp_stats: dict[str, dict[str, Any]] = {
+        emp.slug: {"active_jobs": 0, "active_internships": 0, "total_rows": 0, "last_synced_at": None}
+        for emp in ALL_EMPLOYERS_COMBINED
+    }
+    unverified_map: dict[str, dict[str, Any]] = {}
+
+    for r in db_rows:
+        raw_name = str(r["company_name"] or "").strip()
+        if not raw_name:
+            continue
+        key = raw_name.lower()
+        slug = alias_to_slug.get(key)
+        aj = int(r["active_jobs"] or 0)
+        ai = int(r["active_internships"] or 0)
+        tot = int(r["total_rows"] or 0)
+        last_sync = r["last_synced_at"]
+        if slug is not None:
+            bucket = emp_stats[slug]
+            bucket["active_jobs"] += aj
+            bucket["active_internships"] += ai
+            bucket["total_rows"] += tot
+            if last_sync and (
+                bucket["last_synced_at"] is None or str(last_sync) > str(bucket["last_synced_at"])
+            ):
+                bucket["last_synced_at"] = str(last_sync)
+        else:
+            existing_u = unverified_map.get(key)
+            if existing_u is None:
+                unverified_map[key] = {
+                    "company_name": raw_name,
+                    "employer_type": "External Feed (Unverified)",
+                    "verified": False,
+                    "feed_provider": "external_feed",
+                    "indian_hubs": "—",
+                    "career_portal_url": "",
+                    "active_jobs": aj,
+                    "active_internships": ai,
+                    "total_rows": tot,
+                    "last_synced_at": str(last_sync) if last_sync else "—",
+                }
+            else:
+                existing_u["active_jobs"] += aj
+                existing_u["active_internships"] += ai
+                existing_u["total_rows"] += tot
+                if last_sync and str(last_sync) > str(existing_u["last_synced_at"]):
+                    existing_u["last_synced_at"] = str(last_sync)
+
+    combined: list[dict[str, Any]] = []
+    for emp in ALL_EMPLOYERS_COMBINED:
+        st_b = emp_stats[emp.slug]
+        combined.append(
+            {
+                "company_name": emp.company_name,
+                "employer_type": emp.employer_type,
+                "verified": True,
+                "feed_provider": emp.feed_provider or "portal_only",
+                "indian_hubs": ", ".join(emp.indian_hubs[:4]) if emp.indian_hubs else "—",
+                "career_portal_url": emp.career_portal_url,
+                "active_jobs": st_b["active_jobs"],
+                "active_internships": st_b["active_internships"],
+                "total_rows": st_b["total_rows"],
+                "last_synced_at": st_b["last_synced_at"] or "—",
+            }
+        )
+    combined.extend(unverified_map.values())
+
+    q_low = search_query.strip().lower()
+    if q_low:
+        combined = [
+            c
+            for c in combined
+            if q_low in str(c["company_name"]).lower()
+            or q_low in str(c["employer_type"]).lower()
+            or q_low in str(c["feed_provider"]).lower()
+            or q_low in str(c["indian_hubs"]).lower()
+        ]
+    if category_filter and category_filter != "All":
+        combined = [c for c in combined if c["employer_type"] == category_filter]
+    if verified_filter == "Verified":
+        combined = [c for c in combined if c["verified"]]
+    elif verified_filter == "Unverified (DB Only)":
+        combined = [c for c in combined if not c["verified"]]
+
+    combined.sort(
+        key=lambda c: (
+            0 if c["verified"] else 1,
+            -(int(c["active_jobs"]) + int(c["active_internships"])),
+            str(c["company_name"]).lower(),
+        )
+    )
+    total = len(combined)
+    safe_limit = max(1, min(int(limit), 100))
+    safe_offset = max(0, int(offset))
+    return {
+        "rows": combined[safe_offset : safe_offset + safe_limit],
+        "total": total,
+        "verified_total": len(ALL_EMPLOYERS_COMBINED),
+        "unverified_db_total": len(unverified_map),
+        "limit": safe_limit,
+        "offset": safe_offset,
+    }
+
+
+def get_user_governance_detail_admin(
+    db_path: DbTarget,
+    *,
+    actor: AuthenticatedUser,
+    target_user_id: int,
+    audit_limit: int = 15,
+) -> dict[str, Any]:
+    """Return strictly non-sensitive governance history and activity counts for one user."""
+    require_admin(actor, db_path=db_path, resource=f"admin_user_detail:{target_user_id}")
+    uid = int(target_user_id)
+    safe_lim = max(1, min(int(audit_limit), 50))
+
+    conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
+    try:
+        user_row = conn.execute(
+            """
+            SELECT id, username, email, full_name, role, is_active, approval_status,
+                   approval_note, approved_at, mfa_enabled, failed_login_attempts,
+                   created_at, last_login_at
+            FROM users
+            WHERE id = ?;
+            """,
+            (uid,),
+        ).fetchone()
+        if user_row is None:
+            raise KeyError(f"User {uid} not found.")
+
+        approval_history = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, actor_username, previous_status, new_status, reason, created_at
+                FROM user_approval_history
+                WHERE target_user_id = ?
+                ORDER BY id DESC
+                LIMIT 25;
+                """,
+                (uid,),
+            ).fetchall()
+        ]
+        recent_events = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, action, resource_type, resource_id, status, created_at
+                FROM audit_logs
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (uid, safe_lim),
+            ).fetchall()
+        ]
+        counts = {
+            "resumes": int(
+                conn.execute("SELECT COUNT(*) FROM resumes WHERE user_id = ?;", (uid,)).fetchone()[0]
+            ),
+            "recommendations": int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM career_recommendations WHERE user_id = ?;", (uid,)
+                ).fetchone()[0]
+            ),
+            "roadmap_items": int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM learning_roadmap_items WHERE user_id = ?;", (uid,)
+                ).fetchone()[0]
+            ),
+            "saved_jobs": int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM saved_jobs WHERE user_id = ?;", (uid,)
+                ).fetchone()[0]
+            ),
+            "applications": int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM job_applications WHERE user_id = ?;", (uid,)
+                ).fetchone()[0]
+            ),
+            "practice_logs": int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM interview_practice_logs WHERE user_id = ?;", (uid,)
+                ).fetchone()[0]
+            ),
+            "coach_conversations": int(
+                conn.execute(
+                    "SELECT COUNT(DISTINCT conversation_id) FROM ai_coach_messages "
+                    "WHERE user_id = ?;",
+                    (uid,),
+                ).fetchone()[0]
+            ),
+        }
+        return {
+            "user": dict(user_row),
+            "approval_history": approval_history,
+            "recent_events": recent_events,
+            "counts": counts,
         }
     finally:
         conn.close()

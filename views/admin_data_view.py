@@ -31,7 +31,13 @@ from careerlens.security.auth import (
     enable_admin_mfa,
     generate_totp_secret,
 )
-from careerlens.ui.components import KpiCardSpec, render_hero, render_kpi_grid
+from careerlens.ui.components import (
+    KpiCardSpec,
+    build_skeleton_cards_html,
+    render_hero,
+    render_kpi_grid,
+    render_lazy_tabs,
+)
 from careerlens.ui.runtime import (
     active_dataset_version_tag,
     clear_taxonomy_caches,
@@ -77,9 +83,14 @@ def render_admin_taxonomy_page() -> None:
         badge_text="Module 7 · Taxonomy Governance",
     )
 
+    skel = st.empty()
+    skel.markdown(build_skeleton_cards_html(4), unsafe_allow_html=True)
     db_str = db_target_cache_key(settings)
     version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
     counts = load_taxonomy_counts_cached(db_str, version_key)
+    resources_count = len(list_learning_resources_admin(get_db_target(settings), actor=admin))
+    skel.empty()
+
     render_kpi_grid(
         [
             KpiCardSpec(
@@ -102,27 +113,27 @@ def render_admin_taxonomy_page() -> None:
             ),
             KpiCardSpec(
                 label="Verified Resources",
-                value=str(len(list_learning_resources_admin(get_db_target(settings), actor=admin))),
+                value=str(resources_count),
                 note="Linked into User Roadmaps",
                 tone="cyan",
             ),
         ]
     )
 
-    t_roles, t_skills, t_domains, t_res, t_io = st.tabs(
+    tax_tab = render_lazy_tabs(
         [
             "Roles & Descriptions",
             "Skills & Mappings",
             "IT Domains",
             "Learning Resources",
             "CSV Import/Export & Audit",
-        ]
+        ],
+        key="cl_adm_taxonomy_tab",
+        label="Taxonomy Management Section",
     )
 
-    all_occs = load_occupations_by_category_cached(db_str, None, version_key)
-    all_skills = load_active_skills_cached(db_str, version_key, limit=1500)
-
-    with t_roles:
+    if tax_tab == "Roles & Descriptions":
+        all_occs = load_occupations_by_category_cached(db_str, None, version_key)
         if all_occs:
             occ_df = pd.DataFrame(
                 [
@@ -210,7 +221,9 @@ def render_admin_taxonomy_page() -> None:
                         set_flash_message(f"Updated '{e_title}' and refreshed matcher index.")
                         st.rerun()
 
-    with t_skills:
+    elif tax_tab == "Skills & Mappings":
+        all_occs = load_occupations_by_category_cached(db_str, None, version_key)
+        all_skills = load_active_skills_cached(db_str, version_key, limit=1500)
         c_sk1, c_sk2 = st.columns(2, gap="large")
         with c_sk1:
             with st.form("cl_adm_add_skill_form", clear_on_submit=True):
@@ -297,7 +310,7 @@ def render_admin_taxonomy_page() -> None:
                         f"{len(det['optional_skills'])} optional."
                     )
 
-    with t_domains:
+    elif tax_tab == "IT Domains":
         st.subheader("18 Strict India IT Career Domains")
         st.dataframe(
             pd.DataFrame(
@@ -315,7 +328,7 @@ def render_admin_taxonomy_page() -> None:
             hide_index=True,
         )
 
-    with t_res:
+    elif tax_tab == "Learning Resources":
         resources = list_learning_resources_admin(get_db_target(settings), actor=admin)
         if resources:
             st.dataframe(pd.DataFrame(resources), use_container_width=True, hide_index=True)
@@ -354,7 +367,7 @@ def render_admin_taxonomy_page() -> None:
                 set_flash_message("Removed learning resource entry.")
                 st.rerun()
 
-    with t_io:
+    elif tax_tab == "CSV Import/Export & Audit":
         c_exp, c_dup = st.columns(2, gap="large")
         with c_exp:
             st.subheader("Export Reference CSV")
@@ -426,11 +439,13 @@ def render_admin_security_page() -> None:
         badge_text="Module 11 · Access Governance & Logs",
     )
 
-    t_cfg, t_mfa, t_audit, t_auth = st.tabs(
-        ["Security Policies", "Admin MFA (2FA)", "Security Audit Log", "Authentication Events"]
+    sec_tab = render_lazy_tabs(
+        ["Security Policies", "Admin MFA (2FA)", "Security Audit Log", "Authentication Events"],
+        key="cl_adm_security_tab",
+        label="Security Governance Section",
     )
 
-    with t_cfg:
+    if sec_tab == "Security Policies":
         cfg = get_system_settings_map(get_db_target(settings))
         with st.form("cl_adm_sys_cfg_form"):
             st.subheader("Portal & Registration Policies")
@@ -472,7 +487,7 @@ def render_admin_security_page() -> None:
                 set_flash_message("Updated portal security policies cleanly.")
                 st.rerun()
 
-    with t_mfa:
+    elif sec_tab == "Admin MFA (2FA)":
         st.subheader("Optional Administrator TOTP 2FA")
         if admin.mfa_enabled:
             st.success("Multi-Factor Authentication (TOTP) is currently ENABLED on your account.")
@@ -513,7 +528,11 @@ def render_admin_security_page() -> None:
                             set_flash_message("Admin TOTP MFA is now ENABLED.")
                             st.rerun()
 
-    with t_audit:
+    elif sec_tab == "Security Audit Log":
+        st.info(
+            "Read-only evidence integrity: security audit logs cannot be edited or deleted "
+            "through the Admin UI."
+        )
         c1, c2 = st.columns([2, 1])
         with c1:
             st_opt = st.selectbox(
@@ -534,7 +553,11 @@ def render_admin_security_page() -> None:
         else:
             st.dataframe(pd.DataFrame(events), use_container_width=True, hide_index=True)
 
-    with t_auth:
+    elif sec_tab == "Authentication Events":
+        st.info(
+            "Read-only evidence integrity: authentication telemetry is redacted and cannot be "
+            "edited or deleted through the Admin UI."
+        )
         c3, c4 = st.columns(2)
         with c3:
             p_opt = st.selectbox(
