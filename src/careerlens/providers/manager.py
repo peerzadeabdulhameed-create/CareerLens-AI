@@ -806,8 +806,43 @@ _CLOSED_JOB_PHRASES: tuple[str, ...] = (
 )
 
 
-def prune_expired_vacancies(db_path: DbTarget) -> int:
-    """Mark expired or past-valid_through vacancies inactive cleanly."""
+_PRUNE_TTL_SECONDS = 300.0
+_PRUNE_LOCK = threading.Lock()
+_PRUNE_LAST_SUCCESS: dict[str, float] = {}
+
+
+def _prune_db_key(db_path: DbTarget) -> str:
+    """Return a secret-free DB target key for process-local prune TTL tracking."""
+    if getattr(db_path, "has_postgres_config", False):
+        return f"postgres:{db_path.redacted_database_target()}"  # type: ignore[union-attr]
+    inner_path = getattr(db_path, "db_path", db_path)
+    resolved = inner_path.resolve() if hasattr(inner_path, "resolve") else inner_path
+    return f"sqlite:{resolved}"
+
+
+def invalidate_prune_ttl_cache(db_path: DbTarget | None = None) -> None:
+    """Clear prune TTL tracking so the next call executes pruning immediately."""
+    with _PRUNE_LOCK:
+        if db_path is None:
+            _PRUNE_LAST_SUCCESS.clear()
+        else:
+            _PRUNE_LAST_SUCCESS.pop(_prune_db_key(db_path), None)
+
+
+def prune_expired_vacancies(db_path: DbTarget, *, force: bool = False) -> int:
+    """Mark expired or past-valid_through vacancies inactive cleanly.
+
+    Uses a thread-safe per-database-target monotonic TTL guard (default 5 minutes) to avoid
+    running an RW write transaction on every page render or filter interaction. Explicit
+    refresh/sync actions pass ``force=True``. Failures never update the TTL timestamp.
+    """
+    cache_key = _prune_db_key(db_path)
+    if not force:
+        with _PRUNE_LOCK:
+            last_ok = _PRUNE_LAST_SUCCESS.get(cache_key)
+            if last_ok is not None and (time.monotonic() - last_ok) < _PRUNE_TTL_SECONDS:
+                return 0
+
     now_iso = utc_now_iso()
     today_date = now_iso[:10]
     with transaction(db_path, context=DbContext(system_scope=True)) as conn:
@@ -824,6 +859,8 @@ def prune_expired_vacancies(db_path: DbTarget) -> int:
             (now_iso, today_date),
         )
         removed = int(cur.rowcount)
+    with _PRUNE_LOCK:
+        _PRUNE_LAST_SUCCESS[cache_key] = time.monotonic()
     if removed > 0:
         invalidate_vacancy_analytics_cache()
     return removed

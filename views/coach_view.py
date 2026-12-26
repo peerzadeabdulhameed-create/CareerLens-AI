@@ -17,7 +17,6 @@ from careerlens.db.repositories import (
     append_ai_coach_message,
     clear_ai_coach_messages,
     delete_ai_coach_messages_after,
-    get_privacy_preferences,
     get_resume_extraction,
     get_user_career_profile,
     list_ai_coach_conversations,
@@ -27,6 +26,7 @@ from careerlens.db.repositories import (
     list_readiness_history,
     list_user_recommendations,
     list_user_resumes,
+    load_user_workspace_bundle,
     rename_ai_coach_conversation,
 )
 from careerlens.nlp.ai_coach import SUGGESTED_COACH_CARDS, stream_coach_reply
@@ -142,10 +142,22 @@ def _build_workspace_context(
     use_resume: bool = True,
     include_profile: bool = True,
     resumes: list[dict[str, Any]] | None = None,
+    profile_data: dict[str, Any] | None = None,
+    ext_data: dict[str, Any] | None = None,
+    has_loaded_ext: bool = False,
+    recs_data: list[dict[str, Any]] | None = None,
+    roadmap_data: list[dict[str, Any]] | None = None,
+    readiness_data: list[dict[str, Any]] | None = None,
+    interview_logs_data: list[dict[str, Any]] | None = None,
+    include_vacancies: bool = True,
 ) -> dict[str, Any]:
     """Assemble strictly non-PII career intelligence context from SQLite repositories."""
     profile = (
-        get_user_career_profile(db_path, actor=user, target_user_id=user.id)
+        (
+            profile_data
+            if profile_data is not None
+            else get_user_career_profile(db_path, actor=user, target_user_id=user.id)
+        )
         if include_profile
         else {}
     )
@@ -165,14 +177,34 @@ def _build_workspace_context(
             latest_rid = int(selected_resume_id)
         else:
             latest_rid = int(resolved_resumes[0]["id"])
-    ext = get_resume_extraction(db_path, actor=user, resume_id=latest_rid) if latest_rid else None
-    recs = (
-        list_user_recommendations(db_path, actor=user, resume_id=latest_rid) if latest_rid else []
+    ext = (
+        ext_data
+        if has_loaded_ext
+        else (get_resume_extraction(db_path, actor=user, resume_id=latest_rid) if latest_rid else None)
     )
-    roadmap = list_learning_roadmap_items(db_path, actor=user, target_user_id=user.id)
-    readiness = list_readiness_history(db_path, actor=user, target_user_id=user.id, limit=1)
-    interview_logs = list_interview_practice_logs(
-        db_path, actor=user, target_user_id=user.id, limit=10
+    recs = (
+        recs_data
+        if recs_data is not None
+        else (
+            list_user_recommendations(db_path, actor=user, resume_id=latest_rid)
+            if latest_rid
+            else []
+        )
+    )
+    roadmap = (
+        roadmap_data
+        if roadmap_data is not None
+        else list_learning_roadmap_items(db_path, actor=user, target_user_id=user.id)
+    )
+    readiness = (
+        readiness_data
+        if readiness_data is not None
+        else list_readiness_history(db_path, actor=user, target_user_id=user.id, limit=1)
+    )
+    interview_logs = (
+        interview_logs_data
+        if interview_logs_data is not None
+        else list_interview_practice_logs(db_path, actor=user, target_user_id=user.id, limit=10)
     )
 
     extracted_names: list[str] = (
@@ -228,12 +260,16 @@ def _build_workspace_context(
         "interview_recent_topics": [
             str(log.get("role_title") or "") for log in interview_logs[:4] if log.get("role_title")
         ],
-        "matching_active_vacancies": _gather_matching_vacancies_for_coach(
-            db_path,
-            extracted_names=extracted_names,
-            profile=profile,
-            ext=ext,
-            recs=recs,
+        "matching_active_vacancies": (
+            _gather_matching_vacancies_for_coach(
+                db_path,
+                extracted_names=extracted_names,
+                profile=profile,
+                ext=ext,
+                recs=recs,
+            )
+            if include_vacancies
+            else []
         ),
     }
 
@@ -407,7 +443,55 @@ def render_coach_page() -> None:
         unsafe_allow_html=True,
     )
 
-    prefs = get_privacy_preferences(get_db_target(settings), actor=user, target_user_id=user.id)
+    raw_pref = st.session_state.get("cl_coach_selected_resume_id") or st.session_state.get(
+        SESSION_SELECTED_RESUME_ID
+    )
+    preferred_rid = (
+        raw_pref
+        if (not isinstance(raw_pref, bool) and isinstance(raw_pref, int) and raw_pref > 0)
+        else None
+    )
+    if st.session_state.get("cl_coach_conv_owner") != user.id:
+        st.session_state["cl_coach_conv_owner"] = user.id
+        st.session_state.pop("cl_coach_conv_id", None)
+        st.session_state.pop("cl_coach_conv_picker", None)
+        st.session_state.pop("cl_coach_is_fresh_new_chat", None)
+        st.session_state.pop("cl_coach_last_unavailable", None)
+        for tkey in (
+            "cl_coach_copied_id",
+            "cl_coach_last_error",
+            "cl_coach_failed_prompt",
+            "cl_coach_failed_conv_id",
+            "cl_coach_last_error_code",
+            "cl_coach_last_error_hint",
+        ):
+            st.session_state.pop(tkey, None)
+
+    raw_conv_id = st.session_state.get("cl_coach_conv_id")
+    requested_conv_id = str(raw_conv_id) if raw_conv_id else None
+    workspace = load_user_workspace_bundle(
+        get_db_target(settings),
+        actor=user,
+        target_user_id=user.id,
+        include_privacy_prefs=True,
+        include_profile=True,
+        include_resumes=True,
+        include_resume_bundle=True,
+        preferred_resume_id=preferred_rid,
+        only_successful_resume=True,
+        include_resume_text=False,
+        include_resume_extraction=True,
+        include_resume_recommendations=True,
+        include_roadmap_items=True,
+        include_readiness_history=True,
+        readiness_history_limit=1,
+        include_interview_logs=True,
+        interview_logs_limit=10,
+        include_coach_conversations=True,
+        include_coach_messages=True,
+        coach_conversation_id=requested_conv_id,
+    )
+    prefs = workspace["privacy_prefs"]
     share_workspace_ai = bool(prefs.get("consent_external_ai", False))
     last_unavail = bool(st.session_state.get("cl_coach_last_unavailable", False))
     last_err_hint = str(st.session_state.get("cl_coach_last_error_hint") or "").strip()
@@ -420,9 +504,7 @@ def render_coach_page() -> None:
     coach_live_ready = settings.has_gemini_credentials and not last_unavail
 
     saved_resumes = [
-        r
-        for r in list_user_resumes(get_db_target(settings), actor=user, target_user_id=user.id)
-        if r["extraction_status"] == "success"
+        r for r in workspace["resumes"] if r["extraction_status"] == "success"
     ]
     if "cl_coach_use_resume" not in st.session_state:
         st.session_state["cl_coach_use_resume"] = bool(saved_resumes)
@@ -432,14 +514,7 @@ def render_coach_page() -> None:
     use_resume = bool(st.session_state.get("cl_coach_use_resume", bool(saved_resumes)))
     include_profile = bool(st.session_state.get("cl_coach_include_profile", True))
 
-    valid_resume_ids = {int(r["id"]) for r in saved_resumes}
-    selected_rid = st.session_state.get("cl_coach_selected_resume_id") or st.session_state.get(
-        SESSION_SELECTED_RESUME_ID
-    )
-    if selected_rid is None or int(selected_rid) not in valid_resume_ids:
-        selected_rid = int(saved_resumes[0]["id"]) if saved_resumes else None
-    else:
-        selected_rid = int(selected_rid)
+    selected_rid = workspace["selected_resume_id"]
     st.session_state["cl_coach_selected_resume_id"] = selected_rid
 
     active_resume_row = next(
@@ -451,6 +526,7 @@ def render_coach_page() -> None:
         else ""
     )
 
+    bundle = workspace["resume_bundle"]
     ctx = _build_workspace_context(
         get_db_target(settings),
         user,
@@ -458,6 +534,14 @@ def render_coach_page() -> None:
         use_resume=use_resume,
         include_profile=include_profile,
         resumes=saved_resumes,
+        profile_data=workspace["profile"],
+        ext_data=(bundle["extraction"] if (use_resume and bundle["exists"]) else None),
+        has_loaded_ext=True,
+        recs_data=(bundle["recommendations"] if (use_resume and bundle["exists"]) else []),
+        roadmap_data=workspace["roadmap_items"],
+        readiness_data=workspace["readiness_history"],
+        interview_logs_data=workspace["interview_logs"],
+        include_vacancies=False,
     )
     char_uri = load_asset_data_uri(
         str(settings.project_root / "assets" / "coach_robot_mascot.webp")
@@ -623,30 +707,25 @@ def render_coach_page() -> None:
                 st.session_state.pop("cl_coach_thinking", None)
                 _clear_transient_thread_state()
 
-        if st.session_state.get("cl_coach_conv_owner") != user.id:
-            st.session_state["cl_coach_conv_owner"] = user.id
-            st.session_state.pop("cl_coach_conv_id", None)
-            st.session_state.pop("cl_coach_conv_picker", None)
-            st.session_state.pop("cl_coach_is_fresh_new_chat", None)
-            st.session_state.pop("cl_coach_last_unavailable", None)
-            _clear_transient_thread_state()
-
-        conversations = list_ai_coach_conversations(
-            get_db_target(settings), actor=user, target_user_id=user.id
-        )
+        conversations = workspace["coach_conversations"]
         if "cl_coach_conv_id" not in st.session_state:
-            initial_conv_id = (
-                conversations[0]["conversation_id"] if conversations else "default"
+            initial_conv_id = str(
+                workspace["selected_coach_conversation_id"]
+                or (conversations[0]["conversation_id"] if conversations else "default")
             )
             st.session_state["cl_coach_conv_id"] = initial_conv_id
             st.session_state["cl_coach_conv_picker"] = initial_conv_id
         active_conv_id = str(st.session_state["cl_coach_conv_id"])
 
-        history = list_ai_coach_messages(
-            get_db_target(settings),
-            actor=user,
-            target_user_id=user.id,
-            conversation_id=active_conv_id,
+        history = (
+            workspace["coach_messages"]
+            if active_conv_id == str(workspace["selected_coach_conversation_id"] or "")
+            else list_ai_coach_messages(
+                get_db_target(settings),
+                actor=user,
+                target_user_id=user.id,
+                conversation_id=active_conv_id,
+            )
         )
 
         # 1) Fixed Compact Top Header & Multi-Conversation Bar
@@ -1293,6 +1372,21 @@ def render_coach_page() -> None:
                                     )
                             if portals:
                                 dispatch_ctx["mentioned_company_portals"] = portals
+                    elif share_workspace_ai:
+                        dispatch_ctx["matching_active_vacancies"] = (
+                            _gather_matching_vacancies_for_coach(
+                                get_db_target(settings),
+                                extracted_names=list(ctx.get("extracted_skills") or []),
+                                profile=workspace["profile"] if include_profile else {},
+                                ext=(bundle["extraction"] if (use_resume and bundle["exists"]) else None),
+                                recs=(
+                                    bundle["recommendations"]
+                                    if (use_resume and bundle["exists"])
+                                    else []
+                                ),
+                                allow_live_fetch=False,
+                            )
+                        )
                     chunk_iter, outcome = stream_coach_reply(
                         settings=settings,
                         question=active_prompt,

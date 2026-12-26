@@ -38,6 +38,7 @@ from careerlens.nlp.skill_extractor import (
 from careerlens.ui.components import (
     KpiCardSpec,
     build_illustrated_empty_state_html,
+    build_skeleton_cards_html,
     esc,
     load_asset_data_uri,
     render_hero,
@@ -606,6 +607,8 @@ def render_roadmap_page() -> None:
         badge_text="Phase 6 · Personalized Learning & Knowledge Graph",
     )
 
+    rm_slot = st.empty()
+    rm_slot.markdown(build_skeleton_cards_html(4), unsafe_allow_html=True)
     db_str = db_target_cache_key(settings)
     dataset = load_active_dataset_cached(db_str)
     version_key = active_dataset_version_tag(dataset)
@@ -631,6 +634,7 @@ def render_roadmap_page() -> None:
         include_resume_extraction=True,
         include_resume_recommendations=bool(all_occs),
     )
+    rm_slot.empty()
     profile = workspace["profile"]
     all_roadmap_items = workspace["roadmap_items"]
     resumes = [

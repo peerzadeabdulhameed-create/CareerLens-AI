@@ -44,6 +44,7 @@ from careerlens.nlp.interview_prep import (
 )
 from careerlens.ui.components import (
     KpiCardSpec,
+    build_skeleton_cards_html,
     esc,
     render_hero,
     render_kpi_grid,
@@ -1310,6 +1311,8 @@ def render_interview_page() -> None:
     if flash_msg:
         st.success(str(flash_msg))
 
+    int_slot = st.empty()
+    int_slot.markdown(build_skeleton_cards_html(4), unsafe_allow_html=True)
     workspace = load_user_workspace_bundle(
         get_db_target(settings),
         actor=user,
@@ -1326,6 +1329,7 @@ def render_interview_page() -> None:
         include_interview_logs=True,
         include_interview_summary=True,
     )
+    int_slot.empty()
     profile = workspace["profile"]
     prefs = workspace["privacy_prefs"]
     consent_external_ai = bool(prefs.get("consent_external_ai", False))

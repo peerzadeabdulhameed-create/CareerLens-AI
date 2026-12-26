@@ -41,7 +41,12 @@ from careerlens.providers.manager import (
     prune_expired_vacancies,
 )
 from careerlens.security.auth import AuthenticatedUser
-from careerlens.ui.components import render_hero, render_lazy_tabs, wifi_loading_overlay
+from careerlens.ui.components import (
+    build_skeleton_cards_html,
+    render_hero,
+    render_lazy_tabs,
+    wifi_loading_overlay,
+)
 from careerlens.ui.runtime import get_db_target, get_runtime_settings, require_page_access
 from views.jobs_view import (
     _build_candidate_match_context,
@@ -464,9 +469,6 @@ def render_internships_page() -> None:
     if user is None:
         return
 
-    # Housekeeping: ensure expired internships never appear as active opportunities
-    prune_expired_vacancies(get_db_target(settings))
-
     render_hero(
         title="Paid IT Internship Finder",
         subtitle=(
@@ -477,7 +479,14 @@ def render_internships_page() -> None:
         badge_text="Student-Safe · Paid Stipend First",
     )
 
+    intern_slot = st.empty()
+    intern_slot.markdown(build_skeleton_cards_html(3), unsafe_allow_html=True)
+
+    # Housekeeping: ensure expired internships never appear as active opportunities
+    prune_expired_vacancies(get_db_target(settings))
+
     cand_input, cand_meta = _build_candidate_match_context(get_db_target(settings), user)
+    intern_slot.empty()
     skills = list(cand_meta.get("skills") or [])
     if not skills:
         st.warning(
@@ -575,6 +584,8 @@ def render_internships_page() -> None:
     if is_searching or is_refreshing:
         with wifi_loading_overlay():
             try:
+                if is_refreshing:
+                    prune_expired_vacancies(get_db_target(settings), force=True)
                 outcome = _run_live_internship_search(
                     settings=settings,
                     domain=sel_domain,

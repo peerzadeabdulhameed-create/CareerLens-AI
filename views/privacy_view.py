@@ -11,18 +11,24 @@ from careerlens.db.repositories import (
     delete_user_account,
     export_user_data,
     get_privacy_preferences,
-    get_user_career_profile,
-    list_user_notifications,
+    load_user_workspace_bundle,
     mark_notification_read,
     update_privacy_preferences,
     upsert_user_career_profile,
 )
-from careerlens.ui.components import esc, render_hero, render_lazy_tabs
+from careerlens.ui.components import (
+    build_skeleton_cards_html,
+    esc,
+    render_hero,
+    render_lazy_tabs,
+)
 from careerlens.ui.runtime import (
+    clear_request_scoped_notifications,
     get_db_target,
     get_runtime_settings,
     require_page_access,
     set_flash_message,
+    set_request_scoped_notifications,
     sign_out_session,
 )
 from views.auth_view import render_account_page
@@ -216,7 +222,19 @@ def render_settings_privacy_page() -> None:
                 "Use Password & Security or Privacy tabs to update credentials or export data."
             )
         else:
-            profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
+            settings_slot = st.empty()
+            settings_slot.markdown(build_skeleton_cards_html(2), unsafe_allow_html=True)
+            workspace = load_user_workspace_bundle(
+                db_target,
+                actor=user,
+                target_user_id=user.id,
+                include_profile=True,
+                include_notifications=True,
+            )
+            profile = workspace["profile"]
+            set_request_scoped_notifications(db_target, user, workspace["notifications"])
+            notifs = workspace["notifications"][:6]
+            settings_slot.empty()
             cats = ["", *IT_CATEGORY_NAMES]
             cur_cat = str(profile.get("target_category_name") or "")
             cat_idx = cats.index(cur_cat) if cur_cat in cats else 0
@@ -273,9 +291,6 @@ def render_settings_privacy_page() -> None:
                 )
                 st.success("Profile preferences updated cleanly.")
 
-            notifs = list_user_notifications(
-                db_target, actor=user, target_user_id=user.id
-            )[:6]
             st.subheader("Workspace Notifications")
             if not notifs:
                 st.caption("No workspace notifications right now.")
@@ -293,6 +308,7 @@ def render_settings_privacy_page() -> None:
                         mark_notification_read(
                             db_target, actor=user, notification_id=int(n["id"])
                         )
+                        clear_request_scoped_notifications()
                         st.rerun()
 
     elif active_settings_tab == "Password & Security":

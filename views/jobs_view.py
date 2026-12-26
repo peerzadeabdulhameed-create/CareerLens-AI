@@ -21,9 +21,7 @@ from careerlens.constants import INDIAN_IT_HUBS, IT_CATEGORY_NAMES
 from careerlens.db.repositories import (
     get_resume_extraction,
     get_user_career_profile,
-    list_job_applications,
     list_learning_roadmap_items,
-    list_saved_jobs,
     list_user_resumes,
     load_user_workspace_bundle,
     remove_saved_job,
@@ -59,6 +57,7 @@ from careerlens.providers.manager import (
 from careerlens.security.auth import AuthenticatedUser
 from careerlens.ui.components import (
     KpiCardSpec,
+    build_skeleton_cards_html,
     build_vacancy_card_html,
     esc,
     format_internship_compensation_badge,
@@ -647,7 +646,7 @@ def _render_recommended_jobs_tab(
     )
 
     if refresh_live:
-        prune_expired_vacancies(db_path)
+        prune_expired_vacancies(db_path, force=True)
         prune_already_done = True
         manager = _get_job_search_manager(settings)
         loc_q = (
@@ -894,6 +893,7 @@ def _render_top_companies_tab(
                 remote_only=(comp_city == "Remote (India-Eligible)"),
             )
             with wifi_loading_overlay():
+                prune_expired_vacancies(db_path, force=True)
                 for pmode in ("company_feeds", "greenhouse", "lever"):
                     manager.search_jobs(db_path, q, provider_mode=pmode, bypass_cache=True)
             st.success("Refreshed live official company career feeds.")
@@ -1325,8 +1325,18 @@ def _render_application_tracker_fragment(
     if flash_app:
         st.success(str(flash_app))
 
-    apps = list_job_applications(db_path, actor=user, target_user_id=user.id)
-    saved = list_saved_jobs(db_path, actor=user, target_user_id=user.id)
+    tracker_slot = st.empty()
+    tracker_slot.markdown(build_skeleton_cards_html(3), unsafe_allow_html=True)
+    tracker_bundle = load_user_workspace_bundle(
+        db_path,
+        actor=user,
+        target_user_id=user.id,
+        include_applications=True,
+        include_saved_jobs=True,
+    )
+    apps = tracker_bundle["applications"]
+    saved = tracker_bundle["saved_jobs"]
+    tracker_slot.empty()
 
     st.subheader(f"Application Pipeline Tracker ({len(apps)})")
     status_opts = ["Saved", "Applied", "Interview scheduled", "Offer received", "Rejected"]
@@ -1462,8 +1472,11 @@ def render_jobs_page() -> None:
         badge_text="Opportunities · Live India IT Jobs",
     )
 
+    jobs_slot = st.empty()
+    jobs_slot.markdown(build_skeleton_cards_html(3), unsafe_allow_html=True)
     prune_expired_vacancies(get_db_target(settings))
     cand_input, cand_meta = _build_candidate_match_context(get_db_target(settings), user)
+    jobs_slot.empty()
     candidate_skills = cand_meta["skills"]
     profile = cand_meta["profile"]
     raw_role = cand_meta["top_roles"][0] if cand_meta["top_roles"] else ""

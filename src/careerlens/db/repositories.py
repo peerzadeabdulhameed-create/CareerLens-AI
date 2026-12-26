@@ -2245,6 +2245,15 @@ def save_user_job(
     return list_saved_jobs(db_path, actor=actor, target_user_id=target_user_id)[0]
 
 
+def _fetch_saved_jobs_on_conn(conn: Any, target_user_id: int) -> list[dict[str, Any]]:
+    """Return all saved verified jobs for a user on an existing connection (caller verifies authz)."""
+    rows = conn.execute(
+        "SELECT * FROM saved_jobs WHERE user_id = ? ORDER BY id DESC;",
+        (target_user_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def list_saved_jobs(
     db_path: Path,
     *,
@@ -2257,11 +2266,7 @@ def list_saved_jobs(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        rows = conn.execute(
-            "SELECT * FROM saved_jobs WHERE user_id = ? ORDER BY id DESC;",
-            (target_user_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_saved_jobs_on_conn(conn, target_user_id)
     finally:
         conn.close()
 
@@ -2527,6 +2532,19 @@ def sync_user_notifications(
     return list_user_notifications(db_path, actor=actor, target_user_id=target_user_id)
 
 
+def _fetch_user_notifications_on_conn(conn: Any, target_user_id: int) -> list[dict[str, Any]]:
+    """Return persisted notifications (unread first) on an existing connection (caller verifies authz)."""
+    rows = conn.execute(
+        """
+        SELECT * FROM user_notifications
+        WHERE user_id = ?
+        ORDER BY is_read ASC, id DESC;
+        """,
+        (target_user_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def list_user_notifications(
     db_path: Path,
     *,
@@ -2539,15 +2557,7 @@ def list_user_notifications(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        rows = conn.execute(
-            """
-            SELECT * FROM user_notifications
-            WHERE user_id = ?
-            ORDER BY is_read ASC, id DESC;
-            """,
-            (target_user_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_user_notifications_on_conn(conn, target_user_id)
     finally:
         conn.close()
 
@@ -2670,6 +2680,49 @@ def append_ai_coach_message(
     )
 
 
+def _fetch_ai_coach_messages_on_conn(
+    conn: Any,
+    target_user_id: int,
+    *,
+    limit: int = 100,
+    conversation_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return user's AI Career Coach messages on an existing connection (caller verifies authz)."""
+    if conversation_id is not None:
+        conv_clean = (" ".join(conversation_id.strip().split())[:64]) or "default"
+        rows = conn.execute(
+            """
+            SELECT * FROM ai_coach_messages
+            WHERE user_id = ? AND conversation_id = ?
+            ORDER BY id ASC
+            LIMIT ?;
+            """,
+            (target_user_id, conv_clean, max(1, min(int(limit), 200))),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT * FROM ai_coach_messages
+            WHERE user_id = ?
+            ORDER BY id ASC
+            LIMIT ?;
+            """,
+            (target_user_id, max(1, min(int(limit), 200))),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["used_context"] = json.loads(item.pop("used_context_json") or "{}")
+        raw_visual = item.pop("visual_payload_json", "{}") or "{}"
+        try:
+            parsed_visual = json.loads(raw_visual)
+            item["visual_payload"] = parsed_visual if isinstance(parsed_visual, dict) else {}
+        except Exception:
+            item["visual_payload"] = {}
+        out.append(item)
+    return out
+
+
 def list_ai_coach_messages(
     db_path: Path,
     *,
@@ -2684,41 +2737,41 @@ def list_ai_coach_messages(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        if conversation_id is not None:
-            conv_clean = (" ".join(conversation_id.strip().split())[:64]) or "default"
-            rows = conn.execute(
-                """
-                SELECT * FROM ai_coach_messages
-                WHERE user_id = ? AND conversation_id = ?
-                ORDER BY id ASC
-                LIMIT ?;
-                """,
-                (target_user_id, conv_clean, max(1, min(int(limit), 200))),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM ai_coach_messages
-                WHERE user_id = ?
-                ORDER BY id ASC
-                LIMIT ?;
-                """,
-                (target_user_id, max(1, min(int(limit), 200))),
-            ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
-            item["used_context"] = json.loads(item.pop("used_context_json") or "{}")
-            raw_visual = item.pop("visual_payload_json", "{}") or "{}"
-            try:
-                parsed_visual = json.loads(raw_visual)
-                item["visual_payload"] = parsed_visual if isinstance(parsed_visual, dict) else {}
-            except Exception:
-                item["visual_payload"] = {}
-            out.append(item)
-        return out
+        return _fetch_ai_coach_messages_on_conn(
+            conn, target_user_id, limit=limit, conversation_id=conversation_id
+        )
     finally:
         conn.close()
+
+
+def _fetch_ai_coach_conversations_on_conn(
+    conn: Any,
+    target_user_id: int,
+    *,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    """Return distinct AI Coach conversations on an existing connection (caller verifies authz)."""
+    last_updated_expr = (
+        "MAX(COALESCE(updated_at, created_at))"
+        if is_postgres_connection(conn)
+        else "MAX(COALESCE(NULLIF(updated_at, ''), created_at))"
+    )
+    rows = conn.execute(
+        f"""
+        SELECT conversation_id,
+               MAX(conversation_title) AS title,
+               COUNT(*) AS message_count,
+               MIN(created_at) AS created_at,
+               {last_updated_expr} AS last_updated_at
+        FROM ai_coach_messages
+        WHERE user_id = ?
+        GROUP BY conversation_id
+        ORDER BY last_updated_at DESC, MAX(id) DESC
+        LIMIT ?;
+        """,  # noqa: S608 - static dialect expression
+        (target_user_id, max(1, min(int(limit), 100))),
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def list_ai_coach_conversations(
@@ -2734,27 +2787,7 @@ def list_ai_coach_conversations(
     )
     conn = get_connection(db_path, read_only=True, context=_actor_ctx(actor))
     try:
-        last_updated_expr = (
-            "MAX(COALESCE(updated_at, created_at))"
-            if is_postgres_connection(conn)
-            else "MAX(COALESCE(NULLIF(updated_at, ''), created_at))"
-        )
-        rows = conn.execute(
-            f"""
-            SELECT conversation_id,
-                   MAX(conversation_title) AS title,
-                   COUNT(*) AS message_count,
-                   MIN(created_at) AS created_at,
-                   {last_updated_expr} AS last_updated_at
-            FROM ai_coach_messages
-            WHERE user_id = ?
-            GROUP BY conversation_id
-            ORDER BY last_updated_at DESC, MAX(id) DESC
-            LIMIT ?;
-            """,  # noqa: S608 - static dialect expression
-            (target_user_id, max(1, min(int(limit), 100))),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_ai_coach_conversations_on_conn(conn, target_user_id, limit=limit)
     finally:
         conn.close()
 
@@ -3490,11 +3523,18 @@ def load_user_workspace_bundle(
     include_assessments: bool = False,
     assessments_limit: int = 20,
     include_applications: bool = False,
+    include_saved_jobs: bool = False,
+    include_notifications: bool = False,
     include_readiness_history: bool = False,
     readiness_history_limit: int = 20,
     include_interview_logs: bool = False,
     interview_logs_limit: int = 50,
     include_interview_summary: bool = False,
+    include_coach_conversations: bool = False,
+    coach_conversations_limit: int = 40,
+    include_coach_messages: bool = False,
+    coach_conversation_id: str | None = None,
+    coach_messages_limit: int = 100,
 ) -> dict[str, Any]:
     """Load requested user workspace sections in one authorized read-only transaction.
 
@@ -3531,9 +3571,14 @@ def load_user_workspace_bundle(
         "roadmap_items": [],
         "assessments": [],
         "applications": [],
+        "saved_jobs": [],
+        "notifications": [],
         "readiness_history": [],
         "interview_logs": [],
         "interview_summary": None,
+        "coach_conversations": [],
+        "coach_messages": [],
+        "selected_coach_conversation_id": None,
     }
     denied_resume_owner_id: int | None = None
     eff_logs_limit = max(1, min(int(interview_logs_limit), 200))
@@ -3630,6 +3675,10 @@ def load_user_workspace_bundle(
                 )
             if include_applications:
                 result["applications"] = _fetch_job_applications_on_conn(conn, target_user_id)
+            if include_saved_jobs:
+                result["saved_jobs"] = _fetch_saved_jobs_on_conn(conn, target_user_id)
+            if include_notifications:
+                result["notifications"] = _fetch_user_notifications_on_conn(conn, target_user_id)
             if include_readiness_history:
                 result["readiness_history"] = _fetch_readiness_history_on_conn(
                     conn, target_user_id, limit=readiness_history_limit
@@ -3650,6 +3699,25 @@ def load_user_workspace_bundle(
             elif include_interview_summary:
                 result["interview_summary"] = _fetch_interview_performance_summary_on_conn(
                     conn, target_user_id
+                )
+
+            if include_coach_conversations:
+                result["coach_conversations"] = _fetch_ai_coach_conversations_on_conn(
+                    conn, target_user_id, limit=coach_conversations_limit
+                )
+            if include_coach_messages:
+                if coach_conversation_id is not None:
+                    eff_conv_id = str(coach_conversation_id)
+                elif result["coach_conversations"]:
+                    eff_conv_id = str(result["coach_conversations"][0]["conversation_id"])
+                else:
+                    eff_conv_id = "default"
+                result["selected_coach_conversation_id"] = eff_conv_id
+                result["coach_messages"] = _fetch_ai_coach_messages_on_conn(
+                    conn,
+                    target_user_id,
+                    limit=coach_messages_limit,
+                    conversation_id=eff_conv_id,
                 )
 
     if denied_resume_owner_id is not None:

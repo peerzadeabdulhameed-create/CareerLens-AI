@@ -397,6 +397,10 @@ _AUTH_REQUEST_SCOPE: contextvars.ContextVar[
     dict[tuple[str, int, str], AuthenticatedUser] | None
 ] = contextvars.ContextVar("careerlens_auth_request_scope", default=None)
 
+_NOTIFICATION_REQUEST_SCOPE: contextvars.ContextVar[
+    dict[tuple[str, int], list[dict[str, Any]]] | None
+] = contextvars.ContextVar("careerlens_notification_request_scope", default=None)
+
 
 def _auth_scope_db_key(db_path: DbTarget) -> str:
     """Return a secret-free key identifying the DB target for same-rerun user reuse."""
@@ -409,19 +413,57 @@ def _auth_scope_db_key(db_path: DbTarget) -> str:
 
 @contextmanager
 def begin_auth_request_scope() -> Iterator[None]:
-    """Scope validated AuthenticatedUser reuse strictly to a single Streamlit script run."""
-    token = _AUTH_REQUEST_SCOPE.set({})
+    """Scope validated AuthenticatedUser & notification reuse strictly to one Streamlit run."""
+    auth_token = _AUTH_REQUEST_SCOPE.set({})
+    notif_token = _NOTIFICATION_REQUEST_SCOPE.set({})
     try:
         yield
     finally:
-        _AUTH_REQUEST_SCOPE.reset(token)
+        _NOTIFICATION_REQUEST_SCOPE.reset(notif_token)
+        _AUTH_REQUEST_SCOPE.reset(auth_token)
 
 
 def clear_auth_request_scope() -> None:
-    """Immediately drop any request-scoped validated user (e.g., on sign-in or sign-out)."""
+    """Immediately drop any request-scoped validated user and notifications."""
     scope = _AUTH_REQUEST_SCOPE.get()
     if scope is not None:
         scope.clear()
+    notif_scope = _NOTIFICATION_REQUEST_SCOPE.get()
+    if notif_scope is not None:
+        notif_scope.clear()
+
+
+def set_request_scoped_notifications(
+    db_path: DbTarget,
+    user: AuthenticatedUser | None,
+    notifications: list[dict[str, Any]],
+) -> None:
+    """Store user's already-fetched notifications strictly for the current script run."""
+    notif_scope = _NOTIFICATION_REQUEST_SCOPE.get()
+    if notif_scope is None or user is None:
+        return
+    scope_key = (_auth_scope_db_key(db_path), int(user.id))
+    notif_scope[scope_key] = [dict(n) for n in notifications]
+
+
+def get_request_scoped_notifications(
+    db_path: DbTarget,
+    user: AuthenticatedUser | None,
+) -> list[dict[str, Any]] | None:
+    """Return user's same-rerun notifications if already fetched, else None."""
+    notif_scope = _NOTIFICATION_REQUEST_SCOPE.get()
+    if notif_scope is None or user is None:
+        return None
+    scope_key = (_auth_scope_db_key(db_path), int(user.id))
+    cached = notif_scope.get(scope_key)
+    return [dict(n) for n in cached] if cached is not None else None
+
+
+def clear_request_scoped_notifications() -> None:
+    """Drop same-rerun notifications (e.g., after marking a notification as read)."""
+    notif_scope = _NOTIFICATION_REQUEST_SCOPE.get()
+    if notif_scope is not None:
+        notif_scope.clear()
 
 
 def _get_session_timeout_minutes(db_path: DbTarget) -> int:
@@ -715,10 +757,14 @@ def populate_topbar_notifications(
     """Populate the topbar notifications popover for non-admin users after main heading renders."""
     if bell_slot is None or user is None or user.role == "admin":
         return
-    from careerlens.db.repositories import list_user_notifications
-
     db_target = get_db_target(settings)
-    notifs = list_user_notifications(db_target, actor=user, target_user_id=user.id)
+    cached_notifs = get_request_scoped_notifications(db_target, user)
+    if cached_notifs is not None:
+        notifs = cached_notifs
+    else:
+        from careerlens.db.repositories import list_user_notifications
+
+        notifs = list_user_notifications(db_target, actor=user, target_user_id=user.id)
     unread = [n for n in notifs if not n["is_read"]]
     with bell_slot.container():
         with st.popover(f"🔔 {len(unread)}" if unread else "🔔", use_container_width=True):
