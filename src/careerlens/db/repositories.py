@@ -2494,7 +2494,7 @@ def sync_user_notifications(
                 INSERT INTO user_notifications (
                     user_id, notif_key, title, message, severity,
                     target_url_path, is_read, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, FALSE, ?)
                 ON CONFLICT(user_id, notif_key) DO UPDATE SET
                     title = excluded.title,
                     message = excluded.message,
