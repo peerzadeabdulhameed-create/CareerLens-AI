@@ -898,8 +898,8 @@ def verify_vacancy_application_url(
     }
 
 
-def list_cached_vacancies(
-    db_path: DbTarget,
+def _fetch_cached_vacancies_on_conn(
+    conn: Any,
     *,
     keywords: str | None = None,
     city: str | None = None,
@@ -914,11 +914,12 @@ def list_cached_vacancies(
     min_stipend_inr: float | None = None,
     include_unreviewed: bool = False,
     limit: int = 100,
+    now_iso: str | None = None,
 ) -> list[NormalizedVacancy]:
-    """Query active stored vacancies with safety, stipend & multi-city filters."""
+    """Query active stored vacancies on an existing connection (public/system read-only)."""
     safe_limit = max(1, min(int(limit), 500))
-    now_iso = utc_now_iso()
-    today_date = now_iso[:10]
+    eff_now = now_iso or utc_now_iso()
+    today_date = eff_now[:10]
     clauses = [
         "is_active = TRUE",
         "expires_at > ?",
@@ -930,7 +931,7 @@ def list_cached_vacancies(
             "COALESCE(safety_status, 'no_fee_unverified_portal') NOT IN ('blocked_fee_required', 'pending_admin_review')"
         )
         clauses.append("COALESCE(fee_status, 'unknown') != 'fee_required'")
-    params: list[Any] = [now_iso, today_date]
+    params: list[Any] = [eff_now, today_date]
 
     if keywords and keywords.strip():
         like = f"%{keywords.strip().lower()}%"
@@ -992,17 +993,53 @@ def list_cached_vacancies(
     where_sql = " AND ".join(clauses)
     params.append(safe_limit)
 
+    rows = conn.execute(
+        f"""
+        SELECT * FROM job_vacancies
+        WHERE {where_sql}
+        ORDER BY fetched_at DESC, id DESC
+        LIMIT ?;
+        """,  # noqa: S608 - static SQL predicates with ? bindings
+        params,
+    ).fetchall()
+    return [_row_to_vacancy(r) for r in rows]
+
+
+def list_cached_vacancies(
+    db_path: DbTarget,
+    *,
+    keywords: str | None = None,
+    city: str | None = None,
+    cities: Sequence[str] | None = None,
+    work_mode: str | None = None,
+    employment_type: str | None = None,
+    experience_tier: str | None = None,
+    company_name: str | None = None,
+    remote_only: bool = False,
+    verified_salary_only: bool = False,
+    paid_stipend_only: bool = False,
+    min_stipend_inr: float | None = None,
+    include_unreviewed: bool = False,
+    limit: int = 100,
+) -> list[NormalizedVacancy]:
+    """Query active stored vacancies with safety, stipend & multi-city filters."""
     with transaction(db_path, read_only=True) as conn:
-        rows = conn.execute(
-            f"""
-            SELECT * FROM job_vacancies
-            WHERE {where_sql}
-            ORDER BY fetched_at DESC, id DESC
-            LIMIT ?;
-            """,  # noqa: S608 - static SQL predicates with ? bindings
-            params,
-        ).fetchall()
-        return [_row_to_vacancy(r) for r in rows]
+        return _fetch_cached_vacancies_on_conn(
+            conn,
+            keywords=keywords,
+            city=city,
+            cities=cities,
+            work_mode=work_mode,
+            employment_type=employment_type,
+            experience_tier=experience_tier,
+            company_name=company_name,
+            remote_only=remote_only,
+            verified_salary_only=verified_salary_only,
+            paid_stipend_only=paid_stipend_only,
+            min_stipend_inr=min_stipend_inr,
+            include_unreviewed=include_unreviewed,
+            limit=limit,
+        )
 
 
 def list_flagged_internships_for_admin(
@@ -1029,39 +1066,67 @@ def list_flagged_internships_for_admin(
         return [_row_to_vacancy(r) for r in rows]
 
 
+def _fetch_internship_source_metrics_on_conn(
+    conn: Any,
+    *,
+    now_iso: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate live retrieved, paid, unknown-stipend & last-fetch timestamps on an existing conn."""
+    eff_now = now_iso or utc_now_iso()
+    today_date = eff_now[:10]
+    rows = conn.execute(
+        """
+        SELECT
+            provider_name,
+            COUNT(*) AS total_count,
+            SUM(CASE WHEN employment_type = 'internship' THEN 1 ELSE 0 END) AS intern_count,
+            SUM(CASE WHEN employment_type = 'internship' AND COALESCE(compensation_status, '') IN ('confirmed_paid', 'paid_undisclosed') THEN 1 ELSE 0 END) AS paid_intern_count,
+            SUM(CASE WHEN employment_type = 'internship' AND COALESCE(compensation_status, 'not_disclosed') = 'not_disclosed' THEN 1 ELSE 0 END) AS unknown_stipend_count,
+            MAX(fetched_at) AS last_fetched_at
+        FROM job_vacancies
+        WHERE is_active = TRUE
+          AND expires_at > ?
+          AND COALESCE(availability_status, 'active') NOT IN ('expired', 'withdrawn')
+          AND (valid_through IS NULL OR valid_through = '' OR SUBSTR(valid_through, 1, 10) >= ?)
+        GROUP BY provider_name;
+        """,
+        (eff_now, today_date),
+    ).fetchall()
+    return {
+        str(r["provider_name"]): {
+            "total_count": int(r["total_count"] or 0),
+            "intern_count": int(r["intern_count"] or 0),
+            "paid_intern_count": int(r["paid_intern_count"] or 0),
+            "unknown_stipend_count": int(r["unknown_stipend_count"] or 0),
+            "last_fetched_at": r["last_fetched_at"],
+        }
+        for r in rows
+    }
+
+
 def get_internship_source_metrics(db_path: DbTarget) -> dict[str, dict[str, Any]]:
     """Aggregate live retrieved, paid, unknown-stipend, and last-fetch timestamps per source."""
-    now_iso = utc_now_iso()
-    today_date = now_iso[:10]
     with transaction(db_path, read_only=True) as conn:
-        rows = conn.execute(
-            """
-            SELECT
-                provider_name,
-                COUNT(*) AS total_count,
-                SUM(CASE WHEN employment_type = 'internship' THEN 1 ELSE 0 END) AS intern_count,
-                SUM(CASE WHEN employment_type = 'internship' AND COALESCE(compensation_status, '') IN ('confirmed_paid', 'paid_undisclosed') THEN 1 ELSE 0 END) AS paid_intern_count,
-                SUM(CASE WHEN employment_type = 'internship' AND COALESCE(compensation_status, 'not_disclosed') = 'not_disclosed' THEN 1 ELSE 0 END) AS unknown_stipend_count,
-                MAX(fetched_at) AS last_fetched_at
-            FROM job_vacancies
-            WHERE is_active = TRUE
-              AND expires_at > ?
-              AND COALESCE(availability_status, 'active') NOT IN ('expired', 'withdrawn')
-              AND (valid_through IS NULL OR valid_through = '' OR SUBSTR(valid_through, 1, 10) >= ?)
-            GROUP BY provider_name;
-            """,
-            (now_iso, today_date),
-        ).fetchall()
-        return {
-            str(r["provider_name"]): {
-                "total_count": int(r["total_count"] or 0),
-                "intern_count": int(r["intern_count"] or 0),
-                "paid_intern_count": int(r["paid_intern_count"] or 0),
-                "unknown_stipend_count": int(r["unknown_stipend_count"] or 0),
-                "last_fetched_at": r["last_fetched_at"],
-            }
-            for r in rows
-        }
+        return _fetch_internship_source_metrics_on_conn(conn)
+
+
+def load_internship_pool_and_metrics(
+    db_path: DbTarget,
+    *,
+    employment_type: str = "internship",
+    limit: int = 250,
+) -> tuple[list[NormalizedVacancy], dict[str, dict[str, Any]]]:
+    """Load cached internship pool and full-table source metrics in one read-only system tx."""
+    now_iso = utc_now_iso()
+    with transaction(db_path, read_only=True, context=DbContext(system_scope=True)) as conn:
+        pool = _fetch_cached_vacancies_on_conn(
+            conn,
+            employment_type=employment_type,
+            limit=limit,
+            now_iso=now_iso,
+        )
+        metrics = _fetch_internship_source_metrics_on_conn(conn, now_iso=now_iso)
+    return pool, metrics
 
 
 _VACANCY_SUMMARY_LOCK = threading.Lock()

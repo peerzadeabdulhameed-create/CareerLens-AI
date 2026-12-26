@@ -25,7 +25,7 @@ from careerlens.db.repositories import (
     list_learning_roadmap_items,
     list_saved_jobs,
     list_user_resumes,
-    load_resume_bundle,
+    load_user_workspace_bundle,
     remove_saved_job,
     save_user_job,
     update_job_application_status,
@@ -94,6 +94,7 @@ def _gather_candidate_skills(
     resumes: list[dict[str, Any]] | None = None,
     latest_ext: dict[str, Any] | None = None,
     has_loaded_ext: bool = False,
+    roadmap_items: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Collect normalized user skills from latest resume, profile, and completed roadmap."""
     collected: list[str] = []
@@ -130,7 +131,12 @@ def _gather_candidate_skills(
     for sk in resolved_profile.get("self_assessed_skills") or []:
         _add(sk)
 
-    for item in list_learning_roadmap_items(db_path, actor=user, target_user_id=user.id):
+    resolved_roadmap = (
+        roadmap_items
+        if roadmap_items is not None
+        else list_learning_roadmap_items(db_path, actor=user, target_user_id=user.id)
+    )
+    for item in resolved_roadmap:
         if item.get("status") == "completed":
             _add(item.get("skill_name"))
 
@@ -142,28 +148,26 @@ def _build_candidate_match_context(
     user: AuthenticatedUser,
 ) -> tuple[VacancyMatchInput, dict[str, Any]]:
     """Build verified non-PII candidate matching input (projects excluded from work years)."""
-    profile = get_user_career_profile(db_path, actor=user, target_user_id=user.id)
-    resumes = list_user_resumes(db_path, actor=user, target_user_id=user.id)
-
-    ext_data: dict[str, Any] | None = None
-    top_roles: list[str] = []
-    pref_cats: list[str] = []
-    for res in resumes:
-        if res["extraction_status"] == "success":
-            rid = int(res["id"])
-            bundle = load_resume_bundle(
-                db_path,
-                actor=user,
-                resume_id=rid,
-                include_text=False,
-                include_extraction=True,
-                include_recommendations=True,
-            )
-            ext_data = bundle["extraction"]
-            recs = bundle["recommendations"]
-            top_roles = [str(r["occupation_title"]) for r in recs[:3]]
-            pref_cats = [str(r["category_name"]) for r in recs[:3]]
-            break
+    workspace = load_user_workspace_bundle(
+        db_path,
+        actor=user,
+        target_user_id=user.id,
+        include_profile=True,
+        include_resumes=True,
+        include_resume_bundle=True,
+        only_successful_resume=True,
+        include_resume_text=False,
+        include_resume_extraction=True,
+        include_resume_recommendations=True,
+        include_roadmap_items=True,
+    )
+    profile = workspace["profile"]
+    resumes = workspace["resumes"]
+    bundle = workspace["resume_bundle"]
+    ext_data: dict[str, Any] | None = bundle["extraction"] if bundle["exists"] else None
+    recs = bundle["recommendations"] if bundle["exists"] else []
+    top_roles = [str(r["occupation_title"]) for r in recs[:3]]
+    pref_cats = [str(r["category_name"]) for r in recs[:3]]
 
     skills = _gather_candidate_skills(
         db_path,
@@ -172,6 +176,7 @@ def _build_candidate_match_context(
         resumes=resumes,
         latest_ext=ext_data,
         has_loaded_ext=True,
+        roadmap_items=workspace["roadmap_items"],
     )
 
     exp_obj = (ext_data or {}).get("extracted_experience") or {}

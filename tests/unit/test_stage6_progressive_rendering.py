@@ -111,7 +111,7 @@ sys.path.insert(0, r"{PROJECT_ROOT / 'src'}")
 
     _check_order(dv_mod, "from views.dashboard_view import render_dashboard_page\nrender_dashboard_page()", "Welcome back", "load_user_workspace_bundle")
     _check_order(av_mod, "from views.analytics_view import render_analytics_page\nrender_analytics_page()", "Career Analytics", "load_user_workspace_bundle")
-    _check_order(rv_mod, "from views.resume_view import render_resume_page\nrender_resume_page()", "Resume & Skills", "list_user_resumes")
+    _check_order(rv_mod, "from views.resume_view import render_resume_page\nrender_resume_page()", "Resume & Skills", "load_user_workspace_bundle")
     _check_order(cv_mod, "from views.coach_view import render_coach_page\nrender_coach_page()", "cl-coach-page-marker", "get_privacy_preferences")
 
 

@@ -37,8 +37,7 @@ from careerlens.providers.job_matcher import (
 from careerlens.providers.manager import (
     JobSearchManager,
     JobSearchOutcome,
-    get_internship_source_metrics,
-    list_cached_vacancies,
+    load_internship_pool_and_metrics,
     prune_expired_vacancies,
 )
 from careerlens.security.auth import AuthenticatedUser
@@ -492,8 +491,9 @@ def render_internships_page() -> None:
             f"Projects count toward skill fit; eligibility checks verify batch, degree & CGPA gates."
         )
 
-    # Load cached/database internships first; external provider calls only run on explicit user action.
-    raw_pool = list_cached_vacancies(
+    # Load cached/database internships + full-table source metrics in one read-only system tx;
+    # external provider calls only run on explicit user action.
+    raw_pool, src_metrics = load_internship_pool_and_metrics(
         get_db_target(settings),
         employment_type="internship",
         limit=250,
@@ -789,7 +789,6 @@ def render_internships_page() -> None:
         _render_saved_internships_section(db_path=get_db_target(settings), user=user)
 
     with st.expander("Source Research & Data Transparency Matrix", expanded=False):
-        src_metrics = get_internship_source_metrics(get_db_target(settings))
         if src_metrics:
             rows = [
                 {

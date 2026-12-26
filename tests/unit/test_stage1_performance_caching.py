@@ -337,37 +337,22 @@ def test_jobs_match_context_deduplicates_queries_and_isolates_users(
         self_assessed_skills=["Kubernetes", "Terraform"],
     )
 
-    counts = {"profile": 0, "resumes": 0, "extraction": 0}
-    orig_profile = jv_mod.get_user_career_profile
-    orig_resumes = jv_mod.list_user_resumes
-    orig_ext = jv_mod.get_resume_extraction
+    counts = {"bundle": 0}
+    orig_bundle = jv_mod.load_user_workspace_bundle
 
-    def _wrap_profile(*args: Any, **kwargs: Any) -> Any:
-        counts["profile"] += 1
-        return orig_profile(*args, **kwargs)
+    def _wrap_bundle(*args: Any, **kwargs: Any) -> Any:
+        counts["bundle"] += 1
+        return orig_bundle(*args, **kwargs)
 
-    def _wrap_resumes(*args: Any, **kwargs: Any) -> Any:
-        counts["resumes"] += 1
-        return orig_resumes(*args, **kwargs)
-
-    def _wrap_ext(*args: Any, **kwargs: Any) -> Any:
-        counts["extraction"] += 1
-        return orig_ext(*args, **kwargs)
-
-    monkeypatch.setattr(jv_mod, "get_user_career_profile", _wrap_profile)
-    monkeypatch.setattr(jv_mod, "list_user_resumes", _wrap_resumes)
-    monkeypatch.setattr(jv_mod, "get_resume_extraction", _wrap_ext)
+    monkeypatch.setattr(jv_mod, "load_user_workspace_bundle", _wrap_bundle)
 
     cand_a, meta_a = jv_mod._build_candidate_match_context(db_path, user_a)
-    assert counts["profile"] == 1
-    assert counts["resumes"] == 1
-    assert counts["extraction"] == 0  # no resumes yet
+    assert counts["bundle"] == 1
     assert set(meta_a["skills"]) == {"Python", "FastAPI"}
     assert cand_a.preferred_cities == ("Bengaluru",)
 
     cand_b, meta_b = jv_mod._build_candidate_match_context(db_path, user_b)
-    assert counts["profile"] == 2
-    assert counts["resumes"] == 2
+    assert counts["bundle"] == 2
     assert set(meta_b["skills"]) == {"Kubernetes", "Terraform"}
     assert cand_b.preferred_cities == ("Hyderabad",)
 

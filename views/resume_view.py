@@ -13,9 +13,7 @@ import streamlit as st
 from careerlens.db.repositories import (
     delete_user_resume,
     download_user_resume,
-    get_user_career_profile,
-    list_user_resumes,
-    load_resume_bundle,
+    load_user_workspace_bundle,
     update_resume_extracted_skills,
     upsert_user_career_profile,
 )
@@ -1011,7 +1009,27 @@ def render_resume_page() -> None:
     resume_loading_slot = st.empty()
     resume_loading_slot.markdown(build_skeleton_cards_html(3), unsafe_allow_html=True)
 
-    resumes = list_user_resumes(get_db_target(settings), actor=user, target_user_id=user.id)
+    raw_pref = st.session_state.get(SESSION_SELECTED_RESUME_ID)
+    preferred_rid = (
+        raw_pref
+        if (not isinstance(raw_pref, bool) and isinstance(raw_pref, int) and raw_pref > 0)
+        else None
+    )
+    workspace = load_user_workspace_bundle(
+        get_db_target(settings),
+        actor=user,
+        target_user_id=user.id,
+        include_profile=True,
+        include_resumes=True,
+        include_resume_bundle=True,
+        preferred_resume_id=preferred_rid,
+        only_successful_resume=False,
+        include_resume_text=True,
+        include_resume_extraction=True,
+        include_resume_recommendations=True,
+    )
+    resumes = workspace["resumes"]
+    career_profile = workspace["profile"]
     db_str = db_target_cache_key(settings)
     version_key = active_dataset_version_tag(load_active_dataset_cached(db_str))
     _vocab_memo: dict[str, tuple[SkillMatchRule, ...]] = {}
@@ -1021,26 +1039,18 @@ def render_resume_page() -> None:
             _vocab_memo["rules"] = get_skill_vocabulary_cached(db_str, version_key)
         return _vocab_memo["rules"]
 
-    selected_id = st.session_state.get(SESSION_SELECTED_RESUME_ID)
-    valid_ids = [int(r["id"]) for r in resumes]
-    if selected_id not in valid_ids:
-        selected_id = valid_ids[0] if valid_ids else None
-        if selected_id is not None:
-            st.session_state[SESSION_SELECTED_RESUME_ID] = selected_id
+    selected_id = workspace["selected_resume_id"]
+    if selected_id is not None:
+        st.session_state[SESSION_SELECTED_RESUME_ID] = selected_id
+    elif SESSION_SELECTED_RESUME_ID in st.session_state:
+        st.session_state.pop(SESSION_SELECTED_RESUME_ID, None)
 
     selected_meta = next((r for r in resumes if int(r["id"]) == selected_id), None)
     selected_ok = (
         selected_meta is not None and selected_meta.get("extraction_status") == "success"
     )
     if selected_id is not None:
-        resume_bundle = load_resume_bundle(
-            get_db_target(settings),
-            actor=user,
-            resume_id=selected_id,
-            include_text=selected_ok,
-            include_extraction=selected_ok,
-            include_recommendations=True,
-        )
+        resume_bundle = workspace["resume_bundle"]
         recs_preview = resume_bundle["recommendations"]
         ext_preview = resume_bundle["extraction"] if selected_ok else None
         text_preview = (resume_bundle["resume_text"] or "") if selected_ok else ""
@@ -1260,7 +1270,6 @@ def render_resume_page() -> None:
         return
 
     ext_model = _rebuild_extraction_model(ext, resume_text=resume_text)
-    career_profile = get_user_career_profile(get_db_target(settings), actor=user, target_user_id=user.id)
     top_rec = recs_preview[0] if recs_preview else None
     report = analyze_resume_improvements(
         resume_text=resume_text,
