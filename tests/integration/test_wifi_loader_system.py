@@ -303,3 +303,212 @@ def test_post_login_brand_reveal_sets_flag_and_uses_brand_gradient(
     app_src = (PROJECT_ROOT / "app.py").read_text(encoding="utf-8")
     assert "render_post_login_brand_reveal()" in app_src
 
+
+def test_navigation_spinner_removes_blur_and_supports_contextual_labels() -> None:
+    """Loading overlay removes blur/stale fade and shows contextual sidebar navigation labels."""
+    css_text = (PROJECT_ROOT / "assets" / "styles.css").read_text(encoding="utf-8")
+    assert "backdrop-filter: blur(" not in css_text
+    assert "-webkit-backdrop-filter: blur(" not in css_text
+    assert '[data-stale="true"]' in css_text
+    assert "opacity: 1 !important;" in css_text
+    assert ".cl-wifi-card" in css_text
+    assert ".cl-wifi-card-label" in css_text
+
+    # Contextual label is escaped safely and reflected in aria-label and card
+    html_lbl = build_wifi_loader_overlay_html(
+        overlay_id="cl-test-ov",
+        label="Loading Dashboard <script>x</script>...",
+    )
+    assert "cl-wifi-card has-label" in html_lbl
+    assert "cl-wifi-card-label" in html_lbl
+    assert "<script>" not in html_lbl
+    assert "&lt;script&gt;x&lt;/script&gt;" in html_lbl
+
+    # Runtime JS triggers contextual loader on sidebar nav clicks while skipping active page
+    runtime_src = (PROJECT_ROOT / "src" / "careerlens" / "ui" / "runtime.py").read_text(
+        encoding="utf-8"
+    )
+    assert "setWifiLoaderLabel" in runtime_src
+    assert "resolveNavLabel" in runtime_src
+    assert "resolveButtonLabel" in runtime_src
+    assert "isSameActiveNavLink" in runtime_src
+    assert 'showWifiLoader("Loading " + navLabel + "...", true)' in runtime_src
+    assert "stSidebarNavLink" in runtime_src
+    # Compiles cleanly without regex escape SyntaxWarning
+    compile(runtime_src, "src/careerlens/ui/runtime.py", "exec")
+
+
+def test_resolve_nav_label_excludes_material_icons_and_ignores_modified_clicks() -> None:
+    """Actual runtime JS excludes Material Icon ligature text and skips modifier/new-tab clicks."""
+    import shutil
+    import subprocess
+
+    runtime_src = (PROJECT_ROOT / "src" / "careerlens" / "ui" / "runtime.py").read_text(
+        encoding="utf-8"
+    )
+    assert '[data-testid="stIconMaterial"]' in runtime_src
+    assert 'ev.metaKey' in runtime_src
+    assert 'ev.ctrlKey' in runtime_src
+    assert 'ev.shiftKey' in runtime_src
+    assert 'ev.altKey' in runtime_src
+    assert 'ev.button !== 0' in runtime_src
+    assert '"_blank"' in runtime_src
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    idx = runtime_src.index("def mount_authenticated_motion_and_fab")
+    seg = runtime_src[idx:]
+    js_raw = seg[seg.index("<script>") + 8 : seg.index("</script>")]
+    js = (
+        js_raw.replace("{{", "{")
+        .replace("}}", "}")
+        .replace("{actions_json}", "[]")
+        .replace("{icons_js}", "{}")
+        .replace("{wifi_overlay_json}", "null")
+        .replace("{plus_svg}", "+")
+        .replace("\\\\s", "\\s")
+        .replace("\\\\/", "\\/")
+    )
+    harness = r"""
+const assert = require("assert");
+function makeNode(tag, attrs, children, text) {
+  return {
+    tag, attrs: attrs || {}, children: children || [], text: text || "",
+    parentNode: null, hidden: false, style: { setProperty(){} },
+    classList: { _s: new Set(), add(c){this._s.add(c);}, remove(c){this._s.delete(c);}, contains(c){return this._s.has(c);} },
+    getAttribute(k){ return this.attrs[k] !== undefined ? this.attrs[k] : null; },
+    setAttribute(k, v){ this.attrs[k] = String(v); },
+    removeAttribute(k){ delete this.attrs[k]; },
+    appendChild(ch){ ch.parentNode = this; this.children.push(ch); return ch; },
+    removeChild(ch){ this.children = this.children.filter(x => x !== ch); ch.parentNode = null; },
+    remove(){ if (this.parentNode) this.parentNode.removeChild(this); },
+    insertBefore(ch){ return this.appendChild(ch); },
+    closest(sel){ return sel.includes("stSidebarNavLink") && this.attrs["data-testid"] === "stSidebarNavLink" ? this : null; },
+    querySelector(sel){
+      if (sel === ".cl-wifi-card") return this._card || null;
+      if (sel === ".cl-wifi-card-label") return this._label || null;
+      return null;
+    },
+    querySelectorAll(sel){
+      const hits = [];
+      const walk = (n) => {
+        for (const ch of (n.children || [])) {
+          const dt = ch.attrs["data-testid"] || "";
+          const ah = ch.attrs["aria-hidden"] || "";
+          if (
+            (sel.includes("stIconMaterial") && dt === "stIconMaterial") ||
+            (sel.includes("stIconEmoji") && dt === "stIconEmoji") ||
+            (sel.includes('data-testid*="Icon"') && dt.includes("Icon")) ||
+            (sel.includes("svg") && ch.tag === "svg") ||
+            (sel.includes("aria-hidden") && ah === "true")
+          ) {
+            hits.push(ch);
+          } else {
+            walk(ch);
+          }
+        }
+      };
+      walk(this);
+      return hits;
+    },
+    cloneNode(){
+      const cp = makeNode(this.tag, { ...this.attrs }, [], this.text);
+      for (const ch of this.children) cp.appendChild(ch.cloneNode(true));
+      return cp;
+    },
+    get textContent(){
+      return this.text + this.children.map(c => c.textContent).join("");
+    },
+    set textContent(v){ this.text = String(v); this.children = []; },
+    addEventListener(){},
+  };
+}
+const listeners = {};
+const labelEl = makeNode("div", {}, [], "");
+const cardEl = makeNode("div", {}, [], "");
+cardEl._label = labelEl;
+const overlayEl = makeNode("div", { id: "cl-global-wifi-overlay" }, [], "");
+overlayEl.hidden = true;
+overlayEl._card = cardEl;
+overlayEl._label = labelEl;
+const docEl = makeNode("html");
+const pdoc = {
+  documentElement: docEl,
+  body: makeNode("body"),
+  getElementById(id){ return id === "cl-global-wifi-overlay" ? overlayEl : null; },
+  createElement(tag){ return makeNode(tag); },
+  querySelector(){ return null; },
+  querySelectorAll(){ return []; },
+  addEventListener(evt, fn, cap){ listeners[cap ? evt + "_cap" : evt] = fn; },
+  removeEventListener(){},
+};
+global.window = { parent: {
+  document: pdoc,
+  location: { href: "https://app.example.com/current", pathname: "/current" },
+  setTimeout: () => 1,
+  clearTimeout(){},
+  addEventListener(){},
+  removeEventListener(){},
+}};
+""" + js + r"""
+function makeNavLink(iconText, labelText, href, extraAttrs) {
+  const icon = makeNode("span", { "data-testid": "stIconMaterial", "aria-hidden": "true" }, [], iconText);
+  const svg = makeNode("svg", {}, [makeNode("path", {}, [], "")], "");
+  const lbl = makeNode("span", {}, [], labelText);
+  return makeNode("a", { "data-testid": "stSidebarNavLink", href, ...(extraAttrs || {}) }, [icon, svg, lbl], "");
+}
+const cases = [
+  ["space_dashboard", "Dashboard", "/dashboard", "Loading Dashboard..."],
+  ["work_outline", "Jobs", "/job-search", "Loading Jobs..."],
+  ["school", "Internships", "/internship-finder", "Loading Internships..."],
+  ["manage_accounts", "Settings & Privacy", "/settings", "Loading Settings & Privacy..."],
+];
+for (const [icon, lbl, href, expected] of cases) {
+  overlayEl.hidden = true;
+  docEl.removeAttribute("data-cl-loading");
+  listeners.click_cap({ target: makeNavLink(icon, lbl, href), button: 0 });
+  assert.strictEqual(overlayEl.hidden, false, "normal left-click must show overlay for " + lbl);
+  assert.strictEqual(labelEl.textContent, expected);
+}
+// Fallback when label is empty -> "Loading section..."
+overlayEl.hidden = true;
+docEl.removeAttribute("data-cl-loading");
+listeners.click_cap({ target: makeNavLink("space_dashboard", "   ", "/other"), button: 0 });
+assert.strictEqual(labelEl.textContent, "Loading section...");
+
+// Already-active page must NOT trigger overlay
+for (const active of [
+  makeNavLink("space_dashboard", "Dashboard", "/dashboard", { "aria-current": "page" }),
+  makeNavLink("space_dashboard", "Current", "/current"),
+]) {
+  overlayEl.hidden = true;
+  docEl.removeAttribute("data-cl-loading");
+  listeners.click_cap({ target: active, button: 0 });
+  assert.strictEqual(overlayEl.hidden, true, "active link must not trigger overlay");
+}
+
+// Modifier keys, middle-click, and target="_blank" must NOT trigger overlay
+for (const evExtra of [
+  { ctrlKey: true, button: 0 },
+  { metaKey: true, button: 0 },
+  { shiftKey: true, button: 0 },
+  { altKey: true, button: 0 },
+  { button: 1 },
+]) {
+  overlayEl.hidden = true;
+  docEl.removeAttribute("data-cl-loading");
+  listeners.click_cap({ target: makeNavLink("school", "Internships", "/internship-finder"), ...evExtra });
+  assert.strictEqual(overlayEl.hidden, true, "modified/middle click must not trigger overlay");
+}
+overlayEl.hidden = true;
+docEl.removeAttribute("data-cl-loading");
+listeners.click_cap({ target: makeNavLink("school", "Internships", "/internship-finder", { target: "_blank" }), button: 0 });
+assert.strictEqual(overlayEl.hidden, true, "target=_blank click must not trigger overlay");
+console.log("JS_BEHAVIOR_OK");
+"""
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Node test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    assert "JS_BEHAVIOR_OK" in res.stdout
+

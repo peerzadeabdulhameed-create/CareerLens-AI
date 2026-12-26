@@ -742,8 +742,9 @@ def build_wifi_loader_overlay_html(
     fade_once: bool = False,
     hidden: bool = False,
     loader_id: str | None = "wifi-loader",
+    label: str | None = None,
 ) -> str:
-    """Wrap the WiFi loader in a viewport-centered translucent full-screen overlay."""
+    """Wrap the animated loader in a crisp centered card overlay without page blur."""
     classes = ["cl-wifi-overlay"]
     if server_managed:
         classes.append("cl-wifi-server-overlay")
@@ -751,21 +752,28 @@ def build_wifi_loader_overlay_html(
         classes.append("cl-wifi-boot-once")
     id_attr = f' id="{esc(overlay_id)}"' if overlay_id else ""
     hidden_attr = " hidden" if hidden else ""
+    clean_label = " ".join(str(label or "").split()).strip()
+    aria_label = clean_label or "Searching"
     aria_hidden = ' aria-hidden="true"' if fade_once or hidden else ""
+    card_classes = "cl-wifi-card has-label" if clean_label else "cl-wifi-card"
+    label_html = f'<div class="cl-wifi-card-label">{esc(clean_label)}</div>' if clean_label else ""
     return (
         f'<div{id_attr} class="{" ".join(classes)}" role="status" '
-        f'aria-live="polite" aria-label="Searching"{aria_hidden}{hidden_attr}>'
+        f'aria-live="polite" aria-label="{esc(aria_label)}"{aria_hidden}{hidden_attr}>'
+        f'<div class="{card_classes}">'
         f"{build_wifi_loader_html(element_id=loader_id)}"
+        f"{label_html}"
+        "</div>"
         "</div>"
     )
 
 
 @contextmanager
-def wifi_loading_overlay() -> Iterator[None]:
-    """Render the centered WiFi overlay during async work and always clear on exit/error."""
+def wifi_loading_overlay(label: str | None = None) -> Iterator[None]:
+    """Render the centered animated loader during async work and always clear on exit/error."""
     holder = st.empty()
     holder.markdown(
-        build_wifi_loader_overlay_html(server_managed=True, loader_id=None),
+        build_wifi_loader_overlay_html(server_managed=True, loader_id=None, label=label),
         unsafe_allow_html=True,
     )
     try:

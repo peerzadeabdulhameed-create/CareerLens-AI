@@ -1020,6 +1020,80 @@ def mount_authenticated_motion_and_fab(user: AuthenticatedUser) -> None:
               }}
             }}
 
+            function setWifiLoaderLabel(overlay, message) {{
+              if (!overlay) return;
+              var card = overlay.querySelector(".cl-wifi-card");
+              var clean = String(message || "").replace(/\\s+/g, " ").trim();
+              if (!clean) {{
+                if (card) card.classList.remove("has-label");
+                var existingLbl = overlay.querySelector(".cl-wifi-card-label");
+                if (existingLbl) existingLbl.remove();
+                overlay.setAttribute("aria-label", "Loading");
+                return;
+              }}
+              if (!card) return;
+              card.classList.add("has-label");
+              var lbl = card.querySelector(".cl-wifi-card-label");
+              if (!lbl) {{
+                lbl = pdoc.createElement("div");
+                lbl.className = "cl-wifi-card-label";
+                card.appendChild(lbl);
+              }}
+              lbl.textContent = clean;
+              overlay.setAttribute("aria-label", clean);
+            }}
+
+            function resolveNavLabel(linkEl) {{
+              if (!linkEl) return "section";
+              var raw = "";
+              if (typeof linkEl.cloneNode === "function") {{
+                var clone = linkEl.cloneNode(true);
+                if (clone && typeof clone.querySelectorAll === "function") {{
+                  var icons = clone.querySelectorAll(
+                    '[data-testid="stIconMaterial"], [data-testid="stIconEmoji"], '
+                    + '[data-testid*="Icon"], .material-symbols-rounded, '
+                    + '.material-symbols-outlined, .material-icons, '
+                    + 'svg, [aria-hidden="true"]'
+                  );
+                  for (var k = 0; k < icons.length; k++) {{
+                    if (icons[k] && icons[k].parentNode) {{
+                      icons[k].parentNode.removeChild(icons[k]);
+                    }}
+                  }}
+                }}
+                raw = String((clone && clone.textContent) || "");
+              }} else {{
+                raw = String(linkEl.textContent || "");
+              }}
+              raw = raw.replace(/\\s+/g, " ").trim();
+              if (!raw) return "section";
+              return raw.length > 36 ? raw.slice(0, 36).trim() : raw;
+            }}
+
+            function resolveButtonLabel(btn) {{
+              var raw = String((btn && btn.textContent) || "").replace(/\\s+/g, " ").trim();
+              var low = raw.toLowerCase();
+              if (low.indexOf("internship") !== -1) return "Loading Internships...";
+              if (low.indexOf("search") !== -1 || low.indexOf("job") !== -1) return "Searching jobs...";
+              if (low.indexOf("refresh") !== -1 || low.indexOf("sync") !== -1) return "Refreshing live feeds...";
+              return "Loading...";
+            }}
+
+            function isSameActiveNavLink(linkEl) {{
+              if (!linkEl) return true;
+              if (linkEl.getAttribute("aria-current") === "page") return true;
+              try {{
+                var rawHref = linkEl.getAttribute("href");
+                if (!rawHref) return false;
+                var targetUrl = new URL(rawHref, window.parent.location.href);
+                var curPath = String(window.parent.location.pathname || "").replace(/\\/+$/, "");
+                var tgtPath = String(targetUrl.pathname || "").replace(/\\/+$/, "");
+                return Boolean(curPath && tgtPath && curPath === tgtPath);
+              }} catch (_e) {{
+                return false;
+              }}
+            }}
+
             function syncWifiState() {{
               var state = pdoc._clWifiState;
               if (!state || !state.active) return;
@@ -1032,7 +1106,7 @@ def mount_authenticated_motion_and_fab(user: AuthenticatedUser) -> None:
                 return;
               }}
               var elapsed = Date.now() - Number(state.startedAt || 0);
-              var waitMs = state.sawRunning ? 95 : Math.max(120, 620 - elapsed);
+              var waitMs = state.sawRunning ? 40 : Math.max(80, 420 - elapsed);
               if (!pdoc._clWifiTimer) {{
                 pdoc._clWifiTimer = window.parent.setTimeout(function () {{
                   pdoc._clWifiTimer = null;
@@ -1173,13 +1247,15 @@ def mount_authenticated_motion_and_fab(user: AuthenticatedUser) -> None:
               syncCoachTypingState();
             }}
 
-            function showWifiLoader() {{
-              if (isCoachContext(null)) {{
+            function showWifiLoader(label, forceForNav) {{
+              if (!forceForNav && isCoachContext(null)) {{
                 hideWifiLoader();
                 return;
               }}
               var overlay = ensureWifiOverlay();
               if (!overlay) return;
+              if (forceForNav) hideCoachTyping();
+              setWifiLoaderLabel(overlay, label || "Loading...");
               pdoc.documentElement.setAttribute("data-cl-loading", "true");
               overlay.hidden = false;
               pdoc._clWifiState = {{
@@ -1244,6 +1320,25 @@ def mount_authenticated_motion_and_fab(user: AuthenticatedUser) -> None:
               }}
               var t = ev.target;
               if (!t || typeof t.closest !== "function") return;
+              var navLink = t.closest(
+                'a[data-testid="stSidebarNavLink"], [data-testid="stSidebarNav"] a'
+              );
+              if (navLink) {{
+                if (
+                  ev.metaKey ||
+                  ev.ctrlKey ||
+                  ev.shiftKey ||
+                  ev.altKey ||
+                  (typeof ev.button === "number" && ev.button !== 0) ||
+                  String(navLink.getAttribute("target") || "").toLowerCase() === "_blank"
+                ) {{
+                  return;
+                }}
+                if (isSameActiveNavLink(navLink)) return;
+                var navLabel = resolveNavLabel(navLink);
+                showWifiLoader("Loading " + navLabel + "...", true);
+                return;
+              }}
               var btn = t.closest(
                 '[data-testid="stButton"] button, [data-testid="stFormSubmitButton"] button'
               );
@@ -1262,7 +1357,7 @@ def mount_authenticated_motion_and_fab(user: AuthenticatedUser) -> None:
                 return;
               }}
               if (isInstantUiTarget(btn)) return;
-              showWifiLoader();
+              showWifiLoader(resolveButtonLabel(btn), false);
             }};
             pdoc.addEventListener("click", pdoc._clWifiDocClick, true);
 
