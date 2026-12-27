@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import threading
+import time
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -105,6 +107,125 @@ def _pick_config_value(
     return None
 
 
+_WATCHED_CONFIG_KEYS: tuple[tuple[str, str | None, str | None], ...] = (
+    ("CAREERLENS_ENV", None, None),
+    ("CAREERLENS_LOG_LEVEL", None, None),
+    ("ADZUNA_APP_ID", "adzuna", "app_id"),
+    ("ADZUNA_APP_KEY", "adzuna", "app_key"),
+    ("JOOBLE_API_KEY", "jooble", "api_key"),
+    ("GEMINI_API_KEY", "gemini", "api_key"),
+    ("GEMINI_MODEL", "gemini", "model"),
+    ("CAREERLENS_GEMINI_MODEL", "gemini", "model"),
+    ("CODE_SANDBOX_URL", "sandbox", "url"),
+    ("PISTON_API_URL", "sandbox", "url"),
+    ("CAREERLENS_DB_PATH", "storage", "db_path"),
+    ("CAREERLENS_UPLOADS_DIR", None, None),
+    ("CAREERLENS_BACKUPS_DIR", None, None),
+    ("CAREERLENS_DB_BACKEND", "database", "backend"),
+    ("CAREERLENS_DB_URL", "database", "url"),
+    ("CAREERLENS_DB_OWNER_URL", "database", "owner_url"),
+    ("CAREERLENS_DB_SSLMODE", "database", "sslmode"),
+    ("CAREERLENS_DB_POOL_MIN_SIZE", "database", "pool_min_size"),
+    ("CAREERLENS_DB_POOL_MAX_SIZE", "database", "pool_max_size"),
+    ("CAREERLENS_DB_POOL_TIMEOUT_SECONDS", "database", "pool_timeout_seconds"),
+    ("CAREERLENS_STORAGE_BACKEND", "supabase", "storage_backend"),
+    ("SUPABASE_URL", "supabase", "url"),
+    ("SUPABASE_SERVICE_ROLE_KEY", "supabase", "service_role_key"),
+    ("SUPABASE_STORAGE_BUCKET", "supabase", "storage_bucket"),
+    ("CAREERLENS_OTP_PEPPER", "email", "otp_pepper"),
+    ("CAREERLENS_OTP_PEPPER", "security", "otp_pepper"),
+    ("EMAIL_PROVIDER", "email", "provider"),
+    ("EMAIL_FROM_ADDRESS", "email", "from_address"),
+    ("EMAIL_FROM_NAME", "email", "from_name"),
+    ("RESEND_API_KEY", "email", "resend_api_key"),
+    ("SMTP_HOST", "email", "smtp_host"),
+    ("SMTP_PORT", "email", "smtp_port"),
+    ("SMTP_USERNAME", "email", "smtp_username"),
+    ("SMTP_PASSWORD", "email", "smtp_password"),
+    ("SMTP_USE_TLS", "email", "smtp_use_tls"),
+    ("CAREERLENS_ADMIN_BOOTSTRAP_USERNAME", None, None),
+    ("CAREERLENS_ADMIN_BOOTSTRAP_EMAIL", None, None),
+)
+_WATCHED_ENV_NAMES: tuple[str, ...] = tuple(dict.fromkeys(k for k, _, _ in _WATCHED_CONFIG_KEYS))
+
+_SECRETS_FP_TTL_SECONDS = 30.0
+_SECRETS_FP_LOCK = threading.Lock()
+# Cache stores ONLY non-secret SHA-256 digests:
+#   key = (resolved_root_str, file_stat_sigs, watched_env_sha256)
+#   val = (monotonic_expiry, fingerprint_hex_16)
+def _file_stat_sig(path: Path) -> tuple[bool, int, int]:
+    """Return a lightweight (exists, mtime_ns, size) signature without reading file contents."""
+    try:
+        st_res = path.stat()
+        return (True, int(st_res.st_mtime_ns), int(st_res.st_size))
+    except OSError:
+        return (False, 0, 0)
+
+
+def _safe_home_secrets_path() -> Path | None:
+    """Resolve user-home Streamlit secrets.toml safely without crashing stripped containers."""
+    try:
+        return (Path.home() / ".streamlit" / "secrets.toml").resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _build_secrets_fp_cache_key(
+    root: Path,
+    proc_env: Mapping[str, str],
+) -> tuple[str, tuple[tuple[str, bool, int, int], ...], str]:
+    """Build a secret-free cache key covering root, cwd, home secrets files, and watched env."""
+    candidate_paths: list[Path] = [
+        root / ".env",
+        root / ".streamlit" / "secrets.toml",
+    ]
+    try:
+        cwd_toml = (Path.cwd() / ".streamlit" / "secrets.toml").resolve()
+        candidate_paths.append(cwd_toml)
+    except (OSError, RuntimeError):
+        pass
+    home_toml = _safe_home_secrets_path()
+    if home_toml is not None:
+        candidate_paths.append(home_toml)
+
+    seen_paths: set[str] = set()
+    stat_sigs: list[tuple[str, bool, int, int]] = []
+    for path in candidate_paths:
+        try:
+            key_path = str(path.resolve())
+        except (OSError, RuntimeError):
+            key_path = str(path)
+        if key_path in seen_paths:
+            continue
+        seen_paths.add(key_path)
+        exists, mtime_ns, size = _file_stat_sig(path)
+        stat_sigs.append((key_path, exists, mtime_ns, size))
+
+    return (str(root), tuple(stat_sigs), _watched_env_digest(proc_env))
+
+
+_SECRETS_FP_CACHE: dict[
+    tuple[str, tuple[tuple[str, bool, int, int], ...], str],
+    tuple[float, str],
+] = {}
+
+
+def _watched_env_digest(proc_env: Mapping[str, str]) -> str:
+    """Hash watched environment entries immediately so raw secret values are never retained."""
+    h = hashlib.sha256()
+    for env_key in _WATCHED_ENV_NAMES:
+        raw_val = proc_env.get(env_key)
+        norm_val = str(raw_val).strip() if raw_val is not None else ""
+        h.update(f"{env_key}={norm_val}\n".encode())
+    return h.hexdigest()
+
+
+def clear_secrets_fingerprint_cache() -> None:
+    """Invalidate cached runtime secrets fingerprints (used in tests and explicit reloads)."""
+    with _SECRETS_FP_LOCK:
+        _SECRETS_FP_CACHE.clear()
+
+
 def compute_runtime_secrets_fingerprint(
     project_root: Path | None = None,
     *,
@@ -112,51 +233,26 @@ def compute_runtime_secrets_fingerprint(
 ) -> str:
     """Return a non-secret SHA-256 digest reflecting current credential availability/changes."""
     root = (project_root or _default_project_root()).resolve()
+    use_cache = environ is None
+    cache_key: tuple[str, tuple[tuple[str, bool, int, int], ...], str] | None = None
+
+    if use_cache:
+        proc_env: Mapping[str, str] = os.environ
+        cache_key = _build_secrets_fp_cache_key(root, proc_env)
+        now_mono = time.monotonic()
+        with _SECRETS_FP_LOCK:
+            cached = _SECRETS_FP_CACHE.get(cache_key)
+            if cached is not None and cached[0] > now_mono:
+                return cached[1]
+    else:
+        proc_env = environ
+
     env_map = _read_dotenv_file(root / ".env")
     toml_map = _read_secrets_toml(root / ".streamlit" / "secrets.toml")
-    cloud_secrets = _read_st_secrets() if environ is None else {}
-    proc_env = os.environ if environ is None else environ
-    watched_keys = (
-        ("CAREERLENS_ENV", None, None),
-        ("CAREERLENS_LOG_LEVEL", None, None),
-        ("ADZUNA_APP_ID", "adzuna", "app_id"),
-        ("ADZUNA_APP_KEY", "adzuna", "app_key"),
-        ("JOOBLE_API_KEY", "jooble", "api_key"),
-        ("GEMINI_API_KEY", "gemini", "api_key"),
-        ("GEMINI_MODEL", "gemini", "model"),
-        ("CAREERLENS_GEMINI_MODEL", "gemini", "model"),
-        ("CODE_SANDBOX_URL", "sandbox", "url"),
-        ("PISTON_API_URL", "sandbox", "url"),
-        ("CAREERLENS_DB_PATH", "storage", "db_path"),
-        ("CAREERLENS_UPLOADS_DIR", None, None),
-        ("CAREERLENS_BACKUPS_DIR", None, None),
-        ("CAREERLENS_DB_BACKEND", "database", "backend"),
-        ("CAREERLENS_DB_URL", "database", "url"),
-        ("CAREERLENS_DB_OWNER_URL", "database", "owner_url"),
-        ("CAREERLENS_DB_SSLMODE", "database", "sslmode"),
-        ("CAREERLENS_DB_POOL_MIN_SIZE", "database", "pool_min_size"),
-        ("CAREERLENS_DB_POOL_MAX_SIZE", "database", "pool_max_size"),
-        ("CAREERLENS_DB_POOL_TIMEOUT_SECONDS", "database", "pool_timeout_seconds"),
-        ("CAREERLENS_STORAGE_BACKEND", "supabase", "storage_backend"),
-        ("SUPABASE_URL", "supabase", "url"),
-        ("SUPABASE_SERVICE_ROLE_KEY", "supabase", "service_role_key"),
-        ("SUPABASE_STORAGE_BUCKET", "supabase", "storage_bucket"),
-        ("CAREERLENS_OTP_PEPPER", "email", "otp_pepper"),
-        ("CAREERLENS_OTP_PEPPER", "security", "otp_pepper"),
-        ("EMAIL_PROVIDER", "email", "provider"),
-        ("EMAIL_FROM_ADDRESS", "email", "from_address"),
-        ("EMAIL_FROM_NAME", "email", "from_name"),
-        ("RESEND_API_KEY", "email", "resend_api_key"),
-        ("SMTP_HOST", "email", "smtp_host"),
-        ("SMTP_PORT", "email", "smtp_port"),
-        ("SMTP_USERNAME", "email", "smtp_username"),
-        ("SMTP_PASSWORD", "email", "smtp_password"),
-        ("SMTP_USE_TLS", "email", "smtp_use_tls"),
-        ("CAREERLENS_ADMIN_BOOTSTRAP_USERNAME", None, None),
-        ("CAREERLENS_ADMIN_BOOTSTRAP_EMAIL", None, None),
-    )
+    cloud_secrets = _read_st_secrets() if use_cache else {}
+
     h = hashlib.sha256()
-    for env_key, section, toml_key in watched_keys:
+    for env_key, section, toml_key in _WATCHED_CONFIG_KEYS:
         val = _pick_config_value(
             env_key,
             section,
@@ -169,7 +265,21 @@ def compute_runtime_secrets_fingerprint(
         scope = f"{section}.{toml_key}" if section and toml_key else "runtime"
         norm_val = str(val).strip() if val is not None else ""
         h.update(f"{scope}:{env_key}={norm_val}\n".encode())
-    return h.hexdigest()[:16]
+    digest = h.hexdigest()[:16]
+
+    if use_cache and cache_key is not None:
+        # Re-check key after reading files/secrets so concurrent changes are never cached stale.
+        post_key = _build_secrets_fp_cache_key(root, proc_env)
+        if post_key == cache_key:
+            with _SECRETS_FP_LOCK:
+                # Bound memory footprint if tests create many temporary roots.
+                if len(_SECRETS_FP_CACHE) >= 32:
+                    _SECRETS_FP_CACHE.clear()
+                _SECRETS_FP_CACHE[cache_key] = (
+                    time.monotonic() + _SECRETS_FP_TTL_SECONDS,
+                    digest,
+                )
+    return digest
 
 
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(

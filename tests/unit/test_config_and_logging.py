@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from careerlens.config import (
     AppSettings,
+    clear_secrets_fingerprint_cache,
     compute_runtime_secrets_fingerprint,
     load_settings,
 )
@@ -255,6 +256,7 @@ def test_st_secrets_gemini_loading_and_fingerprint(
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    clear_secrets_fingerprint_cache()
 
     with patch("careerlens.config._read_st_secrets", return_value={}):
         fp_empty = compute_runtime_secrets_fingerprint(tmp_path)
@@ -266,6 +268,11 @@ def test_st_secrets_gemini_loading_and_fingerprint(
             "GEMINI_MODEL": "gemini-2.5-flash",
         },
     ):
+        # Within the 30s TTL, in-memory st.secrets mutation hits the warm cache.
+        fp_warm_hit = compute_runtime_secrets_fingerprint(tmp_path)
+        assert fp_warm_hit == fp_empty
+        # Explicit cache clear forces recomputation and reflects the new secret.
+        clear_secrets_fingerprint_cache()
         fp_set = compute_runtime_secrets_fingerprint(tmp_path)
         settings = load_settings(project_root=tmp_path)
 
@@ -522,10 +529,12 @@ def test_runtime_fingerprint_tracks_security_and_email_otp_pepper(
     from unittest.mock import patch
 
     monkeypatch.delenv("CAREERLENS_OTP_PEPPER", raising=False)
+    clear_secrets_fingerprint_cache()
 
     with patch("careerlens.config._read_st_secrets", return_value={}):
         fp_none = compute_runtime_secrets_fingerprint(tmp_path)
 
+    clear_secrets_fingerprint_cache()
     with patch(
         "careerlens.config._read_st_secrets",
         return_value={"security": {"otp_pepper": "sec-pepper-value-16chars"}},
@@ -533,12 +542,14 @@ def test_runtime_fingerprint_tracks_security_and_email_otp_pepper(
         fp_sec_1 = compute_runtime_secrets_fingerprint(tmp_path)
         sec_settings = load_settings(project_root=tmp_path)
 
+    clear_secrets_fingerprint_cache()
     with patch(
         "careerlens.config._read_st_secrets",
         return_value={"security": {"otp_pepper": "sec-pepper-value-22chars"}},
     ):
         fp_sec_2 = compute_runtime_secrets_fingerprint(tmp_path)
 
+    clear_secrets_fingerprint_cache()
     with patch(
         "careerlens.config._read_st_secrets",
         return_value={"email": {"otp_pepper": "email-pepper-val-16chars"}},
@@ -550,6 +561,7 @@ def test_runtime_fingerprint_tracks_security_and_email_otp_pepper(
     assert sec_settings.require_otp_pepper_bytes() == b"sec-pepper-value-16chars"
     assert email_settings.require_otp_pepper_bytes() == b"email-pepper-val-16chars"
 
+    clear_secrets_fingerprint_cache()
     with patch(
         "careerlens.config._read_st_secrets",
         return_value={
@@ -559,6 +571,7 @@ def test_runtime_fingerprint_tracks_security_and_email_otp_pepper(
     ):
         fp_extra_1 = compute_runtime_secrets_fingerprint(tmp_path)
 
+    clear_secrets_fingerprint_cache()
     with patch(
         "careerlens.config._read_st_secrets",
         return_value={
