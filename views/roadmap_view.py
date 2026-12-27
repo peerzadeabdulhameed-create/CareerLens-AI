@@ -62,6 +62,7 @@ from careerlens.ui.runtime import (
     load_skill_metadata_cached,
     require_page_access,
     set_flash_message,
+    set_request_scoped_notifications,
 )
 
 
@@ -633,7 +634,10 @@ def render_roadmap_page() -> None:
         include_resume_text=True,
         include_resume_extraction=True,
         include_resume_recommendations=bool(all_occs),
+        include_notifications=(user.role != "admin"),
     )
+    if user.role != "admin":
+        set_request_scoped_notifications(db_target, user, workspace["notifications"])
     rm_slot.empty()
     profile = workspace["profile"]
     all_roadmap_items = workspace["roadmap_items"]

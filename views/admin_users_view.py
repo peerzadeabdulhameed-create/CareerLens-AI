@@ -61,9 +61,10 @@ def render_admin_approvals_page() -> None:
 
     skel = st.empty()
     skel.markdown(build_skeleton_cards_html(4), unsafe_allow_html=True)
-    pending = search_users_admin(db_target, actor=admin, status_filter="pending")
-    rejected = search_users_admin(db_target, actor=admin, status_filter="rejected")
-    suspended = search_users_admin(db_target, actor=admin, status_filter="suspended")
+    all_users_queue = search_users_admin(db_target, actor=admin)
+    pending = [u for u in all_users_queue if u["approval_status"] == "pending"]
+    rejected = [u for u in all_users_queue if u["approval_status"] == "rejected"]
+    suspended = [u for u in all_users_queue if u["approval_status"] == "suspended"]
     notifs = list_admin_notifications(db_target, actor=admin, unread_only=False, limit=25)
     unread_notifs = [n for n in notifs if not n["is_read"]]
     vac_review_res = list_vacancies_admin(
@@ -566,28 +567,41 @@ def render_admin_users_page() -> None:
     with st.expander(
         f"Selected User Activity & Approval History (@{target['username']})", expanded=False
     ):
-        gov = get_user_governance_detail_admin(
-            db_target, actor=admin, target_user_id=sel_uid, audit_limit=15
+        load_gov = st.checkbox(
+            f"Load activity & approval history for @{target['username']}",
+            value=False,
+            key=f"cl_adm_load_gov_{sel_uid}",
         )
-        cnts = gov["counts"]
-        st.caption(
-            f"Resumes: {cnts['resumes']} · Recommendations: {cnts['recommendations']} · "
-            f"Roadmap Items: {cnts['roadmap_items']} · Saved Jobs: {cnts['saved_jobs']} · "
-            f"Applications: {cnts['applications']} · Practice Logs: {cnts['practice_logs']} · "
-            f"Coach Threads: {cnts['coach_conversations']}"
-        )
-        st.caption("Non-sensitive governance summary only — hashes, OTPs & private content omitted.")
-        st.markdown("**Approval Decision History**")
-        if gov["approval_history"]:
-            st.dataframe(
-                pd.DataFrame(gov["approval_history"]), use_container_width=True, hide_index=True
+        if not load_gov:
+            st.caption(
+                "Deferred for faster page load — enable the checkbox above to query "
+                "non-sensitive governance history and activity counts."
             )
         else:
-            st.info("No approval decisions logged for this user yet.")
-        st.markdown("**Recent Non-Sensitive Audit Events**")
-        if gov["recent_events"]:
-            st.dataframe(
-                pd.DataFrame(gov["recent_events"]), use_container_width=True, hide_index=True
+            gov = get_user_governance_detail_admin(
+                db_target, actor=admin, target_user_id=sel_uid, audit_limit=15
             )
-        else:
-            st.info("No recent audit events recorded for this user.")
+            cnts = gov["counts"]
+            st.caption(
+                f"Resumes: {cnts['resumes']} · Recommendations: {cnts['recommendations']} · "
+                f"Roadmap Items: {cnts['roadmap_items']} · Saved Jobs: {cnts['saved_jobs']} · "
+                f"Applications: {cnts['applications']} · Practice Logs: {cnts['practice_logs']} · "
+                f"Coach Threads: {cnts['coach_conversations']}"
+            )
+            st.caption(
+                "Non-sensitive governance summary only — hashes, OTPs & private content omitted."
+            )
+            st.markdown("**Approval Decision History**")
+            if gov["approval_history"]:
+                st.dataframe(
+                    pd.DataFrame(gov["approval_history"]), use_container_width=True, hide_index=True
+                )
+            else:
+                st.info("No approval decisions logged for this user yet.")
+            st.markdown("**Recent Non-Sensitive Audit Events**")
+            if gov["recent_events"]:
+                st.dataframe(
+                    pd.DataFrame(gov["recent_events"]), use_container_width=True, hide_index=True
+                )
+            else:
+                st.info("No recent audit events recorded for this user.")

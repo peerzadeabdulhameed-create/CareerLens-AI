@@ -58,6 +58,7 @@ from careerlens.ui.runtime import (
     load_active_dataset_cached,
     load_occupations_by_category_cached,
     require_page_access,
+    set_request_scoped_notifications,
 )
 
 _TIMER_WIDGET_DIR = (
@@ -1328,7 +1329,10 @@ def render_interview_page() -> None:
         include_roadmap_items=True,
         include_interview_logs=True,
         include_interview_summary=True,
+        include_notifications=(user.role != "admin"),
     )
+    if user.role != "admin":
+        set_request_scoped_notifications(get_db_target(settings), user, workspace["notifications"])
     int_slot.empty()
     profile = workspace["profile"]
     prefs = workspace["privacy_prefs"]

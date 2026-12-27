@@ -30,6 +30,7 @@ from careerlens.ui.runtime import (
     load_occupation_detail_cached,
     load_occupations_by_category_cached,
     require_page_access,
+    set_request_scoped_notifications,
 )
 from views.recommendations_view import _rebuild_extraction_model
 
@@ -189,7 +190,10 @@ def render_analytics_page() -> None:
         include_roadmap_items=True,
         include_assessments=True,
         assessments_limit=25,
+        include_notifications=(user.role != "admin"),
     )
+    if user.role != "admin":
+        set_request_scoped_notifications(db_target, user, workspace["notifications"])
     resumes = [
         r for r in workspace["resumes"] if r["extraction_status"] == "success"
     ]

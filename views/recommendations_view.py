@@ -11,10 +11,8 @@ from careerlens.analytics.charts import (
     build_skill_category_radar_figure,
 )
 from careerlens.db.repositories import (
-    get_user_career_profile,
     list_learning_roadmap_items,
-    list_user_resumes,
-    load_resume_bundle,
+    load_user_workspace_bundle,
     save_learning_roadmap_items,
     upsert_user_career_profile,
 )
@@ -48,6 +46,7 @@ from careerlens.providers.manager import (
 from careerlens.ui.components import (
     KpiCardSpec,
     build_recommendation_card_html,
+    build_skeleton_cards_html,
     esc,
     render_hero,
     render_kpi_grid,
@@ -67,6 +66,7 @@ from careerlens.ui.runtime import (
     load_occupations_by_category_cached,
     require_page_access,
     resolve_cached_db_target,
+    set_request_scoped_notifications,
 )
 
 
@@ -380,14 +380,46 @@ def render_recommendations_page() -> None:
         badge_text="Modules 5 & 6 · Transparent Hybrid Scoring",
     )
 
+    rec_slot = st.empty()
+    rec_slot.markdown(build_skeleton_cards_html(4), unsafe_allow_html=True)
+
     db_str = db_target_cache_key(settings)
     dataset = load_active_dataset_cached(db_str)
     version_key = active_dataset_version_tag(dataset)
-    profile = get_user_career_profile(db_target, actor=user, target_user_id=user.id)
-    assessed_skills = list(profile.get("self_assessed_skills") or ())
 
-    resumes = list_user_resumes(db_target, actor=user, target_user_id=user.id)
+    raw_widget_sel = st.session_state.get("cl_rec_resume_select")
+    raw_sess_sel = st.session_state.get(SESSION_SELECTED_RESUME_ID)
+    raw_pref = raw_widget_sel if raw_widget_sel is not None else raw_sess_sel
+    preferred_rid = (
+        raw_pref
+        if (not isinstance(raw_pref, bool) and isinstance(raw_pref, int) and raw_pref > 0)
+        else None
+    )
+    want_notifs = user.role != "admin"
+    workspace = load_user_workspace_bundle(
+        db_target,
+        actor=user,
+        target_user_id=user.id,
+        include_profile=True,
+        include_resumes=True,
+        include_resume_bundle=True,
+        preferred_resume_id=preferred_rid,
+        only_successful_resume=True,
+        include_resume_text=True,
+        include_resume_extraction=True,
+        include_resume_recommendations=True,
+        include_roadmap_items=True,
+        include_notifications=want_notifs,
+    )
+    if want_notifs:
+        set_request_scoped_notifications(db_target, user, workspace["notifications"])
+    profile = workspace["profile"]
+    assessed_skills = list(profile.get("self_assessed_skills") or ())
+    resumes = workspace["resumes"]
+    roadmap_items = workspace["roadmap_items"]
     analyzed_resumes = [r for r in resumes if r["extraction_status"] == "success"]
+    rec_slot.empty()
+
     if not analyzed_resumes and not assessed_skills:
         st.info(
             "No successfully parsed resumes or self-assessed skills are available yet. Open "
@@ -400,11 +432,16 @@ def render_recommendations_page() -> None:
     if analyzed_resumes:
         ids = [int(r["id"]) for r in analyzed_resumes]
         labels = {
-            int(r["id"]): f"#{r['id']} · {r['original_filename']} ({r['uploaded_at']})"
+            int(r["id"]): f"#{r['id']} · {r['original_filename']} ({str(r.get('uploaded_at') or '')[:10]})"
             for r in analyzed_resumes
         }
-        pref_id = st.session_state.get(SESSION_SELECTED_RESUME_ID)
+        pref_id = workspace["selected_resume_id"]
         default_idx = ids.index(pref_id) if pref_id in ids else 0
+        if (
+            "cl_rec_resume_select" in st.session_state
+            and st.session_state["cl_rec_resume_select"] not in ids
+        ):
+            st.session_state.pop("cl_rec_resume_select", None)
         selected_resume_id = st.selectbox(
             "Active Analyzed Resume",
             options=ids,
@@ -424,15 +461,24 @@ def render_recommendations_page() -> None:
 
     need_stored_recs = not (blend_profile or selected_resume_id is None)
     if selected_resume_id is not None:
-        resume_bundle = load_resume_bundle(
-            db_target,
-            actor=user,
-            resume_id=int(selected_resume_id),
-            include_recommendations=need_stored_recs,
-        )
+        if selected_resume_id == workspace["selected_resume_id"]:
+            resume_bundle = workspace["resume_bundle"]
+        else:
+            resume_bundle = load_user_workspace_bundle(
+                db_target,
+                actor=user,
+                target_user_id=user.id,
+                include_resume_bundle=True,
+                resume_id=int(selected_resume_id),
+                include_resume_text=True,
+                include_resume_extraction=True,
+                include_resume_recommendations=need_stored_recs,
+            )["resume_bundle"]
         extraction_dict = resume_bundle["extraction"]
         resume_text = resume_bundle["resume_text"] or ""
-        stored_recommendations: list[dict[str, Any]] = resume_bundle["recommendations"]
+        stored_recommendations: list[dict[str, Any]] = (
+            resume_bundle["recommendations"] if need_stored_recs else []
+        )
     else:
         extraction_dict = None
         resume_text = ""
@@ -500,9 +546,6 @@ def render_recommendations_page() -> None:
         f"{SCORE_DISCLAIMER}"
     )
 
-    roadmap_items = list_learning_roadmap_items(
-        db_target, actor=user, target_user_id=user.id
-    )
     if roadmap_items:
         done_n = sum(1 for item in roadmap_items if item["status"] == "completed")
         st.caption(

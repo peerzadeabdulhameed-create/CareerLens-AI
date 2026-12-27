@@ -42,6 +42,7 @@ from careerlens.ui.runtime import (
     load_occupation_detail_cached,
     load_taxonomy_counts_cached,
     require_page_access,
+    set_request_scoped_notifications,
 )
 from views.recommendations_view import _rebuild_extraction_model
 
@@ -245,7 +246,10 @@ def render_dashboard_page() -> None:
         include_applications=True,
         include_readiness_history=True,
         readiness_history_limit=6,
+        include_notifications=(user.role != "admin"),
     )
+    if user.role != "admin":
+        set_request_scoped_notifications(db_target, user, workspace["notifications"])
     resumes = workspace["resumes"]
     career_profile = workspace["profile"]
     roadmap_items = workspace["roadmap_items"]

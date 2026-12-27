@@ -53,6 +53,7 @@ from careerlens.ui.runtime import (
     get_runtime_settings,
     get_skill_vocabulary_cached,
     require_page_access,
+    set_request_scoped_notifications,
 )
 
 _COACH_STAGE_DIR = (
@@ -490,7 +491,10 @@ def render_coach_page() -> None:
         include_coach_conversations=True,
         include_coach_messages=True,
         coach_conversation_id=requested_conv_id,
+        include_notifications=(user.role != "admin"),
     )
+    if user.role != "admin":
+        set_request_scoped_notifications(get_db_target(settings), user, workspace["notifications"])
     prefs = workspace["privacy_prefs"]
     share_workspace_ai = bool(prefs.get("consent_external_ai", False))
     last_unavail = bool(st.session_state.get("cl_coach_last_unavailable", False))

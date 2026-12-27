@@ -211,7 +211,9 @@ def render_admin_dashboard_page() -> None:
     c_app, c_sys = st.columns([1.45, 1.0], gap="medium")
     with c_app:
         st.markdown("**Recent Approvals**")
-        app_hist = list_user_approval_history(get_db_target(settings), actor=admin, limit=5)
+        app_hist = stats.get("recent_approval_history")
+        if app_hist is None:
+            app_hist = list_user_approval_history(get_db_target(settings), actor=admin, limit=5)
         if not app_hist:
             st.info("No approval decisions logged yet.")
         else:

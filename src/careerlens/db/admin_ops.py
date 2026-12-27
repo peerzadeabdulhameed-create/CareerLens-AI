@@ -207,22 +207,24 @@ def get_extended_admin_dashboard(
 
     conn = get_connection(db_path, read_only=True, context=_admin_ctx(actor))
     try:
-        total_users = conn.execute("SELECT COUNT(*) FROM users;").fetchone()[0]
-        approved_users = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE approval_status = 'approved';"
-        ).fetchone()[0]
-        pending_users = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE approval_status = 'pending';"
-        ).fetchone()[0]
-        rejected_users = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE approval_status = 'rejected';"
-        ).fetchone()[0]
-        suspended_users = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE approval_status = 'suspended';"
-        ).fetchone()[0]
-        admin_users = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE role = 'admin';"
-        ).fetchone()[0]
+        user_counts_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_users,
+                SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END) AS approved_users,
+                SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END) AS pending_users,
+                SUM(CASE WHEN approval_status = 'rejected' THEN 1 ELSE 0 END) AS rejected_users,
+                SUM(CASE WHEN approval_status = 'suspended' THEN 1 ELSE 0 END) AS suspended_users,
+                SUM(CASE WHEN role = 'admin' THEN 1 ELSE 0 END) AS admin_users
+            FROM users;
+            """
+        ).fetchone()
+        total_users = int(user_counts_row["total_users"] or 0)
+        approved_users = int(user_counts_row["approved_users"] or 0)
+        pending_users = int(user_counts_row["pending_users"] or 0)
+        rejected_users = int(user_counts_row["rejected_users"] or 0)
+        suspended_users = int(user_counts_row["suspended_users"] or 0)
+        admin_users = int(user_counts_row["admin_users"] or 0)
 
         # Documented activity definition: approved user with login or activity in window
         active_users = conn.execute(
@@ -245,75 +247,65 @@ def get_extended_admin_dashboard(
             (cutoff_iso, cutoff_iso, cutoff_iso),
         ).fetchone()[0]
 
-        resumes_count = conn.execute("SELECT COUNT(*) FROM resumes;").fetchone()[0]
-        recs_count = conn.execute("SELECT COUNT(*) FROM career_recommendations;").fetchone()[0]
-        active_occs = conn.execute(
+        misc_counts_row = conn.execute(
             """
-            SELECT COUNT(*) FROM occupations o
-            INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
-            WHERE dv.validation_status = 'active' AND o.is_active = TRUE;
+            SELECT
+                (SELECT COUNT(*) FROM resumes) AS resumes_count,
+                (SELECT COUNT(*) FROM career_recommendations) AS recs_count,
+                (SELECT COUNT(*) FROM occupations o
+                 INNER JOIN dataset_versions dv ON dv.id = o.dataset_version_id
+                 WHERE dv.validation_status = 'active' AND o.is_active = TRUE) AS active_occs,
+                (SELECT COUNT(*) FROM skills s
+                 INNER JOIN dataset_versions dv ON dv.id = s.dataset_version_id
+                 WHERE dv.validation_status = 'active') AS active_skills,
+                (SELECT COUNT(*) FROM it_categories) AS active_categories,
+                (SELECT COUNT(*) FROM api_usage_log) AS api_calls,
+                (SELECT COUNT(*) FROM api_usage_log WHERE success = FALSE) AS api_errors,
+                (SELECT COUNT(*) FROM admin_notifications WHERE is_read = FALSE) AS unread_notifs,
+                (SELECT COUNT(*) FROM audit_logs WHERE status = 'denied') AS denied_events;
             """
-        ).fetchone()[0]
-        active_skills = conn.execute(
+        ).fetchone()
+        resumes_count = int(misc_counts_row["resumes_count"] or 0)
+        recs_count = int(misc_counts_row["recs_count"] or 0)
+        active_occs = int(misc_counts_row["active_occs"] or 0)
+        active_skills = int(misc_counts_row["active_skills"] or 0)
+        active_categories = int(misc_counts_row["active_categories"] or 0)
+        api_calls = int(misc_counts_row["api_calls"] or 0)
+        api_errors = int(misc_counts_row["api_errors"] or 0)
+        unread_admin_notifs = int(misc_counts_row["unread_notifs"] or 0)
+        denied_events = int(misc_counts_row["denied_events"] or 0)
+
+        vac_agg_row = conn.execute(
             """
-            SELECT COUNT(*) FROM skills s
-            INNER JOIN dataset_versions dv ON dv.id = s.dataset_version_id
-            WHERE dv.validation_status = 'active';
+            SELECT
+                SUM(CASE WHEN is_active = TRUE THEN 1 ELSE 0 END) AS active_vacancies,
+                SUM(CASE WHEN is_active = TRUE
+                          AND (LOWER(COALESCE(employment_type, '')) = 'internship'
+                               OR LOWER(COALESCE(experience_tier, '')) = 'internship')
+                         THEN 1 ELSE 0 END) AS active_internships,
+                SUM(CASE WHEN COALESCE(safety_status, '') IN ('pending_admin_review', 'blocked_fee_required')
+                         THEN 1 ELSE 0 END) AS pending_vacancy_reviews,
+                SUM(CASE WHEN COALESCE(safety_status, '') = 'pending_admin_review'
+                         THEN 1 ELSE 0 END) AS pending_review_only,
+                SUM(CASE WHEN COALESCE(safety_status, '') = 'blocked_fee_required'
+                         THEN 1 ELSE 0 END) AS blocked_fee_count,
+                COUNT(DISTINCT CASE
+                    WHEN is_active = TRUE AND TRIM(COALESCE(company_name, '')) != ''
+                    THEN LOWER(TRIM(company_name))
+                    ELSE NULL
+                END) AS distinct_companies,
+                MAX(fetched_at) AS last_job_sync
+            FROM job_vacancies;
             """
-        ).fetchone()[0]
-        active_categories = conn.execute("SELECT COUNT(*) FROM it_categories;").fetchone()[0]
-        active_vacancies = conn.execute(
-            "SELECT COUNT(*) FROM job_vacancies WHERE is_active = TRUE;"
-        ).fetchone()[0]
-        active_internships = conn.execute(
-            """
-            SELECT COUNT(*) FROM job_vacancies
-            WHERE is_active = TRUE
-              AND (
-                  LOWER(COALESCE(employment_type, '')) = 'internship'
-                  OR LOWER(COALESCE(experience_tier, '')) = 'internship'
-              );
-            """
-        ).fetchone()[0]
-        active_jobs_only = max(0, int(active_vacancies) - int(active_internships))
-        pending_vacancy_reviews = conn.execute(
-            """
-            SELECT COUNT(*) FROM job_vacancies
-            WHERE COALESCE(safety_status, '') IN ('pending_admin_review', 'blocked_fee_required');
-            """
-        ).fetchone()[0]
-        pending_review_only = conn.execute(
-            """
-            SELECT COUNT(*) FROM job_vacancies
-            WHERE COALESCE(safety_status, '') = 'pending_admin_review';
-            """
-        ).fetchone()[0]
-        blocked_fee_count = conn.execute(
-            """
-            SELECT COUNT(*) FROM job_vacancies
-            WHERE COALESCE(safety_status, '') = 'blocked_fee_required';
-            """
-        ).fetchone()[0]
-        distinct_companies = conn.execute(
-            """
-            SELECT COUNT(DISTINCT LOWER(TRIM(company_name)))
-            FROM job_vacancies
-            WHERE is_active = TRUE AND TRIM(COALESCE(company_name, '')) != '';
-            """
-        ).fetchone()[0]
-        last_job_sync = conn.execute(
-            "SELECT MAX(fetched_at) FROM job_vacancies;"
-        ).fetchone()[0]
-        api_calls = conn.execute("SELECT COUNT(*) FROM api_usage_log;").fetchone()[0]
-        api_errors = conn.execute(
-            "SELECT COUNT(*) FROM api_usage_log WHERE success = FALSE;"
-        ).fetchone()[0]
-        unread_admin_notifs = conn.execute(
-            "SELECT COUNT(*) FROM admin_notifications WHERE is_read = FALSE;"
-        ).fetchone()[0]
-        denied_events = conn.execute(
-            "SELECT COUNT(*) FROM audit_logs WHERE status = 'denied';"
-        ).fetchone()[0]
+        ).fetchone()
+        active_vacancies = int(vac_agg_row["active_vacancies"] or 0)
+        active_internships = int(vac_agg_row["active_internships"] or 0)
+        active_jobs_only = max(0, active_vacancies - active_internships)
+        pending_vacancy_reviews = int(vac_agg_row["pending_vacancy_reviews"] or 0)
+        pending_review_only = int(vac_agg_row["pending_review_only"] or 0)
+        blocked_fee_count = int(vac_agg_row["blocked_fee_count"] or 0)
+        distinct_companies = int(vac_agg_row["distinct_companies"] or 0)
+        last_job_sync = vac_agg_row["last_job_sync"]
         pg_conn = is_postgres_connection(conn)
         if pg_conn:
             integrity = "PostgreSQL (managed)"
@@ -344,6 +336,21 @@ def get_extended_admin_dashboard(
                    )
                 ORDER BY id DESC
                 LIMIT 15;
+                """
+            ).fetchall()
+        ]
+
+        recent_approval_history = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT h.id, h.target_user_id, u.username AS target_username,
+                       h.actor_username, h.previous_status, h.new_status,
+                       h.reason, h.created_at
+                FROM user_approval_history h
+                INNER JOIN users u ON u.id = h.target_user_id
+                ORDER BY h.id DESC
+                LIMIT 5;
                 """
             ).fetchall()
         ]
@@ -386,6 +393,7 @@ def get_extended_admin_dashboard(
             "fk_violations": int(fk_violations),
             "latest_backup": dict(latest_backup) if latest_backup else None,
             "recent_admin_actions": recent_admin_actions,
+            "recent_approval_history": recent_approval_history,
             "manual_approval_enabled": sys_cfg.get("require_manual_user_approval") == "1",
         }
     finally:
@@ -2114,42 +2122,28 @@ def get_user_governance_detail_admin(
                 (uid, safe_lim),
             ).fetchall()
         ]
+        counts_row = conn.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM resumes WHERE user_id = ?) AS resumes,
+                (SELECT COUNT(*) FROM career_recommendations WHERE user_id = ?) AS recommendations,
+                (SELECT COUNT(*) FROM learning_roadmap_items WHERE user_id = ?) AS roadmap_items,
+                (SELECT COUNT(*) FROM saved_jobs WHERE user_id = ?) AS saved_jobs,
+                (SELECT COUNT(*) FROM job_applications WHERE user_id = ?) AS applications,
+                (SELECT COUNT(*) FROM interview_practice_logs WHERE user_id = ?) AS practice_logs,
+                (SELECT COUNT(DISTINCT conversation_id) FROM ai_coach_messages
+                 WHERE user_id = ?) AS coach_conversations;
+            """,
+            (uid, uid, uid, uid, uid, uid, uid),
+        ).fetchone()
         counts = {
-            "resumes": int(
-                conn.execute("SELECT COUNT(*) FROM resumes WHERE user_id = ?;", (uid,)).fetchone()[0]
-            ),
-            "recommendations": int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM career_recommendations WHERE user_id = ?;", (uid,)
-                ).fetchone()[0]
-            ),
-            "roadmap_items": int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM learning_roadmap_items WHERE user_id = ?;", (uid,)
-                ).fetchone()[0]
-            ),
-            "saved_jobs": int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM saved_jobs WHERE user_id = ?;", (uid,)
-                ).fetchone()[0]
-            ),
-            "applications": int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM job_applications WHERE user_id = ?;", (uid,)
-                ).fetchone()[0]
-            ),
-            "practice_logs": int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM interview_practice_logs WHERE user_id = ?;", (uid,)
-                ).fetchone()[0]
-            ),
-            "coach_conversations": int(
-                conn.execute(
-                    "SELECT COUNT(DISTINCT conversation_id) FROM ai_coach_messages "
-                    "WHERE user_id = ?;",
-                    (uid,),
-                ).fetchone()[0]
-            ),
+            "resumes": int(counts_row["resumes"] or 0),
+            "recommendations": int(counts_row["recommendations"] or 0),
+            "roadmap_items": int(counts_row["roadmap_items"] or 0),
+            "saved_jobs": int(counts_row["saved_jobs"] or 0),
+            "applications": int(counts_row["applications"] or 0),
+            "practice_logs": int(counts_row["practice_logs"] or 0),
+            "coach_conversations": int(counts_row["coach_conversations"] or 0),
         }
         return {
             "user": dict(user_row),

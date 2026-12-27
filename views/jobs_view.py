@@ -77,6 +77,7 @@ from careerlens.ui.runtime import (
     load_active_skills_cached,
     require_page_access,
     resolve_cached_db_target,
+    set_request_scoped_notifications,
 )
 
 
@@ -159,7 +160,10 @@ def _build_candidate_match_context(
         include_resume_extraction=True,
         include_resume_recommendations=True,
         include_roadmap_items=True,
+        include_notifications=(user.role != "admin"),
     )
+    if user.role != "admin":
+        set_request_scoped_notifications(db_path, user, workspace["notifications"])
     profile = workspace["profile"]
     resumes = workspace["resumes"]
     bundle = workspace["resume_bundle"]
@@ -1333,7 +1337,10 @@ def _render_application_tracker_fragment(
         target_user_id=user.id,
         include_applications=True,
         include_saved_jobs=True,
+        include_notifications=(user.role != "admin"),
     )
+    if user.role != "admin":
+        set_request_scoped_notifications(db_path, user, tracker_bundle["notifications"])
     apps = tracker_bundle["applications"]
     saved = tracker_bundle["saved_jobs"]
     tracker_slot.empty()

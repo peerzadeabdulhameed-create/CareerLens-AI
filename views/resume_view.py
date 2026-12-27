@@ -55,6 +55,7 @@ from careerlens.ui.runtime import (
     load_active_skills_cached,
     require_page_access,
     set_flash_message,
+    set_request_scoped_notifications,
 )
 from views.recommendations_view import _rebuild_extraction_model
 
@@ -1051,7 +1052,10 @@ def render_resume_page() -> None:
         include_resume_text=True,
         include_resume_extraction=True,
         include_resume_recommendations=True,
+        include_notifications=(user.role != "admin"),
     )
+    if user.role != "admin":
+        set_request_scoped_notifications(get_db_target(settings), user, workspace["notifications"])
     resumes = workspace["resumes"]
     career_profile = workspace["profile"]
     db_str = db_target_cache_key(settings)
