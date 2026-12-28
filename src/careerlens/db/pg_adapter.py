@@ -6,11 +6,14 @@ import contextvars
 import importlib
 import logging
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from careerlens.telemetry import current_perf_trace, record_db_reset, record_db_sql
 
 if TYPE_CHECKING:
     from careerlens.config import AppSettings
@@ -227,6 +230,8 @@ class PostgresConnectionAdapter:
         self._pool = pool
         self._owns_pool_lease = owns_pool_lease
         self._closed = False
+        self._perf_in_open = False
+        self._perf_timed_by_tx = False
 
     def execute(
         self,
@@ -236,10 +241,19 @@ class PostgresConnectionAdapter:
         norm_params = _normalize_pg_params(params)
         pg_sql = translate_qmark_to_percent_s(sql, escape_percent=bool(norm_params))
         cur = self._raw.cursor()
-        if norm_params:
-            cur.execute(pg_sql, norm_params)
-        else:
-            cur.execute(pg_sql)
+        t_sql = (
+            time.perf_counter()
+            if (not self._perf_in_open and current_perf_trace() is not None)
+            else None
+        )
+        try:
+            if norm_params:
+                cur.execute(pg_sql, norm_params)
+            else:
+                cur.execute(pg_sql)
+        finally:
+            if t_sql is not None:
+                record_db_sql((time.perf_counter() - t_sql) * 1000.0)
         return PostgresCursorAdapter(cur)
 
     def executemany(
@@ -249,7 +263,16 @@ class PostgresConnectionAdapter:
     ) -> PostgresCursorAdapter:
         pg_sql = translate_qmark_to_percent_s(sql, escape_percent=True)
         cur = self._raw.cursor()
-        cur.executemany(pg_sql, [tuple(p) for p in seq_of_params])
+        t_sql = (
+            time.perf_counter()
+            if (not self._perf_in_open and current_perf_trace() is not None)
+            else None
+        )
+        try:
+            cur.executemany(pg_sql, [tuple(p) for p in seq_of_params])
+        finally:
+            if t_sql is not None:
+                record_db_sql((time.perf_counter() - t_sql) * 1000.0)
         return PostgresCursorAdapter(cur)
 
     def commit(self) -> None:
@@ -262,10 +285,19 @@ class PostgresConnectionAdapter:
         if self._closed:
             return
         self._closed = True
-        if self._pool is not None and self._owns_pool_lease:
-            self._pool.putconn(self._raw)
-        else:
-            self._raw.close()
+        t_close = (
+            time.perf_counter()
+            if (not self._perf_timed_by_tx and current_perf_trace() is not None)
+            else None
+        )
+        try:
+            if self._pool is not None and self._owns_pool_lease:
+                self._pool.putconn(self._raw)
+            else:
+                self._raw.close()
+        finally:
+            if t_close is not None:
+                record_db_reset((time.perf_counter() - t_close) * 1000.0)
 
 
 def _load_psycopg() -> tuple[Any, Any]:

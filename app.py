@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import streamlit as st
@@ -53,6 +54,12 @@ from views.roadmap_view import render_roadmap_page  # noqa: E402
 
 from careerlens.db.connection import is_db_unavailable_error  # noqa: E402
 from careerlens.db.repositories import get_user_career_profile  # noqa: E402
+from careerlens.telemetry import (  # noqa: E402
+    begin_perf_request_scope,
+    current_perf_trace,
+    record_perf_ms,
+    set_perf_page,
+)
 from careerlens.ui.components import (  # noqa: E402
     inject_global_styles,
     inject_unauthenticated_viewport_css,
@@ -101,22 +108,29 @@ def _is_onboarding_completed_for_session(db_target: object, user: object) -> boo
 
 def main() -> None:
     """Initialize runtime environment, enforce navigation RBAC, and dispatch active page."""
-    with begin_auth_request_scope():
+    with begin_perf_request_scope(), begin_auth_request_scope():
         _run_app()
 
 
 def _run_app() -> None:
     """Execute one Streamlit script run inside a fresh per-rerun auth scope."""
+    perf_on = current_perf_trace() is not None
     settings = get_runtime_settings()
     db_target = get_db_target(settings)
+    t_css = time.perf_counter() if perf_on else 0.0
     inject_global_styles(settings.project_root / "assets" / "styles.css")
+    if perf_on:
+        record_perf_ms("css_ms", (time.perf_counter() - t_css) * 1000.0)
 
     db_error = str(st.session_state.get(DB_ERROR_SESSION_KEY) or "").strip()
     if db_error:
         user = None
         dataset = None
     else:
+        t_auth = time.perf_counter() if perf_on else 0.0
         user = get_current_user(db_target)
+        if perf_on:
+            record_perf_ms("auth_ms", (time.perf_counter() - t_auth) * 1000.0)
         try:
             dataset = load_active_dataset_cached(db_target_cache_key(settings))
         except Exception as exc:
@@ -375,11 +389,26 @@ def _run_app() -> None:
             defer_user_notifications=True,
         )
         mount_authenticated_motion_and_fab(user)
-        nav.run()
-        populate_topbar_notifications(bell_slot, settings, user)
+        if perf_on:
+            set_perf_page(getattr(nav, "url_path", None) or getattr(nav, "title", None))
+            t_render = time.perf_counter()
+            nav.run()
+            record_perf_ms("render_ms", (time.perf_counter() - t_render) * 1000.0)
+            t_notifs = time.perf_counter()
+            populate_topbar_notifications(bell_slot, settings, user)
+            record_perf_ms("notifs_ms", (time.perf_counter() - t_notifs) * 1000.0)
+        else:
+            nav.run()
+            populate_topbar_notifications(bell_slot, settings, user)
     else:
         clear_authenticated_motion_chrome()
-        nav.run()
+        if perf_on:
+            set_perf_page(getattr(nav, "url_path", None) or getattr(nav, "title", None))
+            t_render = time.perf_counter()
+            nav.run()
+            record_perf_ms("render_ms", (time.perf_counter() - t_render) * 1000.0)
+        else:
+            nav.run()
 
 
 if __name__ == "__main__":

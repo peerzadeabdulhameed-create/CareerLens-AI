@@ -6,6 +6,7 @@ import contextvars
 import json
 import logging
 import os
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -55,6 +56,7 @@ from careerlens.security.auth import (
     require_role,
 )
 from careerlens.security.logging_utils import redact_sensitive_text, setup_logging
+from careerlens.telemetry import current_perf_trace, record_perf_ms
 from careerlens.ui.components import (
     build_careerlens_logo_svg,
     build_wifi_loader_overlay_html,
@@ -240,7 +242,12 @@ def get_runtime_settings(*, clear_db_error: bool = True) -> AppSettings:
     env_override = os.environ.get("CAREERLENS_ENV", "")
     uploads_override = os.environ.get("CAREERLENS_UPLOADS_DIR", "")
     backups_override = os.environ.get("CAREERLENS_BACKUPS_DIR", "")
-    secrets_fp = compute_runtime_secrets_fingerprint()
+    if current_perf_trace() is not None:
+        t_fp = time.perf_counter()
+        secrets_fp = compute_runtime_secrets_fingerprint()
+        record_perf_ms("fp_ms", (time.perf_counter() - t_fp) * 1000.0)
+    else:
+        secrets_fp = compute_runtime_secrets_fingerprint()
     settings = _init_settings_for_target(
         db_override,
         env_override,

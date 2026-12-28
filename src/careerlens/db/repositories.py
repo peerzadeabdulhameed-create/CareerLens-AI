@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from careerlens.security.auth import (
     require_admin,
     require_owner_or_admin,
 )
+from careerlens.telemetry import current_perf_trace, record_perf_ms
 from careerlens.storage import (
     ResumeStorageError,
     build_resume_storage_for_bucket,
@@ -3557,6 +3559,8 @@ def load_user_workspace_bundle(
             resource=f"workspace_bundle:{target_user_id}",
         )
 
+    _perf_t0 = time.perf_counter() if current_perf_trace() is not None else None
+
     result: dict[str, Any] = {
         "profile": None,
         "privacy_prefs": None,
@@ -3727,4 +3731,6 @@ def load_user_workspace_bundle(
             db_path=db_path,
             resource=f"resume_bundle:{resume_id}",
         )
+    if _perf_t0 is not None:
+        record_perf_ms("bundle_ms", (time.perf_counter() - _perf_t0) * 1000.0)
     return result

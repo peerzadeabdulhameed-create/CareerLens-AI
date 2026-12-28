@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +19,11 @@ from careerlens.db.pg_adapter import (
     get_pg_exception_types,
     get_postgres_pool_for_settings,
     rls_context,
+)
+from careerlens.telemetry import (
+    current_perf_trace,
+    record_db_open,
+    record_db_reset,
 )
 
 if TYPE_CHECKING:
@@ -186,9 +192,11 @@ def get_connection(
     (`set_config(..., is_local=true)`) and pool return cleanup happen deterministically.
     """
     if is_postgres_target(target):
+        t_open = time.perf_counter() if current_perf_trace() is not None else None
         pool = get_postgres_pool_for_settings(target)  # type: ignore[arg-type]
         raw_conn = pool.getconn()
         adapter = PostgresConnectionAdapter(raw_conn, pool=pool, owns_pool_lease=True)
+        adapter._perf_in_open = t_open is not None
         try:
             eff_ctx = context if context is not None else current_rls_context()
             if read_only:
@@ -199,8 +207,13 @@ def get_connection(
             adapter.rollback()
             adapter.close()
             raise
+        finally:
+            adapter._perf_in_open = False
+            if t_open is not None:
+                record_db_open("postgres", (time.perf_counter() - t_open) * 1000.0)
         return adapter
 
+    t_open = time.perf_counter() if current_perf_trace() is not None else None
     resolved = _resolve_sqlite_path(target)
     if read_only:
         if not resolved.is_file():
@@ -227,6 +240,8 @@ def get_connection(
     if not read_only:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
+    if t_open is not None:
+        record_db_open("sqlite", (time.perf_counter() - t_open) * 1000.0)
     return conn
 
 
@@ -240,17 +255,28 @@ def transaction(
 ) -> Iterator[DbConnection]:
     """Yield a connection wrapped in an atomic commit/rollback boundary."""
     conn = get_connection(target, read_only=read_only, context=context)
+    is_pg = is_postgres_connection(conn)
+    if is_pg:
+        conn._perf_timed_by_tx = True  # type: ignore[attr-defined]
+    t_exit: float | None = None
     try:
-        if not read_only and immediate and not is_postgres_connection(conn):
+        if not read_only and immediate and not is_pg:
             conn.execute("BEGIN IMMEDIATE;")
         yield conn
+        t_exit = time.perf_counter() if current_perf_trace() is not None else None
         if not read_only:
             conn.commit()
-        elif is_postgres_connection(conn):
+        elif is_pg:
             conn.rollback()
     except Exception:
-        if not read_only or is_postgres_connection(conn):
+        if t_exit is None and current_perf_trace() is not None:
+            t_exit = time.perf_counter()
+        if not read_only or is_pg:
             conn.rollback()
         raise
     finally:
+        if t_exit is None and current_perf_trace() is not None:
+            t_exit = time.perf_counter()
         conn.close()
+        if t_exit is not None:
+            record_db_reset((time.perf_counter() - t_exit) * 1000.0)
